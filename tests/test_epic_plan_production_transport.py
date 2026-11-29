@@ -624,3 +624,32 @@ async def test_canary_human_gate_and_upgrade_contract(
     assert await orders.deliver_orders(db, "k8", subscription_v2=True) == []
     monkeypatch.delenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET")
     assert await epic_plan_canary.managed(db, 2470)
+
+
+def test_cursor_deadline_checked_after_oauth_without_calling_model(
+    monkeypatch, tmp_path
+):
+    path = (
+        Path(__file__).parents[1] / "deploy/review-runner/cursor-subscription-review.py"
+    )
+    main = runpy.run_path(str(path))["main"]
+    monkeypatch.setitem(main.__globals__, "_authenticated", lambda *_args: True)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            str(path),
+            "--binary",
+            "/usr/local/bin/cursor-agent",
+            "--workspace",
+            str(tmp_path),
+            "--account-fingerprint",
+            "a" * 64,
+            "--start-before",
+            "10",
+        ],
+    )
+    monkeypatch.setattr("time.time", lambda: 11)
+    monkeypatch.setattr(
+        "os.execve", lambda *_args: pytest.fail("expired review started")
+    )
+    assert main() == 75

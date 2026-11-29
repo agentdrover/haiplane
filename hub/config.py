@@ -477,6 +477,7 @@ LOCAL_REVIEW_TRANSPORT = env_get("LOCAL_REVIEW_TRANSPORT", "direct")
 # Каталог очереди службы-исполнителя: обязан лежать в ReadWritePaths хаба и
 # быть доступен службе (2770, общая группа). Нужен только при ``runner``.
 LOCAL_REVIEW_SPOOL_DIR = env_get("LOCAL_REVIEW_SPOOL_DIR", "")
+CURSOR_REVIEW_WORKER_PATH = "/api/subscription-review-runner/v1"
 # Снимок исходников для локального ревьюера (#1599). ВЫКЛЮЧЕН по умолчанию и
 # включается ТОЛЬКО после установки защищённого распаковщика, новой службы и
 # новой обёртки (порядок — deploy/LOCAL-REVIEW.md): задание со снимком идёт

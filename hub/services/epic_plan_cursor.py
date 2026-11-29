@@ -2,25 +2,59 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass, replace
 from typing import Any
 
 import aiosqlite
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hub import config, db as hub_db
 from hub.integrations import local_reviewer, review_snapshot
 from hub.services import (
+    epic_plan_cursor_remote as remote,
     epic_plan_gates as gates,
     epic_plan_subscription as subscription,
 )
+from hub.services.epic_plan_authority import WorkBinding
+
+
+class RemoteAuthority(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    work_id: int = Field(gt=0)
+    dispatch_id: int = Field(gt=0)
+    binding: WorkBinding
+
+
+async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> bool:
+    from hub.services import epic_plan
+
+    try:
+        request = RemoteAuthority.model_validate_json(authority)
+        binding = request.binding
+        if binding.phase != "review" or binding.host != "local":
+            return False
+        decision = await epic_plan.active_decision(db, task_id=binding.task_id)
+    except (ValidationError, epic_plan.PlanRefusal):
+        return False
+    grant = subscription.grant(decision, binding)
+    if grant is None:
+        return False
+    return await gates.begin_review_send(
+        db,
+        gates.ReviewPermit(request.work_id, grant),
+        local_dispatch_id=request.dispatch_id,
+    )
 
 
 @dataclass(frozen=True)
 class CursorRoute:
     profile: subscription.SubscriptionProfile
     spool: str
+    remote: bool = False
 
     def subscription(self):
         return self.profile.evidence()
@@ -32,7 +66,7 @@ class CursorRun:
     permit: gates.ReviewPermit
 
 
-def configured_route() -> CursorRoute | None:
+def configured_profile_spool() -> CursorRoute | None:
     profiles = subscription.configured_profiles()
     spool = (config.env_get("EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", "") or "").strip()
     if profiles is None or not os.path.isabs(spool):
@@ -40,18 +74,26 @@ def configured_route() -> CursorRoute | None:
     ordinary = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
     if ordinary and os.path.realpath(spool) == os.path.realpath(ordinary):
         return None
+    return CursorRoute(profiles.review, spool, remote.configured_key() is not None)
+
+
+def configured_route() -> CursorRoute | None:
+    route = configured_profile_spool()
+    if route is None:
+        return None
+    spool, profile = route.spool, route.profile
     if local_reviewer.runner_problem(spool):
         return None
     capabilities = local_reviewer.runner_capabilities(spool)
-    profile = profiles.review
     if (
         capabilities is None
         or capabilities.subscription_terms_fingerprint
         != profile.evidence().terms_fingerprint
         or local_reviewer.JOB_VERSION_SUBSCRIPTION not in capabilities.job_versions
+        or route.remote != capabilities.subscription_remote
     ):
         return None
-    return CursorRoute(profile, spool)
+    return route
 
 
 async def dispatch_if_managed(
@@ -219,7 +261,9 @@ async def run_review(
         fresh_prompt = await prompt_at_slot(prompt)
         if fresh_prompt == prompt or configured_route() != run.route:
             return None
-        if not await _begin(db_path, live_db, dispatch_id, run):
+        if not run.route.remote and not await _begin(
+            db_path, live_db, dispatch_id, run
+        ):
             return None
         bound_prompt = review_snapshot.resolve_path(
             fresh_prompt, snapshot.placeholder, review_snapshot.RUNNER_PATH
@@ -233,6 +277,18 @@ async def run_review(
                 terms_fingerprint=run.route.profile.evidence().terms_fingerprint,
                 start_before=int(
                     min(run.permit.grant.expires_at.timestamp(), time.time() + 120)
+                ),
+                authority=(
+                    json.dumps(
+                        {
+                            "work_id": run.permit.id,
+                            "dispatch_id": dispatch_id,
+                            "binding": run.permit.grant.binding.model_dump(mode="json"),
+                        },
+                        separators=(",", ":"),
+                    ).encode()
+                    if run.route.remote
+                    else None
                 ),
             ),
         )

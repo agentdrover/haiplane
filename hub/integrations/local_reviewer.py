@@ -94,6 +94,7 @@ log = logging.getLogger(__name__)
 # другого мегабайты не нужны, а неограниченное чтение чужого stdout — это
 # способ уронить хаб по памяти.
 OUTPUT_CAP = 200_000
+SPOOL_RESULT_MAX_BYTES = 6 * OUTPUT_CAP + 4096
 
 # Тот же код, что у git и gh (integrations/proc.py): шелловая конвенция для
 # снятого по таймауту, отличимая от любого кода, который вернул бы сам CLI.
@@ -1073,6 +1074,7 @@ SPOOL_CLAIMED = "claimed"
 SPOOL_CANCEL = "cancel"
 SPOOL_RESULT = "result.json"
 SPOOL_HEARTBEAT = "heartbeat"
+SPOOL_SUBSCRIPTION_AUTHORITY = "subscription-authority.json"
 SPOOL_SNAPSHOT = review_snapshot.SPOOL_SNAPSHOT
 JOB_VERSION = 1
 # Задание со снимком исходников (#1599): старая служба знает только 1 и
@@ -1215,6 +1217,7 @@ def _take_drain_lock(fd: int) -> None:
 class SubscriptionJob:
     terms_fingerprint: str
     start_before: int
+    authority: bytes | None = None
 
 
 def _submit_job_unless_draining(
@@ -1418,6 +1421,10 @@ def _submit_job(
         if subscription is not None:
             job["terms_fingerprint"] = subscription.terms_fingerprint
             job["start_before"] = subscription.start_before
+            if subscription.authority is not None:
+                _write_spool_file(
+                    jobdir, SPOOL_SUBSCRIPTION_AUTHORITY, subscription.authority
+                )
         _write_spool_file(jobdir, SPOOL_JOB, json.dumps(job).encode())
     except OSError:
         shutil.rmtree(jobdir, ignore_errors=True)
@@ -1441,7 +1448,7 @@ def _write_spool_file(jobdir: str, name: str, data: bytes) -> None:
 def _read_result(jobdir: str) -> dict[str, Any] | None:
     try:
         with open(os.path.join(jobdir, SPOOL_RESULT), "rb") as handle:
-            raw = handle.read(OUTPUT_CAP * 2 + 4096)
+            raw = handle.read(SPOOL_RESULT_MAX_BYTES)
     except OSError:
         return None
     try:
@@ -1657,6 +1664,7 @@ class RunnerCapabilities:
     max_timeout_sec: int = 0
     problem: str = ""
     subscription_terms_fingerprint: str = ""
+    subscription_remote: bool = False
 
 
 def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
@@ -1685,6 +1693,7 @@ def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
             subscription_terms_fingerprint=str(
                 block.get("subscription_terms_fingerprint") or ""
             ),
+            subscription_remote=block.get("subscription_remote") is True,
         )
     except (TypeError, ValueError, AttributeError):
         return None

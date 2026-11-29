@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 MODEL = "grok-4.7-high"
@@ -79,6 +80,7 @@ def main() -> int:
     parser.add_argument("--workspace", required=True, type=Path)
     parser.add_argument("--account-fingerprint", required=True)
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--start-before", type=int, default=0)
     args = parser.parse_args()
     if (
         not args.binary.is_absolute()
@@ -100,6 +102,10 @@ def main() -> int:
     if args.check_only:
         print("cursor_subscription_ready")
         return 0
+    now = time.time()
+    if not now < args.start_before <= now + 120:
+        print("Cursor subscription review start permission expired", file=sys.stderr)
+        return 75
     os.execve(binary, command_at_workspace(binary, args.workspace), env)
     return 75
 
