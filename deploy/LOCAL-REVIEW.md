@@ -57,7 +57,15 @@ read-only маркером `/run/k8-agent-network/namespace`. Передайте
 пользователем ревьюера. Скрипт проверяет закреплённый OAuth-аккаунт через
 `cursor-subscription-review.py --check-only` и возвращает строку
 `cursor_subscription_ready <отпечаток>`. Закрепите оба врапера в sudoers
-без произвольных аргументов. Пользователь ревьюера не получает права на
+без произвольных аргументов, заменив имя пользователя Cursor, если оно
+отличается от примера.
+
+```sudoers
+haiplane-cursor-worker ALL=(haiplane-cursor-cli) NOPASSWD: /usr/local/libexec/haiplane-cursor-de-check "", /usr/local/libexec/haiplane-cursor-de-review ""
+```
+
+Wrapper запускает Cursor через системный `timeout`. Последний предел —
+1800 секунд с завершением процесса по SIGKILL через пять секунд после SIGTERM. Пользователь ревьюера не получает права на
 каталог состояния и ключ воркера. Отключённый On-Demand проверяет оператор
 в аккаунте, поскольку CLI status сообщает только об аутентификации.
 

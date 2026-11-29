@@ -181,34 +181,54 @@ class Worker:
         self.hub.call("claim", **identity)
         for part, (name, _limit) in PARTS.items():
             _durable_write(job / name, self.hub.input(part=part, **identity))
+        try:
+            self._deadline(job)
+        except self.runner.JobRejected:
+            raise JobRefused from None
         _durable_write(job / "start-requested", b"")
         self.hub.call("start", **identity)
+        _durable_write(job / "start-confirmed", b"")
 
     async def _monitor(self, job: Path, identity: dict[str, str]) -> None:
         while True:
             await asyncio.sleep(HEARTBEAT_INTERVAL)
             try:
                 await asyncio.to_thread(self._heartbeat)
-                await asyncio.to_thread(self.hub.call, "state", **identity)
+                if (job / "start-confirmed").exists():
+                    await asyncio.to_thread(self.hub.call, "state", **identity)
             except HubUnavailable:
                 continue
             except JobRefused:
                 _durable_write(job / "cancel", b"")
                 return
 
-    async def _execute(self, job: Path, identity: dict[str, str]) -> None:
-        raw = (job / "job.json").read_bytes()
-        deadline = self.runner._subscription_start_before(
-            self.cfg, self.runner.JOB_VERSION_SUBSCRIPTION, raw
+    def _deadline(self, job: Path) -> int:
+        return self.runner._subscription_start_before(
+            self.cfg,
+            self.runner.JOB_VERSION_SUBSCRIPTION,
+            (job / "job.json").read_bytes(),
         )
-        marker = Path(self.cfg.scratch) / DEADLINE_MARKER
-        _durable_write(marker, f"{deadline}\n".encode(), 0o440)
+
+    async def _execute(self, job: Path) -> None:
+        try:
+            deadline = self._deadline(job)
+        except self.runner.JobRejected as exc:
+            result = self.runner._outcome("rejected", reason=str(exc)[:300])
+        else:
+            marker = Path(self.cfg.scratch) / DEADLINE_MARKER
+            _durable_write(marker, f"{deadline}\n".encode(), 0o440)
+            try:
+                result, _ = await self.runner._execute(self.cfg, str(job))
+            finally:
+                marker.unlink(missing_ok=True)
+        _json_write(job / "result.json", result)
+
+    async def _prepare_and_execute(self, job: Path, identity: dict[str, str]) -> None:
         monitor = asyncio.create_task(self._monitor(job, identity))
         try:
-            result, _ = await self.runner._execute(self.cfg, str(job))
-            _json_write(job / "result.json", result)
+            await asyncio.to_thread(self._prepare, job, identity)
+            await self._execute(job)
         finally:
-            marker.unlink(missing_ok=True)
             monitor.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await monitor
@@ -226,11 +246,15 @@ class Worker:
             return
         if not result_path.exists():
             if (job / "start-requested").exists():
-                self._close(job, "start_unconfirmed")
-                LOG.warning("review %s parked after uncertain start", identity["job"])
+                state = (
+                    "review_outcome_unknown"
+                    if (job / "start-confirmed").exists()
+                    else "start_unconfirmed"
+                )
+                self._close(job, state)
+                LOG.warning("review %s parked: %s", identity["job"], state)
                 return
-            await asyncio.to_thread(self._prepare, job, identity)
-            await self._execute(job, identity)
+            await self._prepare_and_execute(job, identity)
         result = json.loads(result_path.read_bytes())
         await asyncio.to_thread(self.hub.call, "finish", result=result, **identity)
         self._close(job, "delivered")

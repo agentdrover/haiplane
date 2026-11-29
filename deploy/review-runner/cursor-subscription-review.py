@@ -16,6 +16,8 @@ from pathlib import Path
 
 MODEL = "grok-4.7-high"
 _SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
+_TIMEOUT = "/usr/bin/timeout"
+_RUN_LIMIT = "1800s"
 
 
 def review_environment(home: Path) -> dict[str, str]:
@@ -106,7 +108,13 @@ def main() -> int:
     if not now < args.start_before <= now + 120:
         print("Cursor subscription review start permission expired", file=sys.stderr)
         return 75
-    os.execve(binary, command_at_workspace(binary, args.workspace), env)
+    command = [
+        _TIMEOUT,
+        "--kill-after=5s",
+        _RUN_LIMIT,
+        *command_at_workspace(binary, args.workspace),
+    ]
+    os.execve(_TIMEOUT, command, env)
     return 75
 
 

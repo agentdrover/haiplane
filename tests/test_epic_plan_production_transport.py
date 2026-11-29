@@ -653,3 +653,43 @@ def test_cursor_deadline_checked_after_oauth_without_calling_model(
         "os.execve", lambda *_args: pytest.fail("expired review started")
     )
     assert main() == 75
+
+
+def test_cursor_starts_under_absolute_runtime_limit(monkeypatch, tmp_path):
+    path = (
+        Path(__file__).parents[1] / "deploy/review-runner/cursor-subscription-review.py"
+    )
+    main = runpy.run_path(str(path))["main"]
+    monkeypatch.setitem(main.__globals__, "_authenticated", lambda *_args: True)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            str(path),
+            "--binary",
+            "/usr/local/bin/cursor-agent",
+            "--workspace",
+            str(tmp_path),
+            "--account-fingerprint",
+            "a" * 64,
+            "--start-before",
+            "100",
+        ],
+    )
+    observed = []
+
+    def execve(binary, argv, env):
+        observed.append((binary, argv))
+        assert "CURSOR_API_KEY" not in env
+
+    monkeypatch.setattr("os.execve", execve)
+    monkeypatch.setattr("time.time", lambda: 90)
+    main()
+    [(binary, argv)] = observed
+    assert binary == "/usr/bin/timeout"
+    assert argv[:4] == [
+        binary,
+        "--kill-after=5s",
+        "1800s",
+        "/usr/local/bin/cursor-agent",
+    ]
+    assert argv[argv.index("--model") + 1] == "grok-4.7-high"

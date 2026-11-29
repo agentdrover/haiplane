@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import time
 from pathlib import Path
 from typing import Annotated, Literal
@@ -26,6 +27,7 @@ from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_cursor_remote as spool
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 Hash = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Job = Annotated[str, StringConstraints(pattern=r"^job-[0-9a-f]{16}$")]
 Nonce = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
@@ -170,9 +172,12 @@ async def _start(request: Request, path: Path, terms: str, op: _Start) -> Respon
     db = getattr(request.state, "db", None) or request.app.state.db
     if authority is None or not await cursor.authorize_remote_send(db, authority):
         raise _failure(409, "cursor_worker_approval_unavailable")
-    return _checked(
-        await run_in_threadpool(spool.start, path, op.job, op.nonce, terms, time.time())
+    published = await run_in_threadpool(
+        spool.start, path, op.job, op.nonce, terms, time.time()
     )
+    if not published:
+        log.warning("Cursor review start not published after approval: %s", op.job)
+    return _checked(published)
 
 
 @router.post(config.CURSOR_REVIEW_WORKER_PATH, include_in_schema=False)

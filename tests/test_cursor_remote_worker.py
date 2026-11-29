@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import threading
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,14 +45,25 @@ class Hub:
 class Runner:
     JOB_VERSION_SUBSCRIPTION = 4
 
+    class JobRejected(Exception):
+        pass
+
     def _subscription_start_before(self, _cfg, version, raw):
         assert version == 4
         assert raw == b"job"
+        self.deadline_checks += 1
+        if self.deadline_checks == self.reject_at:
+            raise self.JobRejected("expired")
         return 1795611111
 
-    def __init__(self, stop=False):
+    def _outcome(self, status, **fields):
+        return {"status": status, **fields}
+
+    def __init__(self, stop=False, reject_at=0):
         self.calls = []
         self.stop = stop
+        self.reject_at = reject_at
+        self.deadline_checks = 0
 
     async def _execute(self, cfg, jobdir):
         assert (Path(cfg.scratch) / worker_module.DEADLINE_MARKER).read_text() == (
@@ -128,6 +140,7 @@ async def test_crash_during_execution_never_relaunches(tmp_path):
     assert len(calls(hub, "start")) == 1
     assert not runner.calls
     assert not calls(hub, "finish")
+    assert (tmp_path / JOB / "terminal").read_text() == "review_outcome_unknown"
 
 
 def test_credential_requires_regular_private_file(tmp_path):
@@ -185,3 +198,46 @@ async def test_unavailable_hub_leaves_the_same_review_waiting(tmp_path):
     assert [payload["job"] for payload in calls(hub, "start")] == [JOB]
     assert len(runner.calls) == 1
     assert (tmp_path / JOB / "terminal").read_text() == "delivered"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_at", [1, 2])
+async def test_deadline_expiry_is_known_before_model(tmp_path, reject_at):
+    hub = Hub()
+    runner = Runner(reject_at=reject_at)
+    await worker(tmp_path, hub, runner).tick()
+    assert not runner.calls
+    if reject_at == 1:
+        assert not calls(hub, "start")
+        assert not calls(hub, "finish")
+    else:
+        assert len(calls(hub, "start")) == 1
+        assert calls(hub, "finish")[0]["result"] == {
+            "status": "rejected",
+            "reason": "expired",
+        }
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_continues_while_snapshot_downloads(monkeypatch, tmp_path):
+    monkeypatch.setattr(worker_module, "HEARTBEAT_INTERVAL", 0)
+    downloading = threading.Event()
+    resumed = threading.Event()
+
+    class SlowHub(Hub):
+        def call(self, action, **payload):
+            if action == "heartbeat" and downloading.is_set():
+                resumed.set()
+            return super().call(action, **payload)
+
+        def input(self, part, **identity):
+            if part == "snapshot":
+                downloading.set()
+                assert resumed.wait(5)
+            return super().input(part, **identity)
+
+    hub = SlowHub()
+    runner = Runner()
+    await worker(tmp_path, hub, runner).tick()
+    assert resumed.is_set()
+    assert len(runner.calls) == 1
