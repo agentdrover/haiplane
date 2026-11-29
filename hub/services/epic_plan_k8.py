@@ -35,7 +35,14 @@ class Use(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     version: Literal[2]
-    action: Literal["exec", "completed", "resume", "quota_exhausted", "quota_recovered"]
+    action: Literal[
+        "exec",
+        "completed",
+        "resume",
+        "quota_exhausted",
+        "quota_rejected_before_effect",
+        "quota_recovered",
+    ]
     context: Context
     account_fingerprint: str = Field(pattern=_HASH)
     terms_fingerprint: str = Field(pattern=_HASH)
@@ -185,6 +192,7 @@ async def _awaiting_effect_reconciliation(db, work_id: int) -> bool:
             db,
             """SELECT 1 FROM epic_plan_k8_quota_receipts q
            WHERE q.work_id=? AND q.recovered_at IS NOT NULL
+             AND (q.may_retry=0 OR q.retry_started_at IS NOT NULL)
              AND (q.effect='resume' OR NOT EXISTS (
                SELECT 1 FROM epic_plan_k8_effects e
                WHERE e.work_id=q.work_id AND e.action='completed'))
@@ -215,17 +223,32 @@ async def _quota_receipt(db, work_id: int, use: Use, previous: dict) -> dict:
             )
             await quota.resume(db, use.context.binding)
         return {"status": "recorded"}
-    if use.action != "quota_exhausted" or effect not in previous:
+    if use.action == "quota_recovered" or effect not in previous:
         raise _refused(409, "subscription_effect_not_available")
     if (effect == "exec" and "completed" in previous) or previous[effect] != thread:
         raise _refused(409, "subscription_effect_not_available")
     await db.execute(
-        """INSERT INTO epic_plan_k8_quota_receipts (work_id,effect,thread_fingerprint)
-           VALUES (?,?,?)""",
-        (work_id, effect, thread),
+        """INSERT INTO epic_plan_k8_quota_receipts
+           (work_id,effect,thread_fingerprint,may_retry) VALUES (?,?,?,?)""",
+        (work_id, effect, thread, use.action == "quota_rejected_before_effect"),
     )
     await quota.record_wait(db, use.context.binding)
     return {"status": "recorded"}
+
+
+async def _retry_effect(db, work_id: int, use: Use) -> bool:
+    async with db.execute(
+        """UPDATE epic_plan_k8_quota_receipts SET retry_started_at=?
+           WHERE work_id=? AND effect=? AND thread_fingerprint IS ?
+             AND may_retry=1 AND recovered_at IS NOT NULL AND retry_started_at IS NULL""",
+        (
+            datetime.now(UTC).isoformat(),
+            work_id,
+            use.action,
+            use.thread_fingerprint,
+        ),
+    ) as change:
+        return change.rowcount == 1
 
 
 async def _record_effect(db, work_id: int, use: Use) -> dict | None:
@@ -236,16 +259,31 @@ async def _record_effect(db, work_id: int, use: Use) -> dict | None:
     )
     previous = {row["action"]: row["thread_fingerprint"] for row in observed}
     thread = use.thread_fingerprint
-    if use.action in ("quota_exhausted", "quota_recovered"):
+    if use.action in (
+        "quota_exhausted",
+        "quota_rejected_before_effect",
+        "quota_recovered",
+    ):
         return await _quota_receipt(db, work_id, use, previous)
     if use.action == "exec":
-        allowed = not previous and thread is None
+        allowed = thread is None and not ({"completed", "resume"} & previous.keys())
     elif use.action == "completed":
         allowed = "exec" in previous and thread is not None and "resume" not in previous
         if allowed and previous.get("completed") == thread:
             return {"status": "recorded"}
+        if allowed and await fetchall(
+            db,
+            """SELECT 1 FROM epic_plan_k8_quota_receipts WHERE work_id=? AND effect='exec'
+               AND may_retry=1 AND retry_started_at IS NULL""",
+            (work_id,),
+        ):
+            allowed = False
     else:
         allowed = thread is not None and previous.get("completed") == thread
+    if allowed and use.action in ("exec", "resume") and use.action in previous:
+        if await _retry_effect(db, work_id, use):
+            return None
+        allowed = False
     if not allowed or use.action in previous:
         raise _refused(409, "subscription_effect_not_available")
     await db.execute(

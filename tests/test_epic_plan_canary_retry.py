@@ -1,4 +1,6 @@
-"""An owner can sign a new canary attempt only after a proven pre-send failure."""
+"""Canary retries distinguish original-order quota refusals from unknown sends."""
+
+import asyncio
 
 import pytest
 
@@ -131,7 +133,10 @@ async def test_quota_rejection_holds_the_same_order_and_fences_a_second_send(
             await epic_plan_k8.authorize(db, "k8", order, continuation)
 
     async with _new_connection(db_dsn) as restarted:
-        for receipt in (recovery, recovery, rejection):
+        claimed_rejection = rejection.model_copy(
+            update={"action": "quota_rejected_before_effect"}
+        )
+        for receipt in (recovery, recovery, rejection, claimed_rejection):
             assert await epic_plan_k8.authorize(restarted, "k8", order, receipt) == {
                 "status": "recorded"
             }
@@ -163,3 +168,86 @@ async def test_quota_rejection_holds_the_same_order_and_fences_a_second_send(
         }
         with pytest.raises(executor_orders.HostError):
             await epic_plan_k8.authorize(restarted, "k8", order, continuation)
+
+
+@pytest.mark.parametrize("action", ["exec", "resume"])
+async def test_proven_quota_rejection_reauthorizes_same_effect_once(
+    db,
+    db_dsn,
+    production_canary,  # noqa: F811
+    action,
+):
+    _, identity, _ = production_canary
+    draft = await epic_plan_canary.read(db, identity)
+    await epic_plan_canary.approve(db, draft.version, identity)
+    order, reason = await epic_plan_dispatch.start_next(db)
+    assert order is not None, reason
+    [offer] = await executor_orders.deliver_orders(db, "k8", subscription_v2=True)
+    await db.execute("UPDATE executor_orders SET state='redeemed' WHERE id=?", (order,))
+    await db.commit()
+    phase = await epic_plan_k8.check_phase(db, "k8", order, "before_exec")
+    effect = epic_plan_k8.Use(
+        version=2,
+        action="exec",
+        context=offer["quota_context"],
+        account_fingerprint=phase["subscription_account_fingerprint"],
+        terms_fingerprint=phase["subscription_terms_fingerprint"],
+    )
+    assert (await epic_plan_k8.authorize(db, "k8", order, effect))["status"] == "ready"
+    if action == "resume":
+        effect = effect.model_copy(
+            update={"action": action, "thread_fingerprint": "a" * 64}
+        )
+        done = effect.model_copy(update={"action": "completed"})
+        assert await epic_plan_k8.authorize(db, "k8", order, done) == {
+            "status": "recorded"
+        }
+        assert (await epic_plan_k8.authorize(db, "k8", order, effect))[
+            "status"
+        ] == "ready"
+    rejection = effect.model_copy(update={"action": "quota_rejected_before_effect"})
+    recovery = effect.model_copy(update={"action": "quota_recovered"})
+    assert await epic_plan_k8.authorize(db, "k8", order, rejection) == {
+        "status": "recorded"
+    }
+    with pytest.raises(executor_orders.HostError):
+        await epic_plan_k8.authorize(db, "k8", order, effect)
+    if action == "exec":
+        done = effect.model_copy(
+            update={"action": "completed", "thread_fingerprint": "a" * 64}
+        )
+        with pytest.raises(executor_orders.HostError):
+            await epic_plan_k8.authorize(db, "k8", order, done)
+    for receipt in (recovery, rejection, recovery):
+        assert await epic_plan_k8.authorize(db, "k8", order, receipt) == {
+            "status": "recorded"
+        }
+
+    async def request_same_effect():
+        async with _new_connection(db_dsn) as restarted:
+            try:
+                return (await epic_plan_k8.authorize(restarted, "k8", order, effect))[
+                    "status"
+                ]
+            except executor_orders.HostError as error:
+                assert error.status == 409
+                return "refused"
+
+    fresh = await epic_plan_k8.check_phase(db, "k8", order, "before_exec")
+    assert fresh["status"] == "ready" and fresh["context"] == offer["quota_context"]
+    assert sorted(
+        await asyncio.gather(request_same_effect(), request_same_effect())
+    ) == [
+        "ready",
+        "refused",
+    ]
+    for receipt in (rejection, recovery):
+        assert await epic_plan_k8.authorize(db, "k8", order, receipt) == {
+            "status": "recorded"
+        }
+    assert await request_same_effect() == "refused"
+    if action == "exec":
+        assert await epic_plan_k8.authorize(db, "k8", order, done) == {
+            "status": "recorded"
+        }
+    assert (await epic_plan_dispatch.start_next(db))[0] is None
