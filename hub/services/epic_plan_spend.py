@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiosqlite
@@ -94,9 +93,8 @@ async def record(
         """INSERT INTO epic_plan_work (
             task_id,plan_version,phase,generation,sha,attempt,host,model,
             principal_id,actor_principal_id,authority_source,authority_ref,
-            grant_expires_at,ceiling_cents,executor_order_id,repair_causes,
-            subscription_account_fingerprint,subscription_terms_fingerprint
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            grant_expires_at,ceiling_cents,executor_order_id,repair_causes
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             binding.task_id,
             binding.plan_version,
@@ -114,8 +112,6 @@ async def record(
             grant.ceiling_cents,
             executor_order_id,
             json.dumps(repair_causes),
-            grant.subscription_account_fingerprint,
-            grant.subscription_terms_fingerprint,
         ),
     )
     if cursor.lastrowid is None:
@@ -139,52 +135,6 @@ def binding_of(row: Any) -> authority.WorkBinding:
     )
 
 
-def _subscription_receipt(
-    row: Any, receipt: authority.ChargeReceipt
-) -> authority.SubscriptionSettlement | None:
-    proof = receipt.subscription
-    if proof is None:
-        return None
-    provider, channel = (
-        ("OpenAI", "codex_cli_subscription")
-        if row["phase"] == "executor"
-        else ("Cursor", "cursor_cli_subscription")
-    )
-    if (
-        (proof.provider, proof.channel) != (provider, channel)
-        or proof.account_fingerprint != row["subscription_account_fingerprint"]
-        or proof.terms_fingerprint != row["subscription_terms_fingerprint"]
-    ):
-        return None
-    reserved_at = datetime.fromisoformat(row["created_at"]).replace(tzinfo=UTC)
-    expiry = datetime.fromisoformat(row["grant_expires_at"])
-    if not reserved_at <= proof.invoked_at < expiry:
-        return None
-    if not proof.invoked_at <= proof.settled_at <= datetime.now(UTC):
-        return None
-    if proof.settled_at - proof.invoked_at > timedelta(hours=72):
-        return None
-    return proof
-
-
-async def _write_settlement(
-    db: aiosqlite.Connection, row: Any, receipt: authority.ChargeReceipt | None
-) -> None:
-    proof = None
-    charged = receipt.charged_cents if receipt is not None else None
-    if receipt is not None and row["ceiling_cents"] == 0:
-        proof = _subscription_receipt(row, receipt)
-        # A known positive charge still trips the cap even if its audit proof is incomplete.
-        if proof is None and charged == 0:
-            charged = None
-    await db.execute(
-        """UPDATE epic_plan_work SET
-               charged_cents=?,subscription_receipt=?,last_charge_check=datetime('now')
-           WHERE id=? AND charged_cents IS NULL""",
-        (charged, proof.model_dump_json() if proof else None, row["id"]),
-    )
-
-
 async def settle(db: aiosqlite.Connection, row: Any) -> None:
     """Only a final charge from the configured cost authority releases a hold."""
     if (
@@ -195,4 +145,9 @@ async def settle(db: aiosqlite.Connection, row: Any) -> None:
         return
     received = await authority.get_charge(binding_of(row), row["authority_ref"])
     async with write_transaction(db):
-        await _write_settlement(db, row, received)
+        await db.execute(
+            """UPDATE epic_plan_work SET
+                   charged_cents=COALESCE(?,charged_cents),last_charge_check=datetime('now')
+               WHERE id=? AND charged_cents IS NULL""",
+            (received.charged_cents if received is not None else None, row["id"]),
+        )
