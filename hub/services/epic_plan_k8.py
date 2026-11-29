@@ -12,6 +12,7 @@ from hub.db import fetchall, write_transaction
 from hub.services import (
     epic_plan,
     epic_plan_gates as gates,
+    epic_plan_quota as quota,
     epic_plan_spend as spend,
     epic_plan_subscription as subscription,
     executor_orders as orders,
@@ -34,7 +35,7 @@ class Use(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     version: Literal[2]
-    action: Literal["exec", "completed", "resume"]
+    action: Literal["exec", "completed", "resume", "quota_exhausted"]
     context: Context
     account_fingerprint: str = Field(pattern=_HASH)
     terms_fingerprint: str = Field(pattern=_HASH)
@@ -138,7 +139,9 @@ async def _current_grant(db, host, order_id):
     return work, order, grant
 
 
-def _reply(work, grant: SpendingGrant, phase: Phase, *, ready: bool) -> dict:
+def _reply(
+    work, grant: SpendingGrant, phase: Phase, *, ready: bool, reason: str = ""
+) -> dict:
     now = datetime.now(UTC)
     return {
         "context": _context(work).model_dump(),
@@ -147,7 +150,8 @@ def _reply(work, grant: SpendingGrant, phase: Phase, *, ready: bool) -> dict:
         "state_version": 1,
         "expires_at": min(grant.expires_at, now + timedelta(seconds=30)).isoformat(),
         "decided_at": now.isoformat(),
-        "reason": "subscription_admitted" if ready else "order_state_not_ready",
+        "reason": reason
+        or ("subscription_admitted" if ready else "order_state_not_ready"),
         "subscription_account_fingerprint": grant.subscription_account_fingerprint,
         "subscription_terms_fingerprint": grant.subscription_terms_fingerprint,
         "ceiling_cents": 0,
@@ -159,6 +163,8 @@ async def check_phase(
     db: aiosqlite.Connection, host: str, order_id: int, phase: Phase
 ) -> dict:
     work, order, grant = await _current_grant(db, host, order_id)
+    if await quota.waiting(db, grant.binding):
+        return _reply(work, grant, phase, ready=False, reason="quota_exhausted")
     states = (
         orders._UNREDEEMED if phase == "before_redeem" else (orders.STATE_REDEEMED,)
     )
@@ -173,6 +179,15 @@ async def _record_effect(db, work_id: int, use: Use) -> dict | None:
     )
     previous = {row["action"]: row["thread_fingerprint"] for row in observed}
     thread = use.thread_fingerprint
+    if use.action == "quota_exhausted":
+        if thread is None:
+            matched = "exec" in previous and "completed" not in previous
+        else:
+            matched = previous.get("resume") == thread
+        if not matched:
+            raise _refused(409, "subscription_effect_not_available")
+        await quota.record_wait(db, use.context.binding)
+        return {"status": "recorded"}
     if use.action == "exec":
         allowed = not previous and thread is None
     elif use.action == "completed":
@@ -202,5 +217,7 @@ async def authorize(
             or use.terms_fingerprint != grant.subscription_terms_fingerprint
         ):
             raise _refused(409, "subscription_effect_binding_changed")
+        if use.action != "quota_exhausted" and await quota.waiting(db, grant.binding):
+            raise _refused(409, quota.WAITING)
         recorded = await _record_effect(db, work["id"], use)
         return recorded or _reply(work, grant, "before_exec", ready=True)

@@ -12,6 +12,10 @@ from hub.epic_plan_view import PlanDecision
 from hub.services import epic_plan_authority as authority
 from hub.services import epic_plan_subscription as subscription
 
+RETRYABLE_EXECUTOR_FAILURES = frozenset(
+    {"vm_failed", "setup_failed", "hub_unavailable", "timeout"}
+)
+
 
 def source_for(grant: authority.SpendingGrant) -> str:
     if grant.authority_kind == "included_subscription":
@@ -148,6 +152,17 @@ def binding_of(row: Any) -> authority.WorkBinding:
         principal_id=row["principal_id"],
         actor_principal_id=row["actor_principal_id"],
         project="receipt-split-calculator",
+    )
+
+
+async def executor_failure_reconciled(db: aiosqlite.Connection, work: Any) -> bool:
+    """A closed subscription failure can retry only before a model effect was authorized."""
+    if not subscription.is_subscription_source(work["authority_source"]):
+        return work["charged_cents"] is not None
+    return not await fetchall(
+        db,
+        "SELECT 1 FROM epic_plan_k8_effects WHERE work_id=? LIMIT 1",
+        (work["id"],),
     )
 
 

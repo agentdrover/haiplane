@@ -35,7 +35,6 @@ from hub.services.epic_plan_authority import (
 
 HOST: Literal["k8"] = "k8"
 _SHA = re.compile(r"^[0-9a-f]{40}$")
-_RETRYABLE = frozenset({"vm_failed", "setup_failed", "hub_unavailable", "timeout"})
 
 
 async def _agent(db: aiosqlite.Connection) -> int | None:
@@ -160,13 +159,15 @@ async def _attempt(
     last = rows[0]
     if last["order_state"] != "closed":
         return 0, "pilot_order_in_flight"
-    if last["charged_cents"] is None or not last["report_outcome"]:
+    if not last["report_outcome"] or not await spend.executor_failure_reconciled(
+        db, last
+    ):
         return 0, "pilot_previous_order_unreconciled"
     if last["attempt"] > limit:
         return 0, "pilot_retry_exhausted"
     if (
         last["report_outcome"] != "failed"
-        or last["report_reason_code"] not in _RETRYABLE
+        or last["report_reason_code"] not in spend.RETRYABLE_EXECUTOR_FAILURES
     ):
         return 0, "pilot_outcome_needs_decision"
     return int(last["attempt"]) + 1, ""
@@ -221,12 +222,17 @@ async def _locked_refusal(
         db,
         binding.task_id,
         binding.generation,
-        decision.snapshot.terms.technical_retries,
+        _executor_retry_limit(decision),
     )
     if reason:
         return reason
     if attempt != binding.attempt:
         return "pilot_attempt_moved"
+    if (
+        decision.snapshot.canary_retry
+        and attempt != decision.snapshot.canary_retry.attempt
+    ):
+        return "canary_retry_attempt_moved"
     return await quota.refusal(db, decision, grant) or await spend.refusal(
         db, decision, grant
     )
@@ -345,6 +351,10 @@ async def start_next(db: aiosqlite.Connection) -> tuple[int | None, str]:
         return None, exc.reason
     if "launch_bounded_executor" not in decision.snapshot.allowed_actions:
         return None, "pilot_execution_not_authorized"
+    if target is not None and await epic_plan_canary.executor_used(
+        db, decision.version
+    ):
+        return None, "canary_executor_already_reserved"
     if (
         transport.executor_transport(HOST) is None
         or transport.review_transport() is None
@@ -375,7 +385,7 @@ async def _prepare_order(
     task_id = int(task["id"])
     generation = int(task["submission_generation"] or 0) + 1
     attempt, reason = await _attempt(
-        db, task_id, generation, decision.snapshot.terms.technical_retries
+        db, task_id, generation, _executor_retry_limit(decision)
     )
     if not reason:
         binding, reason = await _binding(db, decision, task, generation, attempt)
@@ -399,6 +409,12 @@ async def _prepare_order(
         return None, reason
     await epic_plan_escalation.maybe_notify(db, decision, task, reason)
     return None, reason
+
+
+def _executor_retry_limit(decision: PlanDecision) -> int:
+    if retry := decision.snapshot.canary_retry:
+        return retry.attempt - 1
+    return decision.snapshot.terms.technical_retries
 
 
 async def _binding(
@@ -464,6 +480,7 @@ async def sweep(db: aiosqlite.Connection) -> None:
 
 async def _follow_review(db: aiosqlite.Connection) -> None:
     """The CI report can arrive after submission; retry its normal review door."""
+    from hub.services import epic_plan_gates as gates
     from hub.services import review_dispatch
 
     target = epic_plan_canary.configured_target()
@@ -476,8 +493,14 @@ async def _follow_review(db: aiosqlite.Connection) -> None:
             or not await epic_plan._under_pilot(db, task_id)
         ):
             continue
-        if await repo.get_review_dispatch_for_generation(
+        previous = await repo.get_review_dispatch_for_generation(
             db, task_id, int(task["submission_generation"] or 0)
+        )
+        if previous is None:
+            await review_dispatch.maybe_dispatch_review(db, task_id)
+        elif previous["status"] == "failed" and await gates.review_retry_source(
+            db, task, previous["id"]
         ):
-            continue
-        await review_dispatch.maybe_dispatch_review(db, task_id)
+            await review_dispatch.maybe_dispatch_review(
+                db, task_id, replaces_dispatch_id=previous["id"]
+            )

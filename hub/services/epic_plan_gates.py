@@ -298,6 +298,7 @@ async def reserve_review(
     principal_id: int | None,
     attempt: int,
     issue_access: bool = False,
+    retry_dispatch_id: int | None = None,
 ) -> tuple[bool, ReviewPermit | None]:
     """Reserve cap for one identifiable provider attempt, even across restart."""
     if not await managed(db, int(task["id"])):
@@ -358,11 +359,74 @@ async def reserve_review(
             ),
         )
         return False, None
-    return await _write_review_reservation(db, grant, issue_access=issue_access)
+    return await _write_review_reservation(
+        db, grant, issue_access=issue_access, retry_dispatch_id=retry_dispatch_id
+    )
+
+
+async def _failed_unsent_local_dispatch(db, work, dispatch_id: int | None):
+    if (
+        dispatch_id is None
+        or work["review_dispatch_id"] != dispatch_id
+        or work["review_send_started_at"] is not None
+        or not subscription.is_subscription_source(work["authority_source"])
+    ):
+        return None
+    return await _one(
+        db,
+        """SELECT d.* FROM review_dispatches d
+           WHERE d.id=? AND d.task_id=? AND d.submission_generation=?
+             AND d.channel='local' AND d.status='failed'
+             AND NOT EXISTS (SELECT 1 FROM machine_reviews m
+                 WHERE m.task_id=d.task_id AND m.submission_generation=d.submission_generation)""",
+        (dispatch_id, work["task_id"], work["generation"]),
+    )
+
+
+async def review_retry_source(db, task, dispatch_id: int):
+    decision, _, reason = await _scope(db, task)
+    if (
+        decision is None
+        or reason
+        or not subscription.is_subscription_decision(decision)
+    ):
+        return None
+    previous = await _one(
+        db,
+        """SELECT * FROM epic_plan_work WHERE task_id=? AND generation=?
+           AND phase='review' ORDER BY attempt DESC LIMIT 1""",
+        (task["id"], task["submission_generation"]),
+    )
+    if (
+        previous is None
+        or previous["attempt"] > decision.snapshot.terms.technical_retries
+        or previous["plan_version"] != decision.version
+        or previous["sha"] != task["submission_sha"]
+    ):
+        return None
+    dispatch = await _failed_unsent_local_dispatch(db, previous, dispatch_id)
+    return (dict(dispatch), previous["attempt"] + 1) if dispatch else None
+
+
+async def _reconciled_review_retry(db, previous, grant, retry_dispatch_id) -> bool:
+    if grant.authority_kind != "included_subscription":
+        return previous["charged_cents"] is not None
+    replacement = spend.binding_of(previous).model_copy(
+        update={"attempt": previous["attempt"] + 1}
+    )
+    return bool(
+        replacement == grant.binding
+        and previous["authority_source"] == spend.source_for(grant)
+        and await _failed_unsent_local_dispatch(db, previous, retry_dispatch_id)
+    )
 
 
 async def _write_review_reservation(
-    db: aiosqlite.Connection, grant: authority.SpendingGrant, *, issue_access: bool
+    db: aiosqlite.Connection,
+    grant: authority.SpendingGrant,
+    *,
+    issue_access: bool,
+    retry_dispatch_id: int | None = None,
 ) -> tuple[bool, ReviewPermit | None]:
     binding = grant.binding
     async with write_transaction(db):
@@ -423,11 +487,14 @@ async def _write_review_reservation(
                     if same
                     else (False, None)
                 )
-            if (
-                previous["attempt"] > binding.attempt
-                or previous["charged_cents"] is None
+            if previous[
+                "attempt"
+            ] > binding.attempt or not await _reconciled_review_retry(
+                db, previous, grant, retry_dispatch_id
             ):
                 return False, None
+        elif retry_dispatch_id is not None:
+            return False, None
         if refusal := await spend.refusal(db, decision, grant):
             from hub.services import epic_plan_escalation
 
@@ -556,6 +623,12 @@ async def begin_review_send(
         )
         if row is None or not _matches_unsent_review(
             row, reservation.grant, local_dispatch_id
+        ):
+            return False
+        if local_dispatch_id is not None and not await _one(
+            db,
+            "SELECT 1 FROM review_dispatches WHERE id=? AND channel='local' AND status='active'",
+            (local_dispatch_id,),
         ):
             return False
         task = await repo.get_task(db, row["task_id"])

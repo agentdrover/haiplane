@@ -9,8 +9,20 @@ from pydantic import ValidationError
 
 from hub import config, repository as repo
 from hub.db import fetchall, write_transaction
-from hub.epic_plan_view import CanaryTarget, PlanSnapshot, PlanTerms, PlanView
-from hub.services import admin, epic_plan, epic_plan_subscription, policy_change
+from hub.epic_plan_view import (
+    CanaryRetry,
+    CanaryTarget,
+    PlanSnapshot,
+    PlanTerms,
+    PlanView,
+)
+from hub.services import (
+    admin,
+    epic_plan,
+    epic_plan_spend,
+    epic_plan_subscription,
+    policy_change,
+)
 
 APPROVAL_TASK = 2462
 
@@ -60,14 +72,19 @@ async def managed(db: aiosqlite.Connection, task_id: int) -> bool:
     return bool(rows)
 
 
-async def _snapshot(db: aiosqlite.Connection, target: CanaryTarget) -> PlanSnapshot:
+async def _snapshot(
+    db: aiosqlite.Connection, target: CanaryTarget, *, first_approval: bool = False
+) -> PlanSnapshot:
     row = await repo.get_task(db, target.task_id)
     project = await repo.resolve_project_for_task(db, target.task_id)
     if (
         row is None
         or row["archived"]
         or row["task_type"] not in ("task", "subtask")
-        or row["branch"] != target.branch
+        or (
+            row["branch"] != target.branch
+            and not (first_approval and not row["branch"] and row["status"] == "open")
+        )
         or project is None
         or project["archived"]
         or project["status"] != "active"
@@ -134,11 +151,56 @@ def _runtime_blocker(target: CanaryTarget, snapshot: PlanSnapshot) -> str:
     return ""
 
 
+def _with_retry(snapshot: PlanSnapshot, retry: CanaryRetry | None) -> PlanSnapshot:
+    return snapshot.model_copy(update={"canary_retry": retry}) if retry else snapshot
+
+
+async def _retry_source(db, target: CanaryTarget, version: str):
+    rows = await fetchall(
+        db,
+        """SELECT w.*, o.state AS order_state, o.report_outcome, o.report_reason_code
+           FROM epic_plan_work w
+           JOIN executor_orders o ON o.id=w.executor_order_id
+           JOIN tasks t ON t.id=w.task_id
+           WHERE w.plan_version=? AND t.id=? AND t.status='open'
+             AND w.phase='executor' AND w.generation=COALESCE(t.submission_generation,0)+1
+             AND w.sha=? AND w.attempt=1
+             AND o.state='closed' AND o.report_outcome='failed'""",
+        (version, target.task_id, target.starting_sha),
+    )
+    if not rows:
+        return None
+    work = rows[0]
+    if (
+        not epic_plan_subscription.is_subscription_source(work["authority_source"])
+        or work["report_reason_code"] not in epic_plan_spend.RETRYABLE_EXECUTOR_FAILURES
+        or not await epic_plan_spend.executor_failure_reconciled(db, work)
+    ):
+        return None
+    return CanaryRetry(
+        previous_version=version, previous_order_id=work["executor_order_id"]
+    )
+
+
+async def _approval_snapshot(db, target: CanaryTarget, row) -> PlanSnapshot:
+    snapshot = await _snapshot(db, target, first_approval=row is None)
+    if row is None:
+        return snapshot
+    saved = PlanSnapshot.model_validate_json(row["snapshot"])
+    if saved.canary_retry is not None:
+        return _with_retry(snapshot, saved.canary_retry)
+    version = epic_plan._version(snapshot)
+    state, _ = epic_plan._decision_state(row, version, epic_plan._now())
+    if row["version"] != version or state not in {"expired", "revoked"}:
+        return snapshot
+    return _with_retry(snapshot, await _retry_source(db, target, version))
+
+
 async def read(db: aiosqlite.Connection, identity: config.TokenIdentity) -> PlanView:
     target = _require_target()
-    snapshot = await _snapshot(db, target)
-    version = epic_plan._version(snapshot)
     row = await epic_plan._decision_row(db, APPROVAL_TASK)
+    snapshot = await _approval_snapshot(db, target, row)
+    version = epic_plan._version(snapshot)
     decision = epic_plan._decision(row, version) if row else None
     return PlanView(
         version=version,
@@ -168,23 +230,29 @@ async def approve(db, version: str, identity: config.TokenIdentity):
         owner = target.owner_principal_id
         if not _is_owner(identity, owner) or not await _permit_owner(db, owner):
             epic_plan._refuse("canary_owner_session_required", 403)
-        snapshot = await _snapshot(db, target)
+        row = await epic_plan._decision_row(db, APPROVAL_TASK)
+        snapshot = await _approval_snapshot(db, target, row)
         if version != epic_plan._version(snapshot):
             epic_plan._refuse("canary_version_changed")
         if blocker := _runtime_blocker(target, snapshot):
             epic_plan._refuse(blocker)
-        row = await epic_plan._decision_row(db, APPROVAL_TASK)
-        if row:
-            if row["version"] != version:
-                epic_plan._refuse("canary_previous_approval_exists")
+        if row and row["version"] == version:
+            epic_plan._refuse_inactive_signature(row, epic_plan._now())
             return epic_plan._decision(row, version)
+        if row and (
+            snapshot.canary_retry is None
+            or snapshot.canary_retry.previous_version != row["version"]
+        ):
+            epic_plan._refuse("canary_previous_approval_exists")
         task = await repo.get_task(db, target.task_id)
         if (
             task is None
             or task["status"] != "open"
-            or await repo.list_executor_runs(db, target.task_id)
+            or (row is None and await repo.list_executor_runs(db, target.task_id))
         ):
             epic_plan._refuse("canary_target_already_started")
+        if not task["branch"]:
+            await repo.update_task(db, target.task_id, branch=target.branch)
         now = epic_plan._now()
         await db.execute(
             """INSERT INTO epic_plan_decisions
@@ -208,6 +276,11 @@ async def approve(db, version: str, identity: config.TokenIdentity):
                 "version": version,
                 "task_id": target.task_id,
                 "principal_id": owner,
+                **(
+                    {"retry_of": snapshot.canary_retry.model_dump()}
+                    if snapshot.canary_retry
+                    else {}
+                ),
             },
         )
         stored = await epic_plan._decision_row(db, APPROVAL_TASK)
@@ -246,10 +319,12 @@ async def terminate(db, body, identity: config.TokenIdentity):
 async def active(db: aiosqlite.Connection):
     target = _require_target()
     row = await epic_plan._decision_row(db, APPROVAL_TASK)
-    snapshot = await _snapshot(db, target)
-    version = epic_plan._version(snapshot)
     if row is None:
         epic_plan._refuse("canary_not_approved")
+    snapshot = await _snapshot(db, target)
+    saved = PlanSnapshot.model_validate_json(row["snapshot"])
+    snapshot = _with_retry(snapshot, saved.canary_retry)
+    version = epic_plan._version(snapshot)
     epic_plan._refuse_inactive_signature(row, epic_plan._now())
     if row["version"] != version or not await _permit_owner(
         db, target.owner_principal_id

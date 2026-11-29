@@ -33,6 +33,54 @@ def freeze(monkeypatch):
     monkeypatch.setattr(local.time, "time", lambda: NOW)
 
 
+@pytest.mark.parametrize(
+    ("guard", "reason"),
+    [
+        ("pin", "снимок исходников не соответствует SHA допуска"),
+        ("archive", "архив исходников для подписочного ревью недоступен"),
+        ("drain", "очередь подписочного ревью закрыта на выкладку"),
+        ("route", "маршрут подписочного ревью изменился или недоступен"),
+        ("delivery", "не удалось обновить код доставки отчёта"),
+        ("late_route", "маршрут подписочного ревью изменился или недоступен"),
+        ("authority", "допуск к отправке подписочного ревью отклонён"),
+    ],
+)
+async def test_subscription_review_records_the_guard_that_refused_launch(
+    guard, reason, monkeypatch
+):
+    route = cursor.CursorRoute(profile=None, spool="/fixture/reviews")
+    permit = SimpleNamespace(
+        grant=SimpleNamespace(binding=SimpleNamespace(sha="signed"))
+    )
+    snapshot = SimpleNamespace(sha="other" if guard == "pin" else "signed")
+    prompt_at_slot = AsyncMock(return_value="stale" if guard == "delivery" else "fresh")
+    start = AsyncMock()
+    monkeypatch.setattr(local, "_run_via_runner", start)
+    monkeypatch.setattr(
+        local, "_snapshot_bytes", lambda _: None if guard == "archive" else b"archive"
+    )
+    monkeypatch.setattr(local, "_fresh_drain_marker", lambda _: guard == "drain")
+    routes = iter(
+        (None if guard == "route" else route, None if guard == "late_route" else route)
+    )
+    monkeypatch.setattr(cursor, "configured_route", lambda: next(routes))
+    monkeypatch.setattr(cursor, "_begin", AsyncMock(return_value=False))
+    local._REFUSAL.set("причина из предыдущего запроса")
+
+    result = await cursor.run_review(
+        cursor.CursorRun(route, permit),
+        "stale",
+        snapshot=snapshot,
+        prompt_at_slot=prompt_at_slot,
+        db_path=None,
+        live_db=None,
+        dispatch_id=1,
+    )
+    assert result is None
+    assert local.refusal() == reason
+    start.assert_not_awaited()
+
+
 def test_claim_and_start_are_fenced_and_result_receipt_can_repeat(tmp_path):
     job = submit(tmp_path)
     assert remote.next_job(tmp_path, TERMS, NOW) == job

@@ -129,25 +129,30 @@ async def dispatch_if_managed(
             ),
         )
         return False
-    if replaces_dispatch_id is not None:
+    retry = (
+        await gates.review_retry_source(db, task, replaces_dispatch_id)
+        if replaces_dispatch_id is not None
+        else None
+    )
+    if replaces_dispatch_id is not None and retry is None:
         return False
     if not await review_dispatch._claim_the_order(
-        db, task["id"], generation, force_profile, None, ""
+        db, task["id"], generation, force_profile, replaces_dispatch_id, ""
     ):
         return False
     try:
         return await _dispatch(
-            db, task, route, branch, generation, force_profile, force_model
+            db, task, route, branch, generation, force_profile, force_model, retry
         )
     finally:
         await review_dispatch._release_the_order(
-            db, task["id"], generation, force_profile, None, ""
+            db, task["id"], generation, force_profile, replaces_dispatch_id, ""
         )
         await db.commit()
 
 
 async def _dispatch(
-    db, task, route, branch, generation, force_profile, force_model
+    db, task, route, branch, generation, force_profile, force_model, retry=None
 ) -> bool:
     from hub.services import review_dispatch
 
@@ -178,14 +183,16 @@ async def _dispatch(
         )
     ):
         return False
+    previous, attempt = retry if retry is not None else (None, 1)
     ready, permit = await gates.reserve_review(
         db,
         task,
         channel="local",
         model=model,
         principal_id=principal,
-        attempt=1,
+        attempt=attempt,
         issue_access=True,
+        retry_dispatch_id=previous["id"] if previous is not None else None,
     )
     if not ready or permit is None or permit.reconcile or not permit.access_code:
         return False
@@ -201,13 +208,12 @@ async def _dispatch(
         "Grok через подписочный Cursor CLI",
         principal,
         generation,
-        None,
+        previous,
         False,
+        subscription_reservation=permit,
     )
     if dispatch_id is None:
         return False
-    await gates.attach_dispatch(db, permit, dispatch_id)
-    await db.commit()
     await review_dispatch._start_local_run(
         db,
         dispatch_id,
@@ -248,22 +254,40 @@ async def run_review(
     live_db,
     dispatch_id,
 ) -> local_reviewer.LocalRun | None:
+    local_reviewer._REFUSAL.set("")
     if snapshot is None or snapshot.sha != run.permit.grant.binding.sha:
+        local_reviewer._REFUSAL.set("снимок исходников не соответствует SHA допуска")
         return None
     data = local_reviewer._snapshot_bytes(snapshot)
     if not data:
+        local_reviewer._REFUSAL.set(
+            "архив исходников для подписочного ревью недоступен"
+        )
         return None
     async with local_reviewer._HOST_BUDGET:
-        if configured_route() != run.route or local_reviewer._fresh_drain_marker(
-            run.route.spool
-        ):
+        if local_reviewer._fresh_drain_marker(run.route.spool):
+            local_reviewer._REFUSAL.set(
+                "очередь подписочного ревью закрыта на выкладку"
+            )
+            return None
+        if configured_route() != run.route:
+            local_reviewer._REFUSAL.set(
+                "маршрут подписочного ревью изменился или недоступен"
+            )
             return None
         fresh_prompt = await prompt_at_slot(prompt)
-        if fresh_prompt == prompt or configured_route() != run.route:
+        if fresh_prompt == prompt:
+            local_reviewer._REFUSAL.set("не удалось обновить код доставки отчёта")
+            return None
+        if configured_route() != run.route:
+            local_reviewer._REFUSAL.set(
+                "маршрут подписочного ревью изменился или недоступен"
+            )
             return None
         if not run.route.remote and not await _begin(
             db_path, live_db, dispatch_id, run
         ):
+            local_reviewer._REFUSAL.set("допуск к отправке подписочного ревью отклонён")
             return None
         bound_prompt = review_snapshot.resolve_path(
             fresh_prompt, snapshot.placeholder, review_snapshot.RUNNER_PATH

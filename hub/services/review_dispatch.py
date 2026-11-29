@@ -5598,6 +5598,8 @@ async def _insert_local_dispatch(
     generation: int,
     late_report_recheck: dict[str, Any] | None,
     second_door: bool,
+    *,
+    subscription_reservation: Any = None,
 ) -> tuple[int | None, str]:
     """Строка локального заказа, лента и событие — одна транзакция (#1653).
 
@@ -5667,10 +5669,16 @@ async def _insert_local_dispatch(
                 "channel": LOCAL_CHANNEL,
             },
         )
+        if subscription_reservation is not None:
+            from hub.services import epic_plan_gates
+
+            await epic_plan_gates.attach_dispatch(
+                db, subscription_reservation, dispatch_id
+            )
         await db.commit()
         return dispatch_id, run_id
     except BaseException:
-        if second_door:
+        if second_door or subscription_reservation is not None:
             await db.rollback()
         raise
 

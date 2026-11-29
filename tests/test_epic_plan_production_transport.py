@@ -510,8 +510,8 @@ async def production_canary(db, monkeypatch, prepared):  # noqa: F811
     _production_route(monkeypatch)
     project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
     await db.execute(
-        """INSERT INTO tasks (id,task_type,status,project_id,title,branch,dor_passed)
-           VALUES (2470,'task','open',?,'Fixture verification','task-2470/verification',1)""",
+        """INSERT INTO tasks (id,task_type,status,project_id,title,dor_passed)
+           VALUES (2470,'task','open',?,'Fixture verification',1)""",
         (project["id"],),
     )
     await db.execute(

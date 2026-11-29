@@ -59,6 +59,12 @@ class PlanDispatchAuthority(BaseModel):
     review_subscription: SubscriptionEvidence | None = None
 
 
+class CanaryRetry(BaseModel):
+    previous_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    previous_order_id: int = Field(gt=0)
+    attempt: Literal[2] = 2
+
+
 class PlanSnapshot(BaseModel):
     schema_version: Literal["1", "2", "3"] = "1"
     epic_id: int
@@ -72,6 +78,9 @@ class PlanSnapshot(BaseModel):
     allowed_actions: list[str]
     exceptions: list[str]
     dispatch_authority: PlanDispatchAuthority | None = None
+    canary_retry: CanaryRetry | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     nodes: list[PlanNode]
 
 
