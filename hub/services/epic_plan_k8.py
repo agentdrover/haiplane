@@ -35,7 +35,7 @@ class Use(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     version: Literal[2]
-    action: Literal["exec", "completed", "resume", "quota_exhausted"]
+    action: Literal["exec", "completed", "resume", "quota_exhausted", "quota_recovered"]
     context: Context
     account_fingerprint: str = Field(pattern=_HASH)
     terms_fingerprint: str = Field(pattern=_HASH)
@@ -165,10 +165,67 @@ async def check_phase(
     work, order, grant = await _current_grant(db, host, order_id)
     if await quota.waiting(db, grant.binding):
         return _reply(work, grant, phase, ready=False, reason="quota_exhausted")
+    if phase == "before_exec" and await _awaiting_effect_reconciliation(db, work["id"]):
+        return _reply(
+            work,
+            grant,
+            phase,
+            ready=False,
+            reason="subscription_effect_needs_reconciliation",
+        )
     states = (
         orders._UNREDEEMED if phase == "before_redeem" else (orders.STATE_REDEEMED,)
     )
     return _reply(work, grant, phase, ready=order["state"] in states)
+
+
+async def _awaiting_effect_reconciliation(db, work_id: int) -> bool:
+    return bool(
+        await fetchall(
+            db,
+            """SELECT 1 FROM epic_plan_k8_quota_receipts q
+           WHERE q.work_id=? AND q.recovered_at IS NOT NULL
+             AND (q.effect='resume' OR NOT EXISTS (
+               SELECT 1 FROM epic_plan_k8_effects e
+               WHERE e.work_id=q.work_id AND e.action='completed'))
+           LIMIT 1""",
+            (work_id,),
+        )
+    )
+
+
+async def _quota_receipt(db, work_id: int, use: Use, previous: dict) -> dict:
+    thread = use.thread_fingerprint
+    effect = "exec" if thread is None else "resume"
+    rows = await fetchall(
+        db,
+        """SELECT thread_fingerprint,recovered_at FROM epic_plan_k8_quota_receipts
+           WHERE work_id=? AND effect=?""",
+        (work_id, effect),
+    )
+    if rows:
+        receipt = rows[0]
+        if receipt["thread_fingerprint"] != thread:
+            raise _refused(409, "subscription_effect_not_available")
+        if use.action == "quota_recovered" and receipt["recovered_at"] is None:
+            await db.execute(
+                """UPDATE epic_plan_k8_quota_receipts SET recovered_at=?
+                   WHERE work_id=? AND effect=?""",
+                (datetime.now(UTC).isoformat(), work_id, effect),
+            )
+            await quota.resume(db, use.context.binding)
+        return {"status": "recorded"}
+    if use.action != "quota_exhausted" or effect not in previous:
+        raise _refused(409, "subscription_effect_not_available")
+    if (effect == "exec" and "completed" in previous) or previous[effect] != thread:
+        raise _refused(409, "subscription_effect_not_available")
+    await db.execute(
+        """INSERT INTO epic_plan_k8_quota_receipts (work_id,effect,thread_fingerprint)
+           VALUES (?,?,?)""",
+        (work_id, effect, thread),
+    )
+    await quota.record_wait(db, use.context.binding)
+    return {"status": "recorded"}
 
 
 async def _record_effect(db, work_id: int, use: Use) -> dict | None:
@@ -179,15 +236,8 @@ async def _record_effect(db, work_id: int, use: Use) -> dict | None:
     )
     previous = {row["action"]: row["thread_fingerprint"] for row in observed}
     thread = use.thread_fingerprint
-    if use.action == "quota_exhausted":
-        if thread is None:
-            matched = "exec" in previous and "completed" not in previous
-        else:
-            matched = previous.get("resume") == thread
-        if not matched:
-            raise _refused(409, "subscription_effect_not_available")
-        await quota.record_wait(db, use.context.binding)
-        return {"status": "recorded"}
+    if use.action in ("quota_exhausted", "quota_recovered"):
+        return await _quota_receipt(db, work_id, use, previous)
     if use.action == "exec":
         allowed = not previous and thread is None
     elif use.action == "completed":
@@ -217,7 +267,7 @@ async def authorize(
             or use.terms_fingerprint != grant.subscription_terms_fingerprint
         ):
             raise _refused(409, "subscription_effect_binding_changed")
-        if use.action != "quota_exhausted" and await quota.waiting(db, grant.binding):
+        if use.action in ("exec", "resume") and await quota.waiting(db, grant.binding):
             raise _refused(409, quota.WAITING)
         recorded = await _record_effect(db, work["id"], use)
         return recorded or _reply(work, grant, "before_exec", ready=True)

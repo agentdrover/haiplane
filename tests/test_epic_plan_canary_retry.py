@@ -12,6 +12,7 @@ from hub.services import (
     epic_plan_quota,
     executor_orders,
 )
+from tests.test_epic_plan_dispatch import _new_connection
 from tests.test_epic_plan_dispatch import keys, pilot, prepared  # noqa: F401
 from tests.test_epic_plan_production_transport import production_canary  # noqa: F401
 
@@ -75,9 +76,12 @@ async def test_repeat_requires_new_owner_decision_and_proven_absence_of_effect(
     assert (await epic_plan_dispatch.start_next(db))[0] is None
 
 
+@pytest.mark.parametrize("reconciled", [False, True])
 async def test_quota_rejection_holds_the_same_order_and_fences_a_second_send(
     db,
+    db_dsn,
     production_canary,  # noqa: F811
+    reconciled,
 ):
     _, identity, _ = production_canary
     draft = await epic_plan_canary.read(db, identity)
@@ -96,9 +100,12 @@ async def test_quota_rejection_holds_the_same_order_and_fences_a_second_send(
         terms_fingerprint=ready["subscription_terms_fingerprint"],
     )
     rejection = effect.model_copy(update={"action": "quota_exhausted"})
+    recovery = effect.model_copy(update={"action": "quota_recovered"})
     with pytest.raises(executor_orders.HostError):
         await epic_plan_k8.authorize(db, "k8", order, rejection)
     assert (await epic_plan_k8.authorize(db, "k8", order, effect))["status"] == "ready"
+    with pytest.raises(executor_orders.HostError):
+        await epic_plan_k8.authorize(db, "k8", order, recovery)
     for _ in range(2):
         assert await epic_plan_k8.authorize(db, "k8", order, rejection) == {
             "status": "recorded"
@@ -110,3 +117,49 @@ async def test_quota_rejection_holds_the_same_order_and_fences_a_second_send(
     with pytest.raises(executor_orders.HostError):
         await epic_plan_k8.authorize(db, "k8", order, effect)
     assert (await epic_plan_dispatch.start_next(db))[0] is None
+
+    thread = "a" * 64
+    continuation = effect.model_copy(
+        update={"action": "resume", "thread_fingerprint": thread}
+    )
+    if reconciled:
+        completed = continuation.model_copy(update={"action": "completed"})
+        assert await epic_plan_k8.authorize(db, "k8", order, completed) == {
+            "status": "recorded"
+        }
+        with pytest.raises(executor_orders.HostError):
+            await epic_plan_k8.authorize(db, "k8", order, continuation)
+
+    async with _new_connection(db_dsn) as restarted:
+        for receipt in (recovery, recovery, rejection):
+            assert await epic_plan_k8.authorize(restarted, "k8", order, receipt) == {
+                "status": "recorded"
+            }
+        assert not await epic_plan_quota.waiting(restarted, effect.context.binding)
+        phase = await epic_plan_k8.check_phase(restarted, "k8", order, "before_exec")
+        assert phase["context"] == offer["quota_context"]
+        with pytest.raises(executor_orders.HostError):
+            await epic_plan_k8.authorize(restarted, "k8", order, effect)
+        if not reconciled:
+            assert phase["reason"] == "subscription_effect_needs_reconciliation"
+            with pytest.raises(executor_orders.HostError):
+                await epic_plan_k8.authorize(restarted, "k8", order, continuation)
+            return
+        assert phase["status"] == "ready"
+        assert (await epic_plan_k8.authorize(restarted, "k8", order, continuation))[
+            "status"
+        ] == "ready"
+        denied = continuation.model_copy(update={"action": "quota_exhausted"})
+        assert await epic_plan_k8.authorize(restarted, "k8", order, denied) == {
+            "status": "recorded"
+        }
+        assert await epic_plan_k8.authorize(restarted, "k8", order, recovery) == {
+            "status": "recorded"
+        }
+        assert await epic_plan_quota.waiting(restarted, effect.context.binding)
+        refreshed = continuation.model_copy(update={"action": "quota_recovered"})
+        assert await epic_plan_k8.authorize(restarted, "k8", order, refreshed) == {
+            "status": "recorded"
+        }
+        with pytest.raises(executor_orders.HostError):
+            await epic_plan_k8.authorize(restarted, "k8", order, continuation)
