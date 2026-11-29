@@ -696,7 +696,11 @@ def test_cursor_starts_under_absolute_runtime_limit(monkeypatch, tmp_path):
 
 
 async def test_stop_fences_new_sends_and_keeps_pending_attempt(
-    client, db, db_dsn, monkeypatch, prepared  # noqa: F811
+    client,
+    db,
+    db_dsn,
+    monkeypatch,
+    prepared,  # noqa: F811
 ):
     from hub.poller import _sweep_epic_plan
     from hub.services import epic_plan_dispatch as dispatch
