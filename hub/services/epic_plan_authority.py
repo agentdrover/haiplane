@@ -65,12 +65,26 @@ class SpendingGrant(BaseModel):
         )
 
 
+class SubscriptionSettlement(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    provider: Literal["OpenAI", "Cursor"]
+    channel: Literal["codex_cli_subscription", "cursor_cli_subscription"]
+    account_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    terms_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    provider_event_id: str = Field(pattern=r"^[A-Za-z0-9._:-]{12,128}$")
+    evidence_ref: str = Field(pattern=r"^[A-Za-z0-9._:-]{12,128}$")
+    invoked_at: AwareDatetime
+    settled_at: AwareDatetime
+
+
 class ChargeReceipt(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     reference: str
     binding: WorkBinding
     charged_cents: int = Field(ge=0, le=1_000_000_000)
+    subscription: SubscriptionSettlement | None = None
 
 
 def _endpoint() -> tuple[str, str] | None:
