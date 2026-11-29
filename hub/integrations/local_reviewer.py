@@ -1311,14 +1311,15 @@ def _runner_not_ready() -> list[str]:
     return missing + runner_problem()
 
 
-def runner_problem() -> list[str]:
+def runner_problem(spool: str | None = None) -> list[str]:
     """Названная причина, если службы-исполнителя нет или она не отвечает.
 
     Спрашивается у системы, а не у настроек: служба «настроена» и при этом
     не запущена — именно такое состояние и надо назвать до заказа, а не после
     получаса ожидания.
     """
-    spool = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
+    if spool is None:
+        spool = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
     if not spool:
         return []  # отсутствие настройки уже названо в not_ready()
     if not os.path.isdir(spool):
@@ -1541,11 +1542,12 @@ async def _time_out(
 
 
 async def _run_via_runner(
-    prompt: str, limit: int, snapshot: bytes | None = None
+    prompt: str, limit: int, snapshot: bytes | None = None, *, spool: str | None = None
 ) -> LocalRun | None:
     """Прогон через службу-исполнитель. ``None`` — запуска не было."""
     started = time.monotonic()
-    spool = config.LOCAL_REVIEW_SPOOL_DIR.strip()
+    if spool is None:
+        spool = config.LOCAL_REVIEW_SPOOL_DIR.strip()
     publishing = asyncio.ensure_future(
         asyncio.to_thread(_submit_job_unless_draining, spool, prompt, limit, snapshot)
     )
@@ -1621,6 +1623,7 @@ class RunnerCapabilities:
     review_timeout_sec: int = 0
     max_timeout_sec: int = 0
     problem: str = ""
+    subscription_terms_fingerprint: str = ""
 
 
 def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
@@ -1646,14 +1649,18 @@ def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
             review_timeout_sec=int(timeouts.get("review_sec") or 0),
             max_timeout_sec=int(timeouts.get("max_sec") or 0),
             problem=str(block.get("advisor_problem") or ""),
+            subscription_terms_fingerprint=str(
+                block.get("subscription_terms_fingerprint") or ""
+            ),
         )
     except (TypeError, ValueError, AttributeError):
         return None
 
 
-def runner_capabilities() -> RunnerCapabilities | None:
+def runner_capabilities(spool: str | None = None) -> RunnerCapabilities | None:
     """Возможности службы по её heartbeat в spool; ``None`` — не прочитать."""
-    spool = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
+    if spool is None:
+        spool = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
     if not spool:
         return None
     try:

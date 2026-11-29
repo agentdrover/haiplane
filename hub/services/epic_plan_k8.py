@@ -1,0 +1,206 @@
+"""Versioned slot-runner admission for a subscription order."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+
+import aiosqlite
+from pydantic import BaseModel, ConfigDict, Field
+
+from hub.db import fetchall, write_transaction
+from hub.services import (
+    epic_plan,
+    epic_plan_gates as gates,
+    epic_plan_spend as spend,
+    epic_plan_subscription as subscription,
+    executor_orders as orders,
+)
+from hub.services.epic_plan_authority import SpendingGrant, WorkBinding
+
+Phase = Literal["before_redeem", "before_exec"]
+_HASH = r"^[0-9a-f]{64}$"
+
+
+class Context(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    order_id: int = Field(gt=0)
+    binding: WorkBinding
+    authority_ref: str = Field(pattern=r"^isub-[0-9a-f]{64}$")
+
+
+class Use(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    version: Literal[2]
+    action: Literal["exec", "completed", "resume"]
+    context: Context
+    account_fingerprint: str = Field(pattern=_HASH)
+    terms_fingerprint: str = Field(pattern=_HASH)
+    thread_fingerprint: str | None = Field(default=None, pattern=_HASH)
+
+
+class K8SubscriptionExecutor:
+    def __init__(self, profile: subscription.SubscriptionProfile) -> None:
+        self.profile = profile
+
+    def subscription(self):
+        return self.profile.evidence()
+
+    async def issue(
+        self, db, project, booking, grant: SpendingGrant
+    ) -> tuple[int, int]:
+        binding = grant.binding
+        if (
+            binding.phase != "executor"
+            or binding.host != "k8"
+            or binding.model != self.profile.model
+            or binding.task_id != int(booking.task["id"])
+            or binding.generation != int(booking.task["submission_generation"] or 0) + 1
+            or booking.host["name"] != binding.host
+            or project["slug"] != binding.project
+        ):
+            raise _refused(409, "pilot_subscription_binding_changed")
+        current = await _active(db)
+        if subscription.grant(current, binding) != grant:
+            raise _refused(409, "pilot_subscription_grant_unavailable")
+        return await orders._issue_atomically(
+            db,
+            project,
+            booking,
+            issuer_principal_id=binding.principal_id,
+            pilot_start=(binding.sha, binding.model),
+        )
+
+
+def _refused(status: int, reason: str) -> orders.HostError:
+    return orders.HostError(status, {"reason": reason})
+
+
+async def _active(db: aiosqlite.Connection):
+    try:
+        return await epic_plan.active_decision(db)
+    except epic_plan.PlanRefusal as exc:
+        raise _refused(409, exc.reason) from exc
+
+
+async def _work(db: aiosqlite.Connection, order_id: int) -> Any:
+    rows = await fetchall(
+        db, "SELECT * FROM epic_plan_work WHERE executor_order_id=?", (order_id,)
+    )
+    row = rows[0] if rows else None
+    if row is not None and subscription.is_subscription_source(row["authority_source"]):
+        return row
+    return None
+
+
+def _context(work: Any) -> Context:
+    return Context(
+        order_id=work["executor_order_id"],
+        binding=spend.binding_of(work),
+        authority_ref=work["authority_ref"],
+    )
+
+
+async def delivery_fields(
+    db: aiosqlite.Connection, order_id: int, *, subscription_v2: bool
+) -> dict | None:
+    work = await _work(db, order_id)
+    if work is None:
+        return {}
+    if not subscription_v2:
+        return None
+    return {"quota_required": True, "quota_context": _context(work).model_dump()}
+
+
+async def _current_grant(db, host, order_id):
+    work = await _work(db, order_id)
+    order = await orders._own_order(db, host, order_id)
+    if host != "k8" or work is None or order is None or work["host"] != host:
+        raise _refused(404, "subscription_order_not_found")
+    if isinstance(await orders._enabled_host(db, host), str):
+        raise _refused(404, "subscription_order_not_found")
+    if refusal := await gates.by_order_refusal(db, order_id):
+        raise _refused(409, refusal)
+    context = _context(work)
+    current = await _active(db)
+    grant = subscription.grant(current, context.binding)
+    if (
+        grant is None
+        or grant.reference != context.authority_ref
+        or spend.source_for(grant) != work["authority_source"]
+        or grant.expires_at != datetime.fromisoformat(work["grant_expires_at"])
+        or order["task_id"] != context.binding.task_id
+        or order["generation"] != context.binding.generation
+    ):
+        raise _refused(409, "pilot_subscription_binding_changed")
+    return work, order, grant
+
+
+def _reply(work, grant: SpendingGrant, phase: Phase, *, ready: bool) -> dict:
+    now = datetime.now(UTC)
+    return {
+        "context": _context(work).model_dump(),
+        "phase": phase,
+        "status": "ready" if ready else "wait",
+        "state_version": 1,
+        "expires_at": min(grant.expires_at, now + timedelta(seconds=30)).isoformat(),
+        "decided_at": now.isoformat(),
+        "reason": "subscription_admitted" if ready else "order_state_not_ready",
+        "subscription_account_fingerprint": grant.subscription_account_fingerprint,
+        "subscription_terms_fingerprint": grant.subscription_terms_fingerprint,
+        "ceiling_cents": 0,
+        "hard_cap_enforced": True,
+    }
+
+
+async def check_phase(
+    db: aiosqlite.Connection, host: str, order_id: int, phase: Phase
+) -> dict:
+    work, order, grant = await _current_grant(db, host, order_id)
+    states = (
+        orders._UNREDEEMED if phase == "before_redeem" else (orders.STATE_REDEEMED,)
+    )
+    return _reply(work, grant, phase, ready=order["state"] in states)
+
+
+async def _record_effect(db, work_id: int, use: Use) -> dict | None:
+    observed = await fetchall(
+        db,
+        "SELECT action,thread_fingerprint FROM epic_plan_k8_effects WHERE work_id=?",
+        (work_id,),
+    )
+    previous = {row["action"]: row["thread_fingerprint"] for row in observed}
+    thread = use.thread_fingerprint
+    if use.action == "exec":
+        allowed = not previous and thread is None
+    elif use.action == "completed":
+        allowed = "exec" in previous and thread is not None and "resume" not in previous
+        if allowed and previous.get("completed") == thread:
+            return {"status": "recorded"}
+    else:
+        allowed = thread is not None and previous.get("completed") == thread
+    if not allowed or use.action in previous:
+        raise _refused(409, "subscription_effect_not_available")
+    await db.execute(
+        "INSERT INTO epic_plan_k8_effects(work_id,action,thread_fingerprint) VALUES(?,?,?)",
+        (work_id, use.action, thread),
+    )
+    return {"status": "recorded"} if use.action == "completed" else None
+
+
+async def authorize(
+    db: aiosqlite.Connection, host: str, order_id: int, use: Use
+) -> dict:
+    async with write_transaction(db):
+        work, order, grant = await _current_grant(db, host, order_id)
+        if (
+            order["state"] != orders.STATE_REDEEMED
+            or use.context != _context(work)
+            or use.account_fingerprint != grant.subscription_account_fingerprint
+            or use.terms_fingerprint != grant.subscription_terms_fingerprint
+        ):
+            raise _refused(409, "subscription_effect_binding_changed")
+        recorded = await _record_effect(db, work["id"], use)
+        return recorded or _reply(work, grant, "before_exec", ready=True)

@@ -181,6 +181,7 @@ class Config:
     # Доверенный владелец файлов advisor-model/advisor-timeout — root; из
     # окружения не настраивается (как unpacker_trusted_uid).
     conf_trusted_uid: int = 0
+    subscription_terms_fingerprint: str = ""
 
 
 def _advisor_argv_problem(argv: list[str]) -> str:
@@ -275,6 +276,16 @@ def load_config(env: Mapping[str, str]) -> Config:
                 "HAIPLANE_REVIEW_RUNNER_ARGV_ADVISOR: пользователь врапера advisor "
                 "должен совпадать с пользователем ревью (отдельные uid — вне MVP)"
             )
+    fingerprint = (
+        env.get("HAIPLANE_REVIEW_RUNNER_SUBSCRIPTION_TERMS_FINGERPRINT") or ""
+    ).strip()
+    if fingerprint and (
+        not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+        or len(argv) != 5
+        or argv[4] != "/usr/local/libexec/haiplane-cursor-de-review"
+        or advisor
+    ):
+        raise ConfigError("subscription requires the dedicated Cursor DE wrapper")
     return Config(
         spool=spool,
         argv=tuple(argv),
@@ -283,6 +294,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         wrapper_timeout=wrapper,
         reviewer_user=argv[3],
         advisor_argv=tuple(advisor),
+        subscription_terms_fingerprint=fingerprint,
         snapshot_max_bytes=_positive(
             env, "HAIPLANE_REVIEW_RUNNER_SNAPSHOT_MAX_BYTES", 64 * 1024 * 1024
         ),
@@ -588,6 +600,8 @@ def capabilities(cfg: Config) -> dict[str, object]:
     }
     if cfg.advisor_argv and problem:
         caps["advisor_problem"] = problem[:300]
+    if cfg.subscription_terms_fingerprint:
+        caps["subscription_terms_fingerprint"] = cfg.subscription_terms_fingerprint
     return caps
 
 

@@ -174,7 +174,7 @@ def _project_caps(project: aiosqlite.Row) -> tuple[float | None, int | None]:
 
 
 def _dispatch_authority() -> PlanDispatchAuthority | None:
-    from hub.services import epic_plan_transport
+    from hub.services import epic_plan_subscription, epic_plan_transport
     from hub.services.epic_plan_authority import configured_source_fingerprint
 
     executor = epic_plan_transport.executor_transport("k8")
@@ -185,7 +185,17 @@ def _dispatch_authority() -> PlanDispatchAuthority | None:
     review_terms = review.subscription()
     if execution_terms is None or review_terms is None:
         return None
-    source = configured_source_fingerprint()
+    pair = epic_plan_subscription.configured_profiles()
+    if pair is not None:
+        if (execution_terms, review_terms) != (
+            pair.executor.evidence(),
+            pair.review.evidence(),
+        ):
+            return None
+        source = pair.fingerprint
+    else:
+        source = configured_source_fingerprint()
+    review_model = pair.review.model if pair is not None else "grok-4.7"
     model = (config.env_get("EPIC_PLAN_EXECUTOR_MODEL", "") or "").strip()
     issuer = config.env_get("EPIC_PLAN_DISPATCH_PRINCIPAL_ID", "") or ""
     if (
@@ -193,7 +203,7 @@ def _dispatch_authority() -> PlanDispatchAuthority | None:
         or execution_terms.provider != "OpenAI"
         or execution_terms.model != model
         or review_terms.provider != "Cursor"
-        or review_terms.model != "grok-4.7"
+        or review_terms.model != review_model
         or not model
         or len(model) > 128
         or not issuer.isascii()

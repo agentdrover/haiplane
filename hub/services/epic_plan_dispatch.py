@@ -18,6 +18,7 @@ from hub.services import (
     epic_plan,
     epic_plan_quota as quota,
     epic_plan_spend as spend,
+    epic_plan_subscription as subscription,
     epic_plan_transport as transport,
     executor_orders as orders,
     executor_skill_bundle as skills,
@@ -90,10 +91,15 @@ async def review_route_ready(
     db: aiosqlite.Connection, project: Any, excluded: set[int]
 ) -> bool:
     from hub.integrations import cursor_cloud
-    from hub.services import epic_plan_gates, review_dispatch
+    from hub.services import epic_plan_cursor, epic_plan_gates, review_dispatch
 
-    if transport.review_transport() is None:
+    backend = transport.review_transport()
+    if backend is None:
         return False
+    if isinstance(backend, epic_plan_cursor.CursorRoute):
+        return bool(project["repo"]) and await epic_plan_gates.independent_reviewer(
+            db, await review_dispatch.local_reviewer_principal_id(db), excluded
+        )
     routes = await review_dispatch.review_reach(db, project_policy.forge_of(project))
     return (
         "cloud" in routes.ways
@@ -360,7 +366,11 @@ async def _prepare_order(
         if binding is not None:
             if await quota.waiting(db, binding, before_reset=True):
                 return None, quota.WAITING
-            grant = await get_grant(binding)
+            grant = (
+                subscription.grant(decision, binding)
+                if subscription.is_subscription_decision(decision)
+                else await get_grant(binding)
+            )
             if grant is not None and grant.covers(binding):
                 order, reason = await _write_order(db, grant)
                 if order is not None:

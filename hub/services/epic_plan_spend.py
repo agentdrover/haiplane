@@ -10,6 +10,14 @@ import aiosqlite
 from hub.db import fetchall, write_transaction
 from hub.epic_plan_view import PlanDecision
 from hub.services import epic_plan_authority as authority
+from hub.services import epic_plan_subscription as subscription
+
+
+def source_for(grant: authority.SpendingGrant) -> str:
+    if grant.authority_kind == "included_subscription":
+        pair = subscription.configured_profiles()
+        return pair.fingerprint if pair is not None else ""
+    return authority.configured_source_fingerprint()
 
 
 async def usage(db: aiosqlite.Connection, task_id: int) -> tuple[int, int, bool]:
@@ -27,6 +35,12 @@ async def usage(db: aiosqlite.Connection, task_id: int) -> tuple[int, int, bool]
 
 
 def subscription_refusal(decision: PlanDecision, grant: authority.SpendingGrant) -> str:
+    if subscription.is_subscription_decision(decision):
+        if subscription.grant(decision, grant.binding) != grant:
+            return "pilot_subscription_unverified"
+        return ""
+    if grant.authority_kind == "included_subscription":
+        return "pilot_subscription_unverified"
     snapshot = decision.snapshot
     if snapshot.terms.billing_mode != "included_only":
         return ""
@@ -68,6 +82,8 @@ async def refusal(
     total, leaf, exceeded = await usage(db, grant.binding.task_id)
     if exceeded:
         return "spending_cap_breached"
+    if grant.authority_kind == "included_subscription":
+        return ""
     budget = decision.snapshot
     project_ceiling = budget.project_leaf_ceiling_cents
     if project_ceiling is None:
@@ -106,7 +122,7 @@ async def record(
             binding.model,
             binding.principal_id,
             binding.actor_principal_id,
-            authority.configured_source_fingerprint(),
+            source_for(grant),
             grant.reference,
             grant.expires_at.isoformat(),
             grant.ceiling_cents,

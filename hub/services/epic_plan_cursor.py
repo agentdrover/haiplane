@@ -1,0 +1,223 @@
+"""Independent Grok review through an explicitly attested subscription runner."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, replace
+from typing import Any
+
+import aiosqlite
+
+from hub import config, db as hub_db
+from hub.integrations import local_reviewer, review_snapshot
+from hub.services import (
+    epic_plan_gates as gates,
+    epic_plan_subscription as subscription,
+)
+
+
+@dataclass(frozen=True)
+class CursorRoute:
+    profile: subscription.SubscriptionProfile
+    spool: str
+
+    def subscription(self):
+        return self.profile.evidence()
+
+
+@dataclass(frozen=True)
+class CursorRun:
+    route: CursorRoute
+    permit: gates.ReviewPermit
+
+
+def configured_route() -> CursorRoute | None:
+    profiles = subscription.configured_profiles()
+    spool = (config.env_get("EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", "") or "").strip()
+    if profiles is None or not os.path.isabs(spool):
+        return None
+    ordinary = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
+    if ordinary and os.path.realpath(spool) == os.path.realpath(ordinary):
+        return None
+    if local_reviewer.runner_problem(spool):
+        return None
+    capabilities = local_reviewer.runner_capabilities(spool)
+    profile = profiles.review
+    if (
+        capabilities is None
+        or capabilities.subscription_terms_fingerprint
+        != profile.evidence().terms_fingerprint
+        or 2 not in capabilities.job_versions
+    ):
+        return None
+    return CursorRoute(profile, spool)
+
+
+async def dispatch_if_managed(
+    db: aiosqlite.Connection,
+    task: dict[str, Any],
+    *,
+    branch: str,
+    generation: int,
+    force_profile: str,
+    force_model: str,
+    replaces_dispatch_id: int | None,
+) -> bool | None:
+    from hub.services import review_dispatch
+
+    if subscription.configured_profiles() is None or not await gates.managed(
+        db, task["id"]
+    ):
+        return None
+    route = configured_route()
+    if route is None:
+        await gates.note_review_blocker(
+            db,
+            task,
+            gates.ReviewBlocker(
+                "pilot_cursor_subscription_unavailable",
+                "operator",
+                "restore_subscription_runner",
+            ),
+        )
+        return False
+    if replaces_dispatch_id is not None:
+        return False
+    if not await review_dispatch._claim_the_order(
+        db, task["id"], generation, force_profile, None, ""
+    ):
+        return False
+    try:
+        return await _dispatch(
+            db, task, route, branch, generation, force_profile, force_model
+        )
+    finally:
+        await review_dispatch._release_the_order(
+            db, task["id"], generation, force_profile, None, ""
+        )
+        await db.commit()
+
+
+async def _dispatch(
+    db, task, route, branch, generation, force_profile, force_model
+) -> bool:
+    from hub.services import review_dispatch
+
+    principal = await review_dispatch.local_reviewer_principal_id(db)
+    model = await gates.select_review_model(db, task, force_model)
+    if principal is None or model != route.profile.model:
+        return False
+    order = await review_dispatch.prepare_review_order(
+        db,
+        task,
+        branch=branch,
+        generation=generation,
+        force_profile=force_profile,
+        principal_id=principal,
+        force_model=model,
+        inline_diff=True,
+        defer_access_code=True,
+    )
+    if (
+        order.model != model
+        or not order.access_code
+        or order.prompt.count(order.access_code) != 1
+        or order.snapshot is None
+        or order.snapshot.sha != task["submission_sha"]
+        or not local_reviewer._snapshot_bytes(order.snapshot)
+        or not await review_dispatch._submission_still_live(
+            db, task, branch, generation
+        )
+    ):
+        return False
+    ready, permit = await gates.reserve_review(
+        db,
+        task,
+        channel="local",
+        model=model,
+        principal_id=principal,
+        attempt=1,
+        issue_access=True,
+    )
+    if not ready or permit is None or permit.reconcile or not permit.access_code:
+        return False
+    order = replace(
+        order,
+        access_code=permit.access_code,
+        prompt=order.prompt.replace(order.access_code, permit.access_code, 1),
+    )
+    dispatch_id, _ = await review_dispatch._insert_local_dispatch(
+        db,
+        task,
+        order,
+        "Grok через подписочный Cursor CLI",
+        principal,
+        generation,
+        None,
+        False,
+    )
+    if dispatch_id is None:
+        return False
+    await gates.attach_dispatch(db, permit, dispatch_id)
+    await db.commit()
+    await review_dispatch._start_local_run(
+        db,
+        dispatch_id,
+        task["id"],
+        generation,
+        order.prompt,
+        order.access_code,
+        principal,
+        order.snapshot,
+        subscription_run=CursorRun(route, permit),
+    )
+    return True
+
+
+async def _begin(db_path, live_db, dispatch_id, run: CursorRun) -> bool:
+    if db_path:
+        target = await hub_db.connect(db_path)
+        try:
+            return await gates.begin_review_send(
+                target, run.permit, local_dispatch_id=dispatch_id
+            )
+        finally:
+            await target.close()
+    if live_db is None:
+        return False
+    return await gates.begin_review_send(
+        live_db, run.permit, local_dispatch_id=dispatch_id
+    )
+
+
+async def run_review(
+    run: CursorRun,
+    prompt: str,
+    *,
+    snapshot,
+    prompt_at_slot,
+    db_path,
+    live_db,
+    dispatch_id,
+) -> local_reviewer.LocalRun | None:
+    if snapshot is None or snapshot.sha != run.permit.grant.binding.sha:
+        return None
+    data = local_reviewer._snapshot_bytes(snapshot)
+    if not data:
+        return None
+    async with local_reviewer._HOST_BUDGET:
+        if configured_route() != run.route or local_reviewer._fresh_drain_marker(
+            run.route.spool
+        ):
+            return None
+        fresh_prompt = await prompt_at_slot(prompt)
+        if fresh_prompt == prompt or configured_route() != run.route:
+            return None
+        if not await _begin(db_path, live_db, dispatch_id, run):
+            return None
+        bound_prompt = review_snapshot.resolve_path(
+            fresh_prompt, snapshot.placeholder, review_snapshot.RUNNER_PATH
+        )
+        return await local_reviewer._run_via_runner(
+            bound_prompt, config.LOCAL_REVIEW_TIMEOUT_SEC, data, spool=run.route.spool
+        )
