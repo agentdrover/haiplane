@@ -17,7 +17,7 @@ from hub.integrations import local_reviewer as spool_protocol
 _JOB_NAME = re.compile(r"job-[0-9a-f]{16}")
 _NONCE = re.compile(r"[0-9a-f]{32}")
 _WORKER_KEY = re.compile(r"[0-9a-f]{64}")
-_STARTED = "subscription-started"
+_STARTED = spool_protocol.SPOOL_SUBSCRIPTION_STARTED
 RESULT_CAP = spool_protocol.SPOOL_RESULT_MAX_BYTES
 _PARTS = {
     "job": (spool_protocol.SPOOL_JOB, 4096),

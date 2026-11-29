@@ -187,3 +187,41 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
     assert (
         await call("finish", **holder, result={**receipt, "output": "changed"})
     ).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_same_hub_review_waits_for_de_and_then_accepts_receipt(
+    monkeypatch, tmp_path
+):
+    import asyncio
+
+    monkeypatch.setattr(local, "RUNNER_POLL_SEC", 0)
+    job = submit(tmp_path, authority=b"fixture")
+    folder = tmp_path / job
+    assert local._runner_silent(str(folder))
+    waiting = asyncio.create_task(
+        local._await_remote_review(str(folder), 60, local.time.monotonic(), NOW + 30)
+    )
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    assert folder.is_dir() and not (folder / local.SPOOL_CANCEL).exists()
+
+    assert remote.heartbeat(tmp_path, TERMS, NOW)
+    assert remote.claim(tmp_path, job, FIRST, TERMS, NOW)
+    assert remote.start(tmp_path, job, FIRST, TERMS, NOW)
+    assert remote.finish(tmp_path, job, FIRST, {"status": "ok", "rc": 0})
+    result = await waiting
+    assert result is not None and result.rc == 0
+
+
+@pytest.mark.asyncio
+async def test_expired_unaccepted_hub_review_is_cancelled(tmp_path, monkeypatch):
+    job = submit(tmp_path, deadline=NOW + 1, authority=b"fixture")
+    folder = tmp_path / job
+    monkeypatch.setattr(local.time, "time", lambda: NOW + 2)
+    result = await local._await_remote_review(
+        str(folder), 60, local.time.monotonic(), NOW + 1
+    )
+    assert result is None
+    assert (folder / local.SPOOL_CANCEL).is_file()
+    assert not remote.start(tmp_path, job, FIRST, TERMS, NOW + 2)

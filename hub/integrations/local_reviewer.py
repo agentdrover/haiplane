@@ -1075,6 +1075,7 @@ SPOOL_CANCEL = "cancel"
 SPOOL_RESULT = "result.json"
 SPOOL_HEARTBEAT = "heartbeat"
 SPOOL_SUBSCRIPTION_AUTHORITY = "subscription-authority.json"
+SPOOL_SUBSCRIPTION_STARTED = "subscription-started"
 SPOOL_SNAPSHOT = review_snapshot.SPOOL_SNAPSHOT
 JOB_VERSION = 1
 # Задание со снимком исходников (#1599): старая служба знает только 1 и
@@ -1547,6 +1548,25 @@ async def _await_result(
         await asyncio.sleep(RUNNER_POLL_SEC)
 
 
+async def _await_remote_review(
+    jobdir: str, limit: int, started: float, start_before: int
+) -> LocalRun | None:
+    accepted = os.path.join(jobdir, SPOOL_SUBSCRIPTION_STARTED)
+    deadline = started + limit
+    while True:
+        result = _read_result(jobdir)
+        if result is not None:
+            return _result_to_run(result, started)
+        if time.monotonic() >= deadline:
+            return await _time_out(jobdir, started)
+        if time.time() >= start_before and not os.path.exists(accepted):
+            _cancel_job(jobdir, withdraw=False)
+            _REFUSAL.set("Cursor review start permission expired while waiting for k8")
+            return None
+        # A brief loss of DE must not delete the same job or its pending receipt.
+        await asyncio.sleep(RUNNER_POLL_SEC)
+
+
 async def _time_out(
     jobdir: str, started: float, *, cancelled: bool = False
 ) -> LocalRun:
@@ -1616,7 +1636,12 @@ async def _run_via_runner(
         _REFUSAL.set(f"задание не записано в очередь службы: {exc}")
         return None
     try:
-        run = await _await_result(jobdir, limit, started)
+        if subscription is not None and subscription.authority is not None:
+            run = await _await_remote_review(
+                jobdir, limit, started, subscription.start_before
+            )
+        else:
+            run = await _await_result(jobdir, limit, started)
         if run is None and snapshot is not None:
             _REFUSAL.set(_old_runner_hint(refusal()))
         return run
