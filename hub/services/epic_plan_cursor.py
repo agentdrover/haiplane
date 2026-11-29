@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -47,7 +48,7 @@ def configured_route() -> CursorRoute | None:
         capabilities is None
         or capabilities.subscription_terms_fingerprint
         != profile.evidence().terms_fingerprint
-        or 2 not in capabilities.job_versions
+        or local_reviewer.JOB_VERSION_SUBSCRIPTION not in capabilities.job_versions
     ):
         return None
     return CursorRoute(profile, spool)
@@ -65,8 +66,13 @@ async def dispatch_if_managed(
 ) -> bool | None:
     from hub.services import review_dispatch
 
-    if subscription.configured_profiles() is None or not await gates.managed(
-        db, task["id"]
+    from hub.services import epic_plan_canary
+
+    if not await gates.managed(db, task["id"]):
+        return None
+    if (
+        subscription.configured_profiles() is None
+        and not await epic_plan_canary.managed(db, task["id"])
     ):
         return None
     route = configured_route()
@@ -219,5 +225,14 @@ async def run_review(
             fresh_prompt, snapshot.placeholder, review_snapshot.RUNNER_PATH
         )
         return await local_reviewer._run_via_runner(
-            bound_prompt, config.LOCAL_REVIEW_TIMEOUT_SEC, data, spool=run.route.spool
+            bound_prompt,
+            config.LOCAL_REVIEW_TIMEOUT_SEC,
+            data,
+            spool=run.route.spool,
+            subscription=local_reviewer.SubscriptionJob(
+                terms_fingerprint=run.route.profile.evidence().terms_fingerprint,
+                start_before=int(
+                    min(run.permit.grant.expires_at.timestamp(), time.time() + 120)
+                ),
+            ),
         )

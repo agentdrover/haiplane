@@ -1,0 +1,272 @@
+"""Separate owner approval for one configured verification leaf."""
+
+import re
+from datetime import timedelta
+from pathlib import Path
+
+import aiosqlite
+from pydantic import ValidationError
+
+from hub import config, repository as repo
+from hub.db import fetchall, write_transaction
+from hub.epic_plan_view import CanaryTarget, PlanSnapshot, PlanTerms, PlanView
+from hub.services import admin, epic_plan, epic_plan_subscription, policy_change
+
+APPROVAL_TASK = 2462
+
+
+def _installed_release() -> str:
+    try:
+        path = Path(__file__).resolve().parents[2] / ".deploy-sha"
+        with path.open(encoding="ascii") as stamp:
+            sha = stamp.read(64).strip()
+    except (OSError, UnicodeError):
+        return ""
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
+
+
+# Pin the CI stamp for this process across any later live-tree update.
+INSTALLED_RELEASE = _installed_release()
+
+
+def configured_target() -> CanaryTarget | None:
+    raw = config.env_get("EPIC_PLAN_CANARY_TARGET", "") or ""
+    if not raw or len(raw) > 4096:
+        return None
+    try:
+        target = CanaryTarget.model_validate_json(raw)
+    except ValidationError:
+        return None
+    if (
+        not target.branch.startswith(f"task-{target.task_id}/")
+        or target.task_id in epic_plan.INCLUDED
+        or target.task_id == APPROVAL_TASK
+    ):
+        return None
+    return target
+
+
+async def managed(db: aiosqlite.Connection, task_id: int) -> bool:
+    target = configured_target()
+    if target is not None and target.task_id == task_id:
+        return True
+    # Disabling configuration must not send a previously signed leaf down a legacy path.
+    rows = await fetchall(
+        db,
+        """SELECT 1 FROM epic_plan_decisions d, json_each(d.snapshot,'$.nodes') node
+           WHERE d.epic_id=? AND json_extract(node.value,'$.task_id')=? LIMIT 1""",
+        (APPROVAL_TASK, task_id),
+    )
+    return bool(rows)
+
+
+async def _snapshot(db: aiosqlite.Connection, target: CanaryTarget) -> PlanSnapshot:
+    row = await repo.get_task(db, target.task_id)
+    project = await repo.resolve_project_for_task(db, target.task_id)
+    if (
+        row is None
+        or row["archived"]
+        or row["task_type"] not in ("task", "subtask")
+        or row["branch"] != target.branch
+        or project is None
+        or project["archived"]
+        or project["status"] != "active"
+        or project["slug"] != epic_plan.PROJECT
+        or project["repo"] != target.repository
+    ):
+        epic_plan._refuse("canary_target_changed")
+    terms = PlanTerms(
+        billing_mode="included_only",
+        quota_action="wait_for_reset",
+        duration_days=1,
+        total_cents=0,
+        leaf_cents=0,
+        technical_retries=0,
+    )
+    dispatch = epic_plan._dispatch_authority()
+    node = await epic_plan._node(db, row, int(project["id"]))
+    return PlanSnapshot(
+        schema_version="3",
+        epic_id=APPROVAL_TASK,
+        project=epic_plan.PROJECT,
+        owner_principal_id=target.owner_principal_id,
+        project_policy_version=policy_change.policy_version(project),
+        execution_target_fingerprint=epic_plan._digest(
+            {
+                "target": target.model_dump(),
+                "routing": epic_plan._execution_target(project),
+            }
+        ),
+        project_leaf_ceiling_cents=0,
+        project_wip_limit=1,
+        terms=terms,
+        allowed_actions=[
+            *epic_plan.ACTIONS,
+            *(epic_plan.PAID_ACTIONS if dispatch else ()),
+        ],
+        exceptions=epic_plan.EXCEPTIONS,
+        dispatch_authority=dispatch,
+        nodes=[node.model_copy(update={"allowed": True, "leaf": True})],
+    )
+
+
+def _require_target() -> CanaryTarget:
+    target = configured_target()
+    if target is None:
+        epic_plan._refuse("canary_target_unassigned", 404)
+    return target
+
+
+def _is_owner(identity: config.TokenIdentity, owner: int) -> bool:
+    return identity.auth_source == "db_session" and epic_plan.can_decide(
+        identity, owner
+    )
+
+
+def _runtime_blocker(target: CanaryTarget, snapshot: PlanSnapshot) -> str:
+    if INSTALLED_RELEASE != target.hub_release_sha:
+        return "canary_release_not_verified"
+    dispatch = snapshot.dispatch_authority
+    if not dispatch or not epic_plan_subscription.is_subscription_source(
+        dispatch.budget_source_fingerprint
+    ):
+        return "canary_runtime_unavailable"
+    return ""
+
+
+async def read(db: aiosqlite.Connection, identity: config.TokenIdentity) -> PlanView:
+    target = _require_target()
+    snapshot = await _snapshot(db, target)
+    version = epic_plan._version(snapshot)
+    row = await epic_plan._decision_row(db, APPROVAL_TASK)
+    decision = epic_plan._decision(row, version) if row else None
+    return PlanView(
+        version=version,
+        snapshot=snapshot,
+        state=decision.state if decision else "draft",
+        reason=decision.reason if decision else "canary_not_approved",
+        decision=decision,
+        canary=target,
+        can_decide=_is_owner(identity, target.owner_principal_id),
+        dispatch_blocker=_runtime_blocker(target, snapshot),
+    )
+
+
+async def _permit_owner(db, owner_id: int) -> bool:
+    row = await admin.get_principal(db, owner_id)
+    return bool(
+        row
+        and row["kind"] == "human"
+        and row["status"] == "active"
+        and "tasks.human_gate" in await admin.get_principal_permissions(db, owner_id)
+    )
+
+
+async def approve(db, version: str, identity: config.TokenIdentity):
+    async with write_transaction(db):
+        target = _require_target()
+        owner = target.owner_principal_id
+        if not _is_owner(identity, owner) or not await _permit_owner(db, owner):
+            epic_plan._refuse("canary_owner_session_required", 403)
+        snapshot = await _snapshot(db, target)
+        if version != epic_plan._version(snapshot):
+            epic_plan._refuse("canary_version_changed")
+        if blocker := _runtime_blocker(target, snapshot):
+            epic_plan._refuse(blocker)
+        row = await epic_plan._decision_row(db, APPROVAL_TASK)
+        if row:
+            if row["version"] != version:
+                epic_plan._refuse("canary_previous_approval_exists")
+            return epic_plan._decision(row, version)
+        task = await repo.get_task(db, target.task_id)
+        if (
+            task is None
+            or task["status"] != "open"
+            or await repo.list_executor_runs(db, target.task_id)
+        ):
+            epic_plan._refuse("canary_target_already_started")
+        now = epic_plan._now()
+        await db.execute(
+            """INSERT INTO epic_plan_decisions
+               (epic_id,version,snapshot,approved_principal_id,approved_at,expires_at)
+               VALUES(?,?,?,?,?,?)""",
+            (
+                APPROVAL_TASK,
+                version,
+                snapshot.model_dump_json(),
+                owner,
+                now.isoformat(),
+                (now + timedelta(hours=24)).isoformat(),
+            ),
+        )
+        await repo.insert_event(
+            db,
+            kind="epic_plan_canary_approved",
+            task_id=APPROVAL_TASK,
+            actor="human",
+            payload={
+                "version": version,
+                "task_id": target.task_id,
+                "principal_id": owner,
+            },
+        )
+        return epic_plan._decision(
+            await epic_plan._decision_row(db, APPROVAL_TASK), version
+        )
+
+
+async def terminate(db, body, identity: config.TokenIdentity):
+    async with write_transaction(db):
+        row = await epic_plan._decision_row(db, APPROVAL_TASK)
+        if row is None or row["version"] != body.version:
+            epic_plan._refuse("canary_version_changed")
+        owner = row["approved_principal_id"]
+        if not _is_owner(identity, owner) or not await _permit_owner(db, owner):
+            epic_plan._refuse("canary_owner_session_required", 403)
+        if row["terminal_at"] is None:
+            await db.execute(
+                """UPDATE epic_plan_decisions SET terminal_state='revoked',terminal_principal_id=?,
+                   terminal_at=?,terminal_reason=? WHERE id=?""",
+                (owner, epic_plan._now().isoformat(), body.reason, row["id"]),
+            )
+            await repo.insert_event(
+                db,
+                kind="epic_plan_canary_revoked",
+                task_id=APPROVAL_TASK,
+                actor="human",
+                payload={"version": body.version, "principal_id": owner},
+            )
+        return epic_plan._decision(
+            await epic_plan._decision_row(db, APPROVAL_TASK), body.version
+        )
+
+
+async def active(db: aiosqlite.Connection):
+    target = _require_target()
+    row = await epic_plan._decision_row(db, APPROVAL_TASK)
+    snapshot = await _snapshot(db, target)
+    version = epic_plan._version(snapshot)
+    if row is None:
+        epic_plan._refuse("canary_not_approved")
+    epic_plan._refuse_inactive_signature(row, epic_plan._now())
+    if row["version"] != version or not await _permit_owner(
+        db, target.owner_principal_id
+    ):
+        epic_plan._refuse("canary_version_changed")
+    if blocker := _runtime_blocker(target, snapshot):
+        epic_plan._refuse(blocker)
+    fresh = await epic_plan._decision_row(db, APPROVAL_TASK)
+    if fresh is None or fresh["id"] != row["id"]:
+        epic_plan._refuse("canary_version_changed")
+    epic_plan._refuse_inactive_signature(fresh, epic_plan._now())
+    return epic_plan._decision(fresh, version)
+
+
+async def executor_used(db: aiosqlite.Connection, version: str) -> bool:
+    return bool(
+        await fetchall(
+            db,
+            "SELECT 1 FROM epic_plan_work WHERE plan_version=? AND phase='executor' LIMIT 1",
+            (version,),
+        )
+    )

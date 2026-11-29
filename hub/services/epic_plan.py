@@ -354,6 +354,10 @@ async def read_plan(
     epic_id: int,
     identity: config.TokenIdentity,
 ) -> PlanView:
+    from hub.services import epic_plan_canary
+
+    if epic_id == epic_plan_canary.APPROVAL_TASK:
+        return await epic_plan_canary.read(db, identity)
     current = await snapshot(db, epic_id)
     version = _version(current)
     row = await _decision_row(db, epic_id)
@@ -407,8 +411,11 @@ async def approve(
     version: str,
     identity: config.TokenIdentity,
 ) -> PlanDecision:
+    from hub.services import epic_plan_canary
     from hub.services.epic_plan_admission import prepare_drafts, open_prepared_drafts
 
+    if epic_id == epic_plan_canary.APPROVAL_TASK:
+        return await epic_plan_canary.approve(db, version, identity)
     await _authorize(db, identity)
     proposed = await snapshot(db, epic_id)
     if existing := await _decision_row(db, epic_id, version):
@@ -467,6 +474,10 @@ async def terminate(
     body: PlanTerminate,
     identity: config.TokenIdentity,
 ) -> PlanDecision:
+    from hub.services import epic_plan_canary
+
+    if epic_id == epic_plan_canary.APPROVAL_TASK:
+        return await epic_plan_canary.terminate(db, body, identity)
     async with write_transaction(db):
         owner = await _authorize(db, identity)
         current = await snapshot(db, epic_id)
@@ -500,7 +511,11 @@ async def terminate(
 
 
 async def _under_pilot(db: aiosqlite.Connection, task_id: int) -> bool:
+    from hub.services import epic_plan_canary
+
     if task_id not in INCLUDED:
+        if await epic_plan_canary.managed(db, task_id):
+            return True
         rows = await fetchall(
             db,
             """WITH RECURSIVE ancestry(id, parent_id) AS (
@@ -538,10 +553,12 @@ async def start_blocker(
 async def _pilot_start_blocker(
     db: aiosqlite.Connection, task_id: int
 ) -> dict[str, Any] | None:
-    if task_id not in LEAVES:
+    from hub.services import epic_plan_canary
+
+    if task_id not in LEAVES and not await epic_plan_canary.managed(db, task_id):
         return {"reason": "plan_task_excluded", "task_id": task_id}
     try:
-        decision = await active_decision(db)
+        decision = await active_decision(db, task_id=task_id)
     except PlanRefusal as exc:
         return {"reason": exc.reason, "task_id": task_id}
     current = decision.snapshot
@@ -572,8 +589,15 @@ def _refuse_inactive_signature(row: aiosqlite.Row | None, now: datetime) -> None
             _refuse(reason)
 
 
-async def active_decision(db: aiosqlite.Connection) -> PlanDecision:
+async def active_decision(
+    db: aiosqlite.Connection, *, task_id: int | None = None
+) -> PlanDecision:
     """Prove the signed plan is still current independently of queue and WIP."""
+    from hub.services import epic_plan_canary
+
+    if task_id is not None and task_id not in INCLUDED:
+        if await epic_plan_canary.managed(db, task_id):
+            return await epic_plan_canary.active(db)
     row = await _decision_row(db, EPIC_ID)
     _refuse_inactive_signature(row, _now())
     current = await snapshot(db, EPIC_ID)

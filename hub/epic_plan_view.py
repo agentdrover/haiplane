@@ -87,6 +87,17 @@ class PlanDecision(BaseModel):
     terminal_at: str | None = None
 
 
+class CanaryTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    task_id: int = Field(gt=0)
+    owner_principal_id: int = Field(gt=0)
+    repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    branch: str = Field(pattern=r"^task-[0-9]+/[a-z0-9][a-z0-9-]{0,80}$")
+    starting_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    hub_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class PlanView(BaseModel):
     version: str
     snapshot: PlanSnapshot
@@ -95,6 +106,7 @@ class PlanView(BaseModel):
     can_decide: bool
     dispatch_blocker: str = ""
     decision: PlanDecision | None
+    canary: CanaryTarget | None = None
 
 
 class PlanConfirm(BaseModel):

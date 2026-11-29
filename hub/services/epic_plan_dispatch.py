@@ -16,6 +16,7 @@ from hub.services import (
     admin,
     chat_pair,
     epic_plan,
+    epic_plan_canary,
     epic_plan_quota as quota,
     epic_plan_spend as spend,
     epic_plan_subscription as subscription,
@@ -121,6 +122,9 @@ async def _starting_sha(db: aiosqlite.Connection, task: Any) -> str:
     branch = (
         task["branch"] if task["submission_generation"] else context.get("base_branch")
     )
+    target = epic_plan_canary.configured_target()
+    if target is not None and target.task_id == int(task["id"]):
+        branch = target.branch
     if not branch:
         return ""
     heads = await plugins.git_ops.remote_heads([branch], repo=workspace)
@@ -202,6 +206,11 @@ async def _locked_refusal(
         return "plan_version_moved"
     if "launch_bounded_executor" not in decision.snapshot.allowed_actions:
         return "pilot_execution_not_authorized"
+    if (
+        decision.snapshot.epic_id == epic_plan_canary.APPROVAL_TASK
+        and await epic_plan_canary.executor_used(db, decision.version)
+    ):
+        return "canary_executor_already_reserved"
     if blocker := await epic_plan.start_blocker(db, binding.task_id):
         return str(blocker["reason"])
     if await _in_flight(db):
@@ -267,7 +276,7 @@ async def _write_order(
         return None, "pilot_metered_transport_unavailable"
     try:
         async with write_transaction(db):
-            decision = await epic_plan.active_decision(db)
+            decision = await epic_plan.active_decision(db, task_id=binding.task_id)
             if reason := await _locked_refusal(db, decision, grant):
                 return None, reason
             project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
@@ -327,8 +336,11 @@ async def _write_order(
 
 async def start_next(db: aiosqlite.Connection) -> tuple[int | None, str]:
     """One deterministic tick, including after a lost response or restart."""
+    target = epic_plan_canary.configured_target()
     try:
-        decision = await epic_plan.active_decision(db)
+        decision = await epic_plan.active_decision(
+            db, task_id=target.task_id if target else None
+        )
     except epic_plan.PlanRefusal as exc:
         return None, exc.reason
     if "launch_bounded_executor" not in decision.snapshot.allowed_actions:
@@ -345,7 +357,11 @@ async def start_next(db: aiosqlite.Connection) -> tuple[int | None, str]:
         return None, reason
     if await _in_flight(db):
         return None, "pilot_order_in_flight"
-    task = await _selection(db, project)
+    task = (
+        await _selection(db, project)
+        if target is None
+        else await repo.get_task(db, target.task_id)
+    )
     if task is None:
         return None, "pilot_no_candidate"
     return await _prepare_order(db, decision, task)
@@ -406,6 +422,14 @@ async def _binding(
     sha = await _starting_sha(db, task)
     if not sha:
         return None, "pilot_starting_sha_unverified"
+    if decision.snapshot.epic_id == epic_plan_canary.APPROVAL_TASK:
+        target = epic_plan_canary.configured_target()
+        if (
+            target is None
+            or target.task_id != int(task["id"])
+            or sha != target.starting_sha
+        ):
+            return None, "canary_starting_sha_changed"
     return WorkBinding(
         phase="executor",
         project=epic_plan.PROJECT,

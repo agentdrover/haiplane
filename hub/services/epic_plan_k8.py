@@ -62,7 +62,7 @@ class K8SubscriptionExecutor:
             or project["slug"] != binding.project
         ):
             raise _refused(409, "pilot_subscription_binding_changed")
-        current = await _active(db)
+        current = await _active(db, binding.task_id)
         if subscription.grant(current, binding) != grant:
             raise _refused(409, "pilot_subscription_grant_unavailable")
         return await orders._issue_atomically(
@@ -78,9 +78,9 @@ def _refused(status: int, reason: str) -> orders.HostError:
     return orders.HostError(status, {"reason": reason})
 
 
-async def _active(db: aiosqlite.Connection):
+async def _active(db: aiosqlite.Connection, task_id: int):
     try:
-        return await epic_plan.active_decision(db)
+        return await epic_plan.active_decision(db, task_id=task_id)
     except epic_plan.PlanRefusal as exc:
         raise _refused(409, exc.reason) from exc
 
@@ -124,7 +124,7 @@ async def _current_grant(db, host, order_id):
     if refusal := await gates.by_order_refusal(db, order_id):
         raise _refused(409, refusal)
     context = _context(work)
-    current = await _active(db)
+    current = await _active(db, context.binding.task_id)
     grant = subscription.grant(current, context.binding)
     if (
         grant is None

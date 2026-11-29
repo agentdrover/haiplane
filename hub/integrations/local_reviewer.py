@@ -1083,6 +1083,7 @@ JOB_FIELDS = ("version", "timeout_sec")
 # Профиль advisor (#1649): задание version=3 с закрытым полем profile. Старые
 # службы (v1, v2) его отклоняют до запуска модели; src.tar в нём запрещён.
 JOB_VERSION_ADVISOR = 3
+JOB_VERSION_SUBSCRIPTION = 4
 PROFILE_ADVISOR = "advisor"
 JOB_FIELDS_ADVISOR = ("version", "timeout_sec", "profile", "model")
 # Блок возможностей в heartbeat службы (JSON): версии заданий, профили,
@@ -1210,6 +1211,12 @@ def _take_drain_lock(fd: int) -> None:
             time.sleep(DRAIN_LOCK_POLL_SEC)
 
 
+@dataclass(frozen=True)
+class SubscriptionJob:
+    terms_fingerprint: str
+    start_before: int
+
+
 def _submit_job_unless_draining(
     spool: str,
     prompt: str,
@@ -1220,6 +1227,7 @@ def _submit_job_unless_draining(
     name: str = "",
     model: str = "",
     abort: Callable[[], bool] | None = None,
+    subscription: SubscriptionJob | None = None,
 ) -> str:
     """Проверка маркера И публикация задания под одним замком (#1588).
 
@@ -1246,6 +1254,19 @@ def _submit_job_unless_draining(
         owner = _fresh_drain_marker(spool)
         if owner is not None:
             raise DrainActive(f"{DRAIN_REASON} [{owner}]")
+        if subscription is not None:
+            if not staged or time.time() >= subscription.start_before:
+                raise DrainActive(
+                    "просрочен допуск подписочного ревью или отсутствует снимок"
+                )
+            return _submit_job(
+                spool,
+                prompt,
+                limit,
+                jobdir=staged,
+                version=JOB_VERSION_SUBSCRIPTION,
+                subscription=subscription,
+            )
         if staged:
             return _submit_job(
                 spool, prompt, limit, jobdir=staged, version=JOB_VERSION_SNAPSHOT
@@ -1368,6 +1389,7 @@ def _submit_job(
     profile: str = "",
     name: str = "",
     model: str = "",
+    subscription: SubscriptionJob | None = None,
 ) -> str:
     """Положить задание в очередь. Возвращает каталог задания.
 
@@ -1393,6 +1415,9 @@ def _submit_job(
                 "profile": profile,
                 "model": model,
             }
+        if subscription is not None:
+            job["terms_fingerprint"] = subscription.terms_fingerprint
+            job["start_before"] = subscription.start_before
         _write_spool_file(jobdir, SPOOL_JOB, json.dumps(job).encode())
     except OSError:
         shutil.rmtree(jobdir, ignore_errors=True)
@@ -1542,14 +1567,22 @@ async def _time_out(
 
 
 async def _run_via_runner(
-    prompt: str, limit: int, snapshot: bytes | None = None, *, spool: str | None = None
+    prompt: str,
+    limit: int,
+    snapshot: bytes | None = None,
+    *,
+    spool: str | None = None,
+    subscription: SubscriptionJob | None = None,
 ) -> LocalRun | None:
     """Прогон через службу-исполнитель. ``None`` — запуска не было."""
     started = time.monotonic()
     if spool is None:
         spool = config.LOCAL_REVIEW_SPOOL_DIR.strip()
+    options = {"subscription": subscription} if subscription is not None else {}
     publishing = asyncio.ensure_future(
-        asyncio.to_thread(_submit_job_unless_draining, spool, prompt, limit, snapshot)
+        asyncio.to_thread(
+            _submit_job_unless_draining, spool, prompt, limit, snapshot, **options
+        )
     )
     try:
         # В потоке: замок и запись промта — блокирующие вызовы, event loop

@@ -18,6 +18,7 @@ from hub.services import (
     ci_contract,
     ci_trust,
     epic_plan,
+    epic_plan_canary,
     epic_plan_authority as authority,
     epic_plan_quota as quota,
     epic_plan_spend as spend,
@@ -43,7 +44,9 @@ async def execution(db: aiosqlite.Connection, task: Any) -> Any:
 
 
 async def managed(db: aiosqlite.Connection, task_id: int) -> bool:
-    return task_id in epic_plan.LEAVES and await epic_plan._under_pilot(db, task_id)
+    if task_id in epic_plan.LEAVES:
+        return await epic_plan._under_pilot(db, task_id)
+    return await epic_plan_canary.managed(db, task_id)
 
 
 async def by_order_refusal(
@@ -51,13 +54,13 @@ async def by_order_refusal(
 ) -> str:
     work = await _one(
         db,
-        "SELECT plan_version,grant_expires_at,charged_cents FROM epic_plan_work WHERE executor_order_id=?",
+        "SELECT task_id,plan_version,grant_expires_at,charged_cents FROM epic_plan_work WHERE executor_order_id=?",
         (order_id,),
     )
     if work is None:
         return ""
     try:
-        current = await epic_plan.active_decision(db)
+        current = await epic_plan.active_decision(db, task_id=work["task_id"])
     except epic_plan.PlanRefusal as exc:
         return exc.reason
     if current.version != work["plan_version"]:
@@ -75,7 +78,7 @@ async def _scope(
     db: aiosqlite.Connection, task: Any
 ) -> tuple[PlanDecision | None, Any, str]:
     try:
-        current = await epic_plan.active_decision(db)
+        current = await epic_plan.active_decision(db, task_id=int(task["id"]))
     except epic_plan.PlanRefusal as exc:
         return None, None, exc.reason
     return await _check_review_scope(db, task, current)
@@ -155,7 +158,7 @@ async def review_blocker(
     if not await managed(db, int(task["id"])):
         return None
     try:
-        decision = await epic_plan.active_decision(db)
+        decision = await epic_plan.active_decision(db, task_id=int(task["id"]))
     except epic_plan.PlanRefusal as exc:
         return ReviewBlocker(exc.reason, "plan_owner", "check_plan_authorization")
     if not project_policy.review_dispatch_enabled(
@@ -522,7 +525,7 @@ async def approval_refusal(
         return "pilot_review_unavailable"
     if automatic:
         try:
-            decision = await epic_plan.active_decision(db)
+            decision = await epic_plan.active_decision(db, task_id=int(task["id"]))
         except epic_plan.PlanRefusal as exc:
             return exc.reason
         if verdict_owner.written_owner(dict(task))[0] == verdict_owner.OWNER_HUMAN:

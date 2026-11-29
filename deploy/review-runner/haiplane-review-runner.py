@@ -116,11 +116,18 @@ JOB_VERSION_SNAPSHOT = 2
 # Версия задания профиля advisor (#1649): только советник, без снимка. Старые
 # службы (v1, v2) её не знают и отклоняют ДО запуска модели.
 JOB_VERSION_ADVISOR = 3
-JOB_VERSIONS = (JOB_VERSION, JOB_VERSION_SNAPSHOT, JOB_VERSION_ADVISOR)
+JOB_VERSION_SUBSCRIPTION = 4
+JOB_VERSIONS = (
+    JOB_VERSION,
+    JOB_VERSION_SNAPSHOT,
+    JOB_VERSION_ADVISOR,
+    JOB_VERSION_SUBSCRIPTION,
+)
 # Закрытый список: ни команды, ни путей, ни окружения задание нести не может.
 JOB_FIELDS = ("version", "timeout_sec")
 # У v3 к ним добавляется закрытое перечисление профиля.
 JOB_FIELDS_ADVISOR = ("version", "timeout_sec", "profile", "model")
+JOB_FIELDS_SUBSCRIPTION = (*JOB_FIELDS, "terms_fingerprint", "start_before")
 PROFILE_ADVISOR = "advisor"
 PROFILE_REVIEW = "review"
 # Файлы доверенной конфигурации врапера advisor (root:root, без записи группе и
@@ -342,10 +349,16 @@ def parse_job_ex(
         raise JobRejected("job.json не разобран как JSON") from exc
     if not isinstance(data, dict):
         raise JobRejected("job.json должен быть объектом")
-    advisor_job = data.get("version") == JOB_VERSION_ADVISOR and not isinstance(
-        data.get("version"), bool
+    version = data.get("version")
+    fields_by_version = {
+        JOB_VERSION_ADVISOR: JOB_FIELDS_ADVISOR,
+        JOB_VERSION_SUBSCRIPTION: JOB_FIELDS_SUBSCRIPTION,
+    }
+    allowed = (
+        fields_by_version.get(version, JOB_FIELDS)
+        if type(version) is int
+        else JOB_FIELDS
     )
-    allowed = JOB_FIELDS_ADVISOR if advisor_job else JOB_FIELDS
     extra = sorted(str(key) for key in set(data) - set(allowed))
     if extra:
         raise JobRejected(
@@ -355,13 +368,16 @@ def parse_job_ex(
             + ", ".join(allowed)
             + ", а команду службы задаёт её конфиг"
         )
-    version = data.get("version")
-    if isinstance(version, bool) or version not in JOB_VERSIONS:
+    if type(version) is not int or version not in JOB_VERSIONS:
         raise JobRejected(
             "версия задания не поддерживается (нужна "
             + " или ".join(str(v) for v in JOB_VERSIONS)
             + ")"
         )
+    if version == JOB_VERSION_SUBSCRIPTION and set(data) != set(
+        JOB_FIELDS_SUBSCRIPTION
+    ):
+        raise JobRejected("версия задания 4 требует срок запуска и отпечаток условий")
     if version == JOB_VERSION_ADVISOR and data.get("profile") != PROFILE_ADVISOR:
         raise JobRejected(
             "версия задания 3 принимается только с profile=advisor (поле profile "
@@ -589,7 +605,8 @@ def capabilities(cfg: Config) -> dict[str, object]:
     ready = not problem
     caps: dict[str, object] = {
         "protocol": CAPABILITIES_PROTOCOL,
-        "job_versions": [v for v in JOB_VERSIONS if v != JOB_VERSION_ADVISOR or ready],
+        "job_versions": [JOB_VERSION, JOB_VERSION_SNAPSHOT]
+        + ([JOB_VERSION_ADVISOR] if ready else []),
         "profiles": [PROFILE_REVIEW] + ([PROFILE_ADVISOR] if ready else []),
         "advisor_model": model,
         "timeouts": {
@@ -602,6 +619,7 @@ def capabilities(cfg: Config) -> dict[str, object]:
         caps["advisor_problem"] = problem[:300]
     if cfg.subscription_terms_fingerprint:
         caps["subscription_terms_fingerprint"] = cfg.subscription_terms_fingerprint
+        caps["job_versions"] = [JOB_VERSION_SUBSCRIPTION]
     return caps
 
 
@@ -915,6 +933,7 @@ async def _run(
     snapshot: str | None = None,
     unpacker=None,  # noqa: ANN001
     argv: tuple[str, ...] | None = None,
+    start_before: int = 0,
 ) -> tuple[dict[str, object], bool]:
     """Прогнать команду службы. Второе значение — «хаб отозвал, убрать за ним».
 
@@ -936,6 +955,11 @@ async def _run(
         else:
             # Работает в каталоге чужой пользователь (ревьюер): доступ группе.
             os.chmod(workdir, 0o770)  # nosec B103 - группе, не миру
+        if start_before and (time.time() >= start_before or _cancelled(jobdir)):
+            return _outcome(
+                "rejected",
+                reason="subscription review start permission expired or withdrawn",
+            ), False
         proc = await asyncio.create_subprocess_exec(
             *(argv or cfg.argv),
             stdin=asyncio.subprocess.PIPE,
@@ -994,13 +1018,15 @@ async def _execute_inner(
     prompt_path = os.path.join(jobdir, SPOOL_PROMPT)
     try:
         a_model, a_timeout, _a_problem = advisor_settings(cfg)
+        raw_job = _read_nofollow(os.path.join(jobdir, SPOOL_JOB), JOB_CAP)
         timeout, version = parse_job_ex(
-            _read_nofollow(os.path.join(jobdir, SPOOL_JOB), JOB_CAP),
+            raw_job,
             cfg.max_timeout,
             cfg.wrapper_timeout,
             a_timeout,
             a_model,
         )
+        start_before = _subscription_start_before(cfg, version, raw_job)
         prompt = _read_nofollow(prompt_path, PROMPT_CAP)
     except JobRejected as exc:
         return _outcome("rejected", reason=str(exc)), False
@@ -1012,11 +1038,29 @@ async def _execute_inner(
         # Промт с одноразовым кодом живёт на диске только до чтения.
         _unlink(prompt_path)
     try:
-        return await _execute_job(cfg, jobdir, prompt, timeout, version, snapshot_path)
+        return await _execute_job(
+            cfg, jobdir, prompt, timeout, version, snapshot_path, start_before
+        )
     except OSError as exc:
         return _outcome(
             "error", reason=f"команда службы не запустилась: {exc}"[:300]
         ), False
+
+
+def _subscription_start_before(cfg: Config, version: int, raw: bytes) -> int:
+    fingerprint = cfg.subscription_terms_fingerprint
+    if version != JOB_VERSION_SUBSCRIPTION:
+        if fingerprint:
+            raise JobRejected("dedicated runner accepts only subscription review jobs")
+        return 0
+    job = json.loads(raw)
+    start_before = job.get("start_before")
+    if not fingerprint or job.get("terms_fingerprint") != fingerprint:
+        raise JobRejected("subscription review terms differ from runner")
+    now = time.time()
+    if type(start_before) is not int or not now < start_before <= now + 120:
+        raise JobRejected("subscription review start permission is invalid or expired")
+    return start_before
 
 
 async def _execute_job(
@@ -1026,6 +1070,7 @@ async def _execute_job(
     timeout: int,
     version: int,
     snapshot_path: str,
+    start_before: int = 0,
 ) -> tuple[dict[str, object], bool]:
     """Прогон после разбора задания: версия 1 — как раньше, 2 — со снимком."""
     has_tar = os.path.lexists(snapshot_path)
@@ -1060,6 +1105,16 @@ async def _execute_job(
         )
     except ConfigError as exc:
         return _outcome("rejected", reason=f"снимок принять нечем: {exc}"[:300]), False
+    if start_before:
+        return await _run(
+            cfg,
+            jobdir,
+            prompt,
+            timeout,
+            snapshot_path,
+            unpacker,
+            start_before=start_before,
+        )
     return await _run(cfg, jobdir, prompt, timeout, snapshot_path, unpacker)
 
 
