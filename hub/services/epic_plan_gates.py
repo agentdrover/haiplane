@@ -289,6 +289,16 @@ async def _reviewer_still_independent(
     return await independent_reviewer(db, reviewer, excluded)
 
 
+def _review_retry_limit(decision: PlanDecision) -> int:
+    if (
+        decision.snapshot.epic_id == epic_plan_canary.APPROVAL_TASK
+        and subscription.is_subscription_decision(decision)
+    ):
+        # A failed pre-send dispatch may be replaced without spending the one Grok send.
+        return 1
+    return decision.snapshot.terms.technical_retries
+
+
 async def reserve_review(
     db: aiosqlite.Connection,
     task: Any,
@@ -324,7 +334,7 @@ async def reserve_review(
             ),
         )
         return False, None
-    if not 1 <= attempt <= decision.snapshot.terms.technical_retries + 1:
+    if not 1 <= attempt <= _review_retry_limit(decision) + 1:
         return False, None
     binding = authority.WorkBinding(
         phase="review",
@@ -399,7 +409,7 @@ async def review_retry_source(db, task, dispatch_id: int):
     )
     if (
         previous is None
-        or previous["attempt"] > decision.snapshot.terms.technical_retries
+        or previous["attempt"] > _review_retry_limit(decision)
         or previous["plan_version"] != decision.version
         or previous["sha"] != task["submission_sha"]
     ):
@@ -442,6 +452,7 @@ async def _write_review_reservation(
         if (
             decision is None
             or reason
+            or not 1 <= binding.attempt <= _review_retry_limit(decision) + 1
             or task["risk_class"] not in {"R0", "R1", "R2"}
             or not await _trusted_ci(db, task)
             or await _steward_stop(db, task)

@@ -9,28 +9,32 @@ from hub import repository as repo
 from hub.integrations import review_snapshot
 from hub.integrations.protocols import SnapshotArchive
 from hub.services import (
+    epic_plan_canary,
     epic_plan_cursor as cursor,
     epic_plan_dispatch as dispatch,
     epic_plan_gates as gates,
     epic_plan_subscription as subscription,
     review_dispatch,
 )
-from tests.test_epic_plan_dispatch import HEAD, PLAN, _new_connection, _put_submission
+from tests.test_epic_plan_dispatch import HEAD, PLAN, _new_connection
 from tests.test_epic_plan_dispatch import keys, pilot, prepared  # noqa: F401
-from tests.test_epic_plan_production_transport import _production_route
+from tests.test_epic_plan_production_transport import production_canary  # noqa: F401
 
 
 @pytest.mark.parametrize("send_started", [False, True])
+@pytest.mark.parametrize("canary", [False, True])
 async def test_failed_review_retries_only_before_any_external_send(
     client,
     db,
     db_dsn,
     monkeypatch,
     prepared,  # noqa: F811
+    production_canary,  # noqa: F811
     send_started,
+    canary,
 ):
     _, owner, reviewer, _ = prepared
-    _production_route(monkeypatch)
+    target, identity, _ = production_canary
     route = cursor.CursorRoute(
         subscription.configured_profiles().review, "/fixture/review-spool"
     )
@@ -40,15 +44,31 @@ async def test_failed_review_retries_only_before_any_external_send(
         review_dispatch, "local_reviewer_principal_id", AsyncMock(return_value=reviewer)
     )
     monkeypatch.setattr(gates, "_trusted_ci", AsyncMock(return_value=True))
-    plan = (await client.get(PLAN, headers=owner)).json()
-    approved = await client.post(
-        PLAN + "/approve", headers=owner, json={"version": plan["version"]}
-    )
-    assert approved.status_code == 200
+    if canary:
+        task_id, branch = target["task_id"], target["branch"]
+        plan = await epic_plan_canary.read(db, identity)
+        assert plan.snapshot.terms.technical_retries == 0
+        await epic_plan_canary.approve(db, plan.version, identity)
+    else:
+        monkeypatch.delenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET")
+        task_id, branch = 2377, "task-2377/pilot"
+        plan = (await client.get(PLAN, headers=owner)).json()
+        approved = await client.post(
+            PLAN + "/approve", headers=owner, json={"version": plan["version"]}
+        )
+        assert approved.status_code == 200
     assert (await dispatch.start_next(db))[0] is not None
-    task = dict(await _put_submission(db, 2377, 1, HEAD))
+    await repo.update_task(
+        db,
+        task_id,
+        status="review",
+        branch=branch,
+        submission_sha=HEAD,
+        submission_generation=1,
+        risk_class="R2",
+    )
     await repo.record_submission(
-        db, task_id=2377, generation=1, sha=HEAD, base_branch="develop"
+        db, task_id=task_id, generation=1, sha=HEAD, base_branch="develop"
     )
     await db.commit()
 
@@ -68,9 +88,11 @@ async def test_failed_review_retries_only_before_any_external_send(
     worker = AsyncMock()
     monkeypatch.setattr(review_dispatch, "prepare_review_order", compose)
     monkeypatch.setattr(review_dispatch, "_start_local_run", worker)
-    assert await review_dispatch.maybe_dispatch_review(db, 2377)
+    assert await review_dispatch.maybe_dispatch_review(db, task_id)
     first = worker.await_args.kwargs["subscription_run"].permit
-    first_dispatch = (await repo.get_review_dispatch_for_generation(db, 2377, 1))["id"]
+    first_dispatch = (await repo.get_review_dispatch_for_generation(db, task_id, 1))[
+        "id"
+    ]
     if send_started:
         assert await gates.begin_review_send(
             db, first, local_dispatch_id=first_dispatch
@@ -90,5 +112,9 @@ async def test_failed_review_retries_only_before_any_external_send(
     assert worker.await_count == 2
     second = worker.await_args.kwargs["subscription_run"].permit
     assert second.grant.binding == first.grant.binding.model_copy(update={"attempt": 2})
-    replacement = await repo.get_review_dispatch_for_generation(db, task["id"], 1)
+    replacement = await repo.get_review_dispatch_for_generation(db, task_id, 1)
     assert replacement["replaces_dispatch_id"] == first_dispatch
+    await repo.set_review_dispatch_status(db, replacement["id"], "failed")
+    await db.commit()
+    await dispatch._follow_review(db)
+    assert worker.await_count == 2
