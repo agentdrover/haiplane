@@ -210,9 +210,10 @@ async def approve(db, version: str, identity: config.TokenIdentity):
                 "principal_id": owner,
             },
         )
-        return epic_plan._decision(
-            await epic_plan._decision_row(db, APPROVAL_TASK), version
-        )
+        stored = await epic_plan._decision_row(db, APPROVAL_TASK)
+        if stored is None:
+            epic_plan._refuse("canary_not_approved")
+        return epic_plan._decision(stored, version)
 
 
 async def terminate(db, body, identity: config.TokenIdentity):
@@ -236,9 +237,10 @@ async def terminate(db, body, identity: config.TokenIdentity):
                 actor="human",
                 payload={"version": body.version, "principal_id": owner},
             )
-        return epic_plan._decision(
-            await epic_plan._decision_row(db, APPROVAL_TASK), body.version
-        )
+        stored = await epic_plan._decision_row(db, APPROVAL_TASK)
+        if stored is None:
+            epic_plan._refuse("canary_not_approved")
+        return epic_plan._decision(stored, body.version)
 
 
 async def active(db: aiosqlite.Connection):

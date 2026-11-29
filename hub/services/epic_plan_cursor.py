@@ -153,7 +153,7 @@ async def _dispatch(
 
     principal = await review_dispatch.local_reviewer_principal_id(db)
     model = await gates.select_review_model(db, task, force_model)
-    if principal is None or model != route.profile.model:
+    if principal is None or model is None or model != route.profile.model:
         return False
     order = await review_dispatch.prepare_review_order(
         db,

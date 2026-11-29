@@ -58,7 +58,6 @@ EXEMPT_ROUTES: Final[frozenset[tuple[str, str]]] = frozenset(
         # The pre-session token of the login form is verified by the handler.
         ("POST", "/login"),
         ("POST", "/api/admin/bootstrap"),
-        ("POST", config.CURSOR_REVIEW_WORKER_PATH),
         ("POST", "/api/auth/chat-pair/redeem"),
     }
 )

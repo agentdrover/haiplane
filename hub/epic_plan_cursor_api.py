@@ -89,7 +89,7 @@ _Operation = Annotated[
     _Heartbeat | _Next | _Claim | _Input | _Start | _State | _Finish,
     Field(discriminator="action"),
 ]
-_REQUEST = TypeAdapter(_Operation)
+_REQUEST: TypeAdapter[_Operation] = TypeAdapter(_Operation)
 
 
 def _failure(code: int, reason: str) -> HTTPException:

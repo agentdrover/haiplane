@@ -1585,10 +1585,14 @@ async def _run_via_runner(
     started = time.monotonic()
     if spool is None:
         spool = config.LOCAL_REVIEW_SPOOL_DIR.strip()
-    options = {"subscription": subscription} if subscription is not None else {}
     publishing = asyncio.ensure_future(
         asyncio.to_thread(
-            _submit_job_unless_draining, spool, prompt, limit, snapshot, **options
+            _submit_job_unless_draining,
+            spool,
+            prompt,
+            limit,
+            snapshot,
+            subscription=subscription,
         )
     )
     try:
