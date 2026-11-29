@@ -1,5 +1,6 @@
 """Production subscription boundaries with isolated runtime settings."""
 
+import asyncio
 import json
 import re
 import runpy
@@ -59,6 +60,29 @@ def _configured(monkeypatch):
     settings = _settings()
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_SUBSCRIPTION_PROFILES", json.dumps(settings))
     return subscription, settings
+
+
+def _production_route(monkeypatch):
+    from hub.services import epic_plan, epic_plan_transport as transport
+
+    subscription, _ = _configured(monkeypatch)
+    monkeypatch.setattr(
+        epic_plan,
+        "TERMS",
+        PlanTerms(billing_mode="included_only", total_cents=0, leaf_cents=0),
+    )
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_EXECUTOR_MODEL", "gpt-6.2-sol")
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_K8_SUBSCRIPTION_ENABLED", "true")
+    monkeypatch.setattr(
+        transport, "executor_transport", transport.k8_subscription_transport
+    )
+    review = SyntheticReview()
+    monkeypatch.setattr(
+        review,
+        "subscription",
+        lambda: subscription.configured_profiles().review.evidence(),
+    )
+    monkeypatch.setattr(transport, "review_transport", lambda: review)
 
 
 def _decision(profiles):
@@ -233,33 +257,14 @@ async def test_live_admission_rejects_mismatched_or_revoked_grant(
 ):
     from hub.services import (
         admin,
-        epic_plan,
         epic_plan_dispatch as dispatch,
         epic_plan_k8,
-        epic_plan_transport as transport,
         executor_orders as orders,
     )
     from hub.services.executor_orders import HostError
 
     _, owner, _, _ = prepared
-    subscription, _ = _configured(monkeypatch)
-    monkeypatch.setattr(
-        epic_plan,
-        "TERMS",
-        PlanTerms(billing_mode="included_only", total_cents=0, leaf_cents=0),
-    )
-    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_EXECUTOR_MODEL", "gpt-6.2-sol")
-    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_K8_SUBSCRIPTION_ENABLED", "true")
-    monkeypatch.setattr(
-        transport, "executor_transport", transport.k8_subscription_transport
-    )
-    review = SyntheticReview()
-    monkeypatch.setattr(
-        review,
-        "subscription",
-        lambda: subscription.configured_profiles().review.evidence(),
-    )
-    monkeypatch.setattr(transport, "review_transport", lambda: review)
+    _production_route(monkeypatch)
     rejected = AsyncMock(
         side_effect=AssertionError("legacy cost authority is disabled")
     )
@@ -495,32 +500,19 @@ async def test_subscription_review_runner_refuses_stale_or_wrong_jobs(
         execute.assert_not_awaited()
 
 
-async def test_canary_human_gate_and_upgrade_contract(
-    client,
-    db,
-    monkeypatch,
-    prepared,  # noqa: F811
-):
-    from hub import brand, config, repository as repo
-    from hub.epic_plan_view import PlanTerminate
-    from hub.services import (
-        admin,
-        epic_plan,
-        epic_plan_canary,
-        epic_plan_dispatch as dispatch,
-        epic_plan_transport as transport,
-        executor_orders as orders,
-    )
+@pytest.fixture
+async def production_canary(db, monkeypatch, prepared):  # noqa: F811
+    from hub import config, repository as repo
+    from hub.services import epic_plan, epic_plan_canary
     from tests.test_epic_plan_dispatch import BASE
 
     owner_id, owner, _, _ = prepared
-    subscription, _ = _configured(monkeypatch)
+    _production_route(monkeypatch)
     project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
-    pid = project["id"]
     await db.execute(
         """INSERT INTO tasks (id,task_type,status,project_id,title,branch,dor_passed)
            VALUES (2470,'task','open',?,'Fixture verification','task-2470/verification',1)""",
-        (pid,),
+        (project["id"],),
     )
     await db.execute(
         "INSERT INTO tasks (id,title,status) VALUES (2462,'Verification approval','open')"
@@ -535,20 +527,35 @@ async def test_canary_human_gate_and_upgrade_contract(
         "hub_release_sha": "e" * 40,
     }
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET", json.dumps(target))
-    monkeypatch.setattr(epic_plan_canary, "INSTALLED_RELEASE", "d" * 40)
-    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_EXECUTOR_MODEL", "gpt-6.2-sol")
-    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_K8_SUBSCRIPTION_ENABLED", "true")
     monkeypatch.setattr(
-        transport, "executor_transport", transport.k8_subscription_transport
+        epic_plan_canary, "INSTALLED_RELEASE", target["hub_release_sha"]
     )
-    review = SyntheticReview()
-    monkeypatch.setattr(
-        review,
-        "subscription",
-        lambda: subscription.configured_profiles().review.evidence(),
+    identity = config.TokenIdentity(
+        "plan-owner",
+        "operator",
+        owner_id,
+        frozenset({"tasks.human_gate"}),
+        auth_source="db_session",
     )
-    monkeypatch.setattr(transport, "review_transport", lambda: review)
+    return target, identity, owner
 
+
+async def test_canary_human_gate_and_upgrade_contract(
+    client, db, monkeypatch, production_canary
+):
+    from hub import brand, config
+    from hub.epic_plan_view import PlanTerminate
+    from hub.services import (
+        admin,
+        epic_plan,
+        epic_plan_canary,
+        epic_plan_dispatch as dispatch,
+        executor_orders as orders,
+    )
+
+    target, identity, owner = production_canary
+    owner_id = target["owner_principal_id"]
+    monkeypatch.setattr(epic_plan_canary, "INSTALLED_RELEASE", "d" * 40)
     assert await dispatch.start_next(db) == (None, "canary_not_approved")
     path = "/api/tasks/2462/epic-plan"
     view = await client.get(path, headers=owner)
@@ -561,13 +568,6 @@ async def test_canary_human_gate_and_upgrade_contract(
         path + "/approve", headers=owner, json={"version": version}
     )
     assert refused.status_code == 403
-    identity = config.TokenIdentity(
-        "plan-owner",
-        "operator",
-        owner_id,
-        frozenset({"tasks.human_gate"}),
-        auth_source="db_session",
-    )
     changed = {**target, "hub_release_sha": "f" * 40}
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET", json.dumps(changed))
     with pytest.raises(epic_plan.PlanRefusal, match="canary_version_changed"):
@@ -693,3 +693,101 @@ def test_cursor_starts_under_absolute_runtime_limit(monkeypatch, tmp_path):
         "/usr/local/bin/cursor-agent",
     ]
     assert argv[argv.index("--model") + 1] == "grok-4.7-high"
+
+
+async def test_stop_fences_new_sends_and_keeps_pending_attempt(
+    client, db, db_dsn, monkeypatch, prepared  # noqa: F811
+):
+    from hub.poller import _sweep_epic_plan
+    from hub.services import epic_plan_dispatch as dispatch
+    from hub.services import epic_plan_k8, executor_orders as orders
+
+    _, owner, _, _ = prepared
+    _production_route(monkeypatch)
+    version = (await client.get(PLAN, headers=owner)).json()["version"]
+    approved = await client.post(
+        PLAN + "/approve", headers=owner, json={"version": version}
+    )
+    assert approved.status_code == 200, approved.text
+    order_id, refusal = await dispatch.start_next(db)
+    assert order_id is not None, refusal
+    [offer] = await orders.deliver_orders(db, "k8", subscription_v2=True)
+    await db.execute(
+        "UPDATE executor_orders SET state='redeemed' WHERE id=?", (order_id,)
+    )
+    await db.commit()
+    ready = await epic_plan_k8.check_phase(db, "k8", order_id, "before_exec")
+    intent = epic_plan_k8.Use(
+        version=2,
+        action="exec",
+        context=offer["quota_context"],
+        account_fingerprint=ready["subscription_account_fingerprint"],
+        terms_fingerprint=ready["subscription_terms_fingerprint"],
+    )
+    assert (await epic_plan_k8.authorize(db, "k8", order_id, intent))[
+        "status"
+    ] == "ready"
+    async with _new_connection(db_dsn) as worker:
+        stopped, _ = await asyncio.gather(
+            client.post(
+                PLAN + "/terminate",
+                headers=owner,
+                json={
+                    "version": version,
+                    "state": "revoked",
+                    "reason": "Owner withdrew the test",
+                },
+            ),
+            _sweep_epic_plan(worker),
+        )
+    assert stopped.status_code == 200, stopped.text
+    async with _new_connection(db_dsn) as restarted:
+        await _sweep_epic_plan(restarted)
+        assert await dispatch.start_next(restarted) == (None, "plan_revoked")
+        attempt = await orders.read_order_outcome(restarted, "k8", order_id)
+        assert attempt["id"] == order_id and not attempt["superseded"]
+        with pytest.raises(orders.HostError):
+            await epic_plan_k8.authorize(restarted, "k8", order_id, intent)
+        count = await restarted.execute("SELECT COUNT(*) FROM executor_orders")
+        assert (await count.fetchone())[0] == 1
+
+
+@pytest.mark.parametrize("case", ["unsigned", "expired", "foreign_leaf", "valid"])
+async def test_poller_uses_only_live_owner_bound_canary(
+    db, monkeypatch, production_canary, case
+):
+    from hub.poller import _sweep_epic_plan
+    from hub.services import (
+        epic_plan_canary,
+        executor_orders as orders,
+        review_dispatch,
+    )
+
+    target, identity, _ = production_canary
+    view = await epic_plan_canary.read(db, identity)
+    assert "launch_bounded_executor" in view.snapshot.allowed_actions
+    if case != "unsigned":
+        await epic_plan_canary.approve(db, view.version, identity)
+    if case == "expired":
+        await db.execute(
+            "UPDATE epic_plan_decisions SET expires_at='2000-01-01T00:00:00+00:00' WHERE epic_id=2462"
+        )
+        await db.commit()
+    if case == "foreign_leaf":
+        foreign = {**target, "task_id": 2377, "branch": "task-2377/pilot"}
+        monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET", json.dumps(foreign))
+    await _sweep_epic_plan(db)
+    offers = await orders.deliver_orders(db, "k8", subscription_v2=True)
+    if case != "valid":
+        assert offers == []
+        return
+    [offer] = offers
+    assert offer["task_id"] == target["task_id"]
+    await _put_submission(db, target["task_id"], 1, HEAD)
+    await db.commit()
+    begin_review = AsyncMock(return_value=False)
+    monkeypatch.setattr(review_dispatch, "maybe_dispatch_review", begin_review)
+    await _sweep_epic_plan(db)
+    begin_review.assert_awaited_once_with(db, target["task_id"])
+    count = await db.execute("SELECT COUNT(*) FROM executor_orders")
+    assert (await count.fetchone())[0] == 1

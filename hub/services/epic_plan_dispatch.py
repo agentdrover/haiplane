@@ -466,7 +466,9 @@ async def _follow_review(db: aiosqlite.Connection) -> None:
     """The CI report can arrive after submission; retry its normal review door."""
     from hub.services import review_dispatch
 
-    for task_id in sorted(epic_plan.LEAVES):
+    target = epic_plan_canary.configured_target()
+    task_ids = epic_plan.LEAVES if target is None else {target.task_id}
+    for task_id in sorted(task_ids):
         task = await repo.get_task(db, task_id)
         if (
             task is None
