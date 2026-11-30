@@ -45,7 +45,7 @@ async def maybe_notify(
         return False
     async with write_transaction(db):
         try:
-            current = await epic_plan.active_decision(db)
+            current = await epic_plan.active_decision(db, task_id=int(task["id"]))
         except epic_plan.PlanRefusal:
             return False
         if current.version != decision.version:
@@ -128,7 +128,7 @@ async def owner_for_role_order(
         return False, None
     case = rows[0]
     try:
-        decision = await epic_plan.active_decision(db)
+        decision = await epic_plan.active_decision(db, task_id=int(case["task_id"]))
     except epic_plan.PlanRefusal:
         return True, None
     if (

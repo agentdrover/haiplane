@@ -23,7 +23,7 @@ def add_parser(sub: Any, api: Any) -> None:
 
     plan = sub.add_parser(
         "epic-plan",
-        help="Read subscription terms and blockers, or sign this pilot plan version",
+        help="Read a pilot plan or verification run (#2462), or sign a pilot plan version",
     )
     actions = plan.add_subparsers(dest="action", required=True)
     for name in ("show", "approve", "stopped", "revoked"):

@@ -4621,7 +4621,7 @@ async def _launch_metered_review(
     from hub.services import epic_plan_gates, epic_plan_transport
 
     backend = epic_plan_transport.review_transport()
-    if backend is None:
+    if not isinstance(backend, epic_plan_transport.ReviewTransport):
         return None
     ready, permit = await epic_plan_gates.reserve_review(
         db,
@@ -4702,6 +4702,43 @@ async def _automation_not_applicable_to_review(db, task):
     )
 
 
+async def _review_before_cloud(
+    db: aiosqlite.Connection,
+    task: dict[str, Any],
+    project: Any,
+    forge: str,
+    branch: str,
+    generation: int,
+    force_profile: str,
+    force_model: str,
+    replaces_dispatch_id: int | None,
+    cloud_after_local: bool,
+) -> bool | None:
+    from hub.services import epic_plan_cursor
+
+    included = await epic_plan_cursor.dispatch_if_managed(
+        db,
+        task,
+        branch=branch,
+        generation=generation,
+        force_profile=force_profile,
+        force_model=force_model,
+        replaces_dispatch_id=replaces_dispatch_id,
+    )
+    if included is not None:
+        return included
+    if forge not in CLOUD_REVIEW_FORGES:
+        return await dispatch_local_review(
+            db, task, forge, branch, generation, force_profile
+        )
+    if cloud_after_local:
+        return None
+    return await _local_first_order(
+        db, task, project, forge, branch, generation,
+        force_profile, force_model, replaces_dispatch_id,
+    )  # fmt: skip
+
+
 async def maybe_dispatch_review(
     db: aiosqlite.Connection,
     task_id: int,
@@ -4767,21 +4804,12 @@ async def maybe_dispatch_review(
     # причину не называют (400 — «[invalid_argument] Error», 500 — ничего, третий вид
     # винит несуществующую ветку), и человек чинил бы здоровую ветку.
     forge = project_policy.forge_of(project)
-    if forge not in CLOUD_REVIEW_FORGES:
-        # #1180: отсюда путь больше не кончается. Форж, до которого облако не
-        # дотягивается, — причина позвать ревьюера ИНАЧЕ, а не причина
-        # остаться без второго читателя вовсе.
-        return await dispatch_local_review(
-            db, task, forge, branch, generation, force_profile
-        )
-
-    if not cloud_after_local:
-        first = await _local_first_order(
-            db, task, project, forge, branch, generation,
-            force_profile, force_model, replaces_dispatch_id,
-        )  # fmt: skip
-        if first is not None:
-            return first
+    before_cloud = await _review_before_cloud(
+        db, task, project, forge, branch, generation,
+        force_profile, force_model, replaces_dispatch_id, cloud_after_local,
+    )  # fmt: skip
+    if before_cloud is not None:
+        return before_cloud
 
     reviewer_token = (config.CURSOR_REVIEWER_HUB_TOKEN or "").strip()
     if await _cloud_config_missing(db, task_id, gh_repo, reviewer_token):
@@ -5570,6 +5598,8 @@ async def _insert_local_dispatch(
     generation: int,
     late_report_recheck: dict[str, Any] | None,
     second_door: bool,
+    *,
+    subscription_reservation: Any = None,
 ) -> tuple[int | None, str]:
     """Строка локального заказа, лента и событие — одна транзакция (#1653).
 
@@ -5639,10 +5669,16 @@ async def _insert_local_dispatch(
                 "channel": LOCAL_CHANNEL,
             },
         )
+        if subscription_reservation is not None:
+            from hub.services import epic_plan_gates
+
+            await epic_plan_gates.attach_dispatch(
+                db, subscription_reservation, dispatch_id
+            )
         await db.commit()
         return dispatch_id, run_id
     except BaseException:
-        if second_door:
+        if second_door or subscription_reservation is not None:
             await db.rollback()
         raise
 
@@ -5837,6 +5873,8 @@ async def _start_local_run(
     access_code: str = "",
     principal_id: int | None = None,
     snapshot: SnapshotArchive | None = None,
+    *,
+    subscription_run: Any = None,
 ) -> None:
     """Запустить прогон фоном и вернуть управление сдаче.
 
@@ -5858,6 +5896,7 @@ async def _start_local_run(
             access_code=access_code,
             principal_id=principal_id,
             snapshot=snapshot,
+            subscription_run=subscription_run,
         )
     )
     _LOCAL_RUNS[dispatch_id] = _LocalRunHandle(
@@ -6192,13 +6231,14 @@ async def _supervise_local_run(
     access_code: str = "",
     principal_id: int | None = None,
     snapshot: SnapshotArchive | None = None,
+    subscription_run: Any = None,
 ) -> None:
     # Снимок едет аргументом только когда он есть: прогон без снимка зовётся
     # ровно так же, как до #1599.
     extra: dict[str, Any] = {} if snapshot is None else {"snapshot": snapshot}
-    run = await local_reviewer.run_review(
-        prompt,
-        prompt_at_slot=lambda ready: _prompt_at_slot(
+
+    async def prepare(ready: str) -> str:
+        return await _prompt_at_slot(
             db_path,
             live_db,
             prompt=ready,
@@ -6207,9 +6247,22 @@ async def _supervise_local_run(
             generation=generation,
             principal_id=principal_id,
             dispatch_id=dispatch_id,
-        ),
-        **extra,
-    )
+        )
+
+    if subscription_run is None:
+        run = await local_reviewer.run_review(prompt, prompt_at_slot=prepare, **extra)
+    else:
+        from hub.services import epic_plan_cursor
+
+        run = await epic_plan_cursor.run_review(
+            subscription_run,
+            prompt,
+            prompt_at_slot=prepare,
+            snapshot=snapshot,
+            db_path=db_path,
+            live_db=live_db,
+            dispatch_id=dispatch_id,
+        )
     conn = None
     try:
         if db_path:

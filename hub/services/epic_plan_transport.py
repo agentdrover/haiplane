@@ -7,7 +7,7 @@ ordinary transports unavailable for paid pilot effects, even with a grant.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import aiosqlite
 
@@ -16,6 +16,7 @@ from hub.services.epic_plan_authority import SpendingGrant
 
 if TYPE_CHECKING:
     from hub.integrations.cursor_cloud import Reconciliation
+    from hub.services.epic_plan_cursor import CursorRoute
     from hub.services.executor_orders import _Booking
     from hub.services.review_dispatch import _Started
 
@@ -49,6 +50,7 @@ class ReviewRequest:
     hub_url: str
 
 
+@runtime_checkable
 class ReviewTransport(SubscriptionTransport, Protocol):
     async def lookup(
         self, request: ReviewRequest, grant: SpendingGrant
@@ -66,11 +68,22 @@ class ReviewTransport(SubscriptionTransport, Protocol):
         ...
 
 
+def k8_subscription_transport(host: str) -> ExecutorTransport | None:
+    from hub import config
+    from hub.services.epic_plan_k8 import K8SubscriptionExecutor
+    from hub.services.epic_plan_subscription import configured_profiles
+
+    if host != "k8" or config.env_get("EPIC_PLAN_K8_SUBSCRIPTION_ENABLED") != "true":
+        return None
+    profiles = configured_profiles()
+    return K8SubscriptionExecutor(profiles.executor) if profiles is not None else None
+
+
 def executor_transport(host: str) -> ExecutorTransport | None:
-    """The installed k8 worker does not consume provider-enforced grants."""
-    return None
+    return k8_subscription_transport(host)
 
 
-def review_transport() -> ReviewTransport | None:
-    """The installed Cursor and local review clients have no metered contract."""
-    return None
+def review_transport() -> ReviewTransport | CursorRoute | None:
+    from hub.services.epic_plan_cursor import configured_route
+
+    return configured_route()

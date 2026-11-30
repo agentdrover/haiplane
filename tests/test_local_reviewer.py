@@ -535,6 +535,7 @@ def test_the_hub_and_the_runner_share_one_protocol(runner_mod) -> None:
         local_reviewer.JOB_VERSION,
         local_reviewer.JOB_VERSION_SNAPSHOT,
         local_reviewer.JOB_VERSION_ADVISOR,
+        local_reviewer.JOB_VERSION_SUBSCRIPTION,
     ), "служба принимает ровно версии, которые умеет слать хаб"
     assert local_reviewer.JOB_VERSION_ADVISOR == runner_mod.JOB_VERSION_ADVISOR == 3
     assert local_reviewer.PROFILE_ADVISOR == runner_mod.PROFILE_ADVISOR
@@ -2154,8 +2155,7 @@ def test_the_doc_fixes_the_snapshot_rollout_order_and_the_manual_probe() -> None
 
 
 def test_the_runner_accepts_only_the_known_job_versions(runner_mod) -> None:
-    # Версия 3 (#1649) известна, но только с profile=advisor: без профиля она
-    # такой же отказ «версия задания», как и неизвестные версии.
+    # Известные версии, требующие дополнительные поля, тоже откажут.
     for version in (0, 3, 4, "2", None, True, 2.5):
         job = json.dumps({"version": version, "timeout_sec": 5}).encode()
         with pytest.raises(runner_mod.JobRejected, match="версия задания"):
