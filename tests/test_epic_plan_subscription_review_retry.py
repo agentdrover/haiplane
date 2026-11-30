@@ -40,9 +40,7 @@ async def test_failed_review_retries_only_before_any_external_send(
     )
     monkeypatch.setattr(cursor, "configured_route", lambda: route)
     monkeypatch.setattr(review_snapshot, "wanted", lambda: True)
-    monkeypatch.setattr(
-        review_dispatch, "local_reviewer_principal_id", AsyncMock(return_value=reviewer)
-    )
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", str(reviewer))
     monkeypatch.setattr(gates, "_trusted_ci", AsyncMock(return_value=True))
     if canary:
         task_id, branch = target["task_id"], target["branch"]
@@ -94,6 +92,11 @@ async def test_failed_review_retries_only_before_any_external_send(
         "id"
     ]
     if send_started:
+        with monkeypatch.context() as changed:
+            changed.delenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID")
+            assert not await gates.begin_review_send(
+                db, first, local_dispatch_id=first_dispatch
+            )
         assert await gates.begin_review_send(
             db, first, local_dispatch_id=first_dispatch
         )

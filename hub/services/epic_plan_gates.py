@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import aiosqlite
 
+from hub import config
 from hub import repository as repo
 from hub.db import fetchall, write_transaction
 from hub.epic_plan_view import PlanDecision
@@ -266,6 +267,28 @@ async def independent_reviewer(
     return "tasks.read" in perms and "tasks.human_gate" not in perms
 
 
+async def subscription_reviewer_principal(
+    db: aiosqlite.Connection, excluded: set[int] | None = None
+) -> int | None:
+    from hub.services import review_dispatch
+
+    raw = config.env_get("EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", "")
+    if len(raw) > 18 or not raw.isascii() or not raw.isdecimal():
+        return None
+    principal_id = int(raw)
+    if principal_id <= 0:
+        return None
+    ordinary_principals = (
+        await review_dispatch.local_reviewer_principal_id(db),
+        await review_dispatch.reviewer_principal_id(db),
+    )
+    if principal_id in ordinary_principals:
+        return None
+    if not await independent_reviewer(db, principal_id, excluded or set()):
+        return None
+    return principal_id
+
+
 @dataclass(frozen=True)
 class ReviewPermit:
     id: int
@@ -286,6 +309,8 @@ async def _reviewer_still_independent(
     }
     if acting is not None:
         excluded.add(int(acting["id"]))
+    if subscription.is_subscription_decision(decision):
+        return reviewer == await subscription_reviewer_principal(db, excluded)
     return await independent_reviewer(db, reviewer, excluded)
 
 

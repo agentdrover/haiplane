@@ -108,8 +108,9 @@ async def review_route_ready(
     if backend is None:
         return False
     if isinstance(backend, epic_plan_cursor.CursorRoute):
-        return bool(project["repo"]) and await epic_plan_gates.independent_reviewer(
-            db, await review_dispatch.local_reviewer_principal_id(db), excluded
+        return bool(project["repo"]) and (
+            await epic_plan_gates.subscription_reviewer_principal(db, excluded)
+            is not None
         )
     routes = await review_dispatch.review_reach(db, project_policy.forge_of(project))
     return (

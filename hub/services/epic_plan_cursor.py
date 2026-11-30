@@ -156,7 +156,7 @@ async def _dispatch(
 ) -> bool:
     from hub.services import review_dispatch
 
-    principal = await review_dispatch.local_reviewer_principal_id(db)
+    principal = await gates.subscription_reviewer_principal(db)
     model = await gates.select_review_model(db, task, force_model)
     if principal is None or model is None or model != route.profile.model:
         return False
