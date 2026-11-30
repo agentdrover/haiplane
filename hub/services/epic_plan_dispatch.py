@@ -53,15 +53,26 @@ async def _agent(db: aiosqlite.Connection) -> int | None:
     )
 
 
-def _routing_refusal(project: Any) -> str:
+def _signed_subscription_canary(decision: PlanDecision, task_id: int) -> bool:
+    target = epic_plan_canary.configured_target()
+    return bool(
+        target is not None
+        and target.task_id == task_id
+        and decision.state == "active"
+        and decision.snapshot.epic_id == epic_plan_canary.APPROVAL_TASK
+        and subscription.is_subscription_decision(decision)
+    )
+
+
+def _routing_refusal(project: Any, *, signed_canary: bool = False) -> str:
     from hub.services import executor_launch as launch
 
     policy = project_policy.gate_policy_of(project)
-    if launch.launch_mode_of(policy) != launch.LAUNCH_MANUAL:
+    if not signed_canary and launch.launch_mode_of(policy) != launch.LAUNCH_MANUAL:
         return "pilot_executor_disabled"
     if not project_policy.review_dispatch_enabled(policy):
         return "independent_review_unavailable"
-    if not project_policy.verdict_is_delegated(policy):
+    if not signed_canary and not project_policy.verdict_is_delegated(policy):
         return "pilot_verdict_not_delegated"
     return ""
 
@@ -286,8 +297,13 @@ async def _write_order(
             if reason := await _locked_refusal(db, decision, grant):
                 return None, reason
             project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
-            if project is None or (reason := _routing_refusal(project)):
-                return None, reason if project is not None else "pilot_project_moved"
+            if project is None:
+                return None, "pilot_project_moved"
+            if reason := _routing_refusal(
+                project,
+                signed_canary=_signed_subscription_canary(decision, binding.task_id),
+            ):
+                return None, reason
             if not await checkpoint_available(db, int(project["id"])):
                 return None, "pilot_checkpoint_unavailable"
             acting = await chat_pair.get_acting_agent(db)
@@ -363,7 +379,11 @@ async def start_next(db: aiosqlite.Connection) -> tuple[int | None, str]:
     project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
     if project is None:
         return None, "pilot_project_moved"
-    if reason := _routing_refusal(project):
+    if reason := _routing_refusal(
+        project,
+        signed_canary=target is not None
+        and _signed_subscription_canary(decision, target.task_id),
+    ):
         return None, reason
     if await _in_flight(db):
         return None, "pilot_order_in_flight"
