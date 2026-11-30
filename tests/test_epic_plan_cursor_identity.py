@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from hub import config
 from hub.services import (
     admin,
     epic_plan_cursor as cursor,
@@ -20,6 +21,10 @@ _MODEL = "grok-4.7"
 
 @pytest.fixture
 async def reviewer_route(db, monkeypatch):
+    monkeypatch.setattr(config, "HUB_AUTH_DISABLED", False)
+    monkeypatch.setattr(
+        config, "HUB_TOKENS", {"fixture-token": config.TokenIdentity("fixture")}
+    )
     reviewers = {}
     for name in ("dedicated", "ordinary", "cloud"):
         reviewer = await admin.create_principal(
@@ -38,6 +43,10 @@ async def reviewer_route(db, monkeypatch):
     )
     await db.commit()
     reviewers["disabled"] = disabled["id"]
+    developer = await admin.create_principal(
+        db, kind="agent", username="developer-reviewer", role_slug="developer"
+    )
+    reviewers["developer"] = developer["id"]
 
     route = cursor.CursorRoute(SimpleNamespace(model=_MODEL), "/fixture")
     monkeypatch.setattr(transport, "review_transport", lambda: route)
@@ -52,6 +61,7 @@ async def reviewer_route(db, monkeypatch):
         AsyncMock(return_value=reviewers["cloud"]),
     )
     monkeypatch.setattr(gates, "select_review_model", AsyncMock(return_value=_MODEL))
+    monkeypatch.setattr(gates, "note_review_blocker", AsyncMock())
     compose = AsyncMock(return_value=SimpleNamespace(model="mismatched"))
     monkeypatch.setattr(review_dispatch, "prepare_review_order", compose)
     return route, reviewers, compose
@@ -82,6 +92,8 @@ async def test_subscribed_review_uses_dedicated_principal(
         "cloud",
         "human",
         "disabled",
+        "developer",
+        "open_mode",
         "excluded",
     ],
 )
@@ -89,7 +101,10 @@ async def test_subscribed_review_refuses_invalid_or_shared_principal(
     db, monkeypatch, reviewer_route, choice
 ):
     route, reviewers, compose = reviewer_route
-    if choice == "missing":
+    if choice == "open_mode":
+        monkeypatch.setattr(config, "HUB_AUTH_DISABLED", True)
+        monkeypatch.setenv(_SETTING, str(reviewers["dedicated"]))
+    elif choice == "missing":
         monkeypatch.delenv(_SETTING, raising=False)
     else:
         value = {
@@ -103,3 +118,7 @@ async def test_subscribed_review_refuses_invalid_or_shared_principal(
     if choice != "excluded":
         assert not await cursor._dispatch(db, {}, route, "task-1/fixture", 1, "", "")
         compose.assert_not_awaited()
+        assert (
+            gates.note_review_blocker.await_args.args[2].reason
+            == "pilot_independent_reviewer_unavailable"
+        )

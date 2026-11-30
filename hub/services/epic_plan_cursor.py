@@ -157,8 +157,13 @@ async def _dispatch(
     from hub.services import review_dispatch
 
     principal = await gates.subscription_reviewer_principal(db)
+    if principal is None:
+        await gates.note_review_blocker(
+            db, task, gates.INDEPENDENT_REVIEWER_UNAVAILABLE
+        )
+        return False
     model = await gates.select_review_model(db, task, force_model)
-    if principal is None or model is None or model != route.profile.model:
+    if model is None or model != route.profile.model:
         return False
     order = await review_dispatch.prepare_review_order(
         db,

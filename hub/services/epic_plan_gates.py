@@ -153,6 +153,13 @@ class ReviewBlocker:
     decision: PlanDecision | None = None
 
 
+INDEPENDENT_REVIEWER_UNAVAILABLE = ReviewBlocker(
+    "pilot_independent_reviewer_unavailable",
+    "operator",
+    "restore_independent_reviewer_principal",
+)
+
+
 async def review_blocker(
     db: aiosqlite.Connection, task: Any, project: Any
 ) -> ReviewBlocker | None:
@@ -270,13 +277,14 @@ async def independent_reviewer(
 async def subscription_reviewer_principal(
     db: aiosqlite.Connection, excluded: set[int] | None = None
 ) -> int | None:
+    from hub import auth
     from hub.services import review_dispatch
 
     raw = config.env_get("EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", "")
     if len(raw) > 18 or not raw.isascii() or not raw.isdecimal():
         return None
     principal_id = int(raw)
-    if principal_id <= 0:
+    if principal_id <= 0 or auth._is_open_mode():
         return None
     ordinary_principals = (
         await review_dispatch.local_reviewer_principal_id(db),
@@ -285,6 +293,8 @@ async def subscription_reviewer_principal(
     if principal_id in ordinary_principals:
         return None
     if not await independent_reviewer(db, principal_id, excluded or set()):
+        return None
+    if await admin.get_effective_role(db, principal_id) != "agent":
         return None
     return principal_id
 
@@ -349,15 +359,7 @@ async def reserve_review(
     if principal_id is None or not await _reviewer_still_independent(
         db, decision, work, principal_id
     ):
-        await note_review_blocker(
-            db,
-            task,
-            ReviewBlocker(
-                "pilot_independent_reviewer_unavailable",
-                "operator",
-                "restore_independent_reviewer_principal",
-            ),
-        )
+        await note_review_blocker(db, task, INDEPENDENT_REVIEWER_UNAVAILABLE)
         return False, None
     if not 1 <= attempt <= _review_retry_limit(decision) + 1:
         return False, None
@@ -446,8 +448,16 @@ async def review_retry_source(db, task, dispatch_id: int):
 async def _reconciled_review_retry(db, previous, grant, retry_dispatch_id) -> bool:
     if grant.authority_kind != "included_subscription":
         return previous["charged_cents"] is not None
+    # The caller rechecks the configured reviewer inside the reservation
+    # transaction. A failed dispatch with no send marker may rotate that
+    # reviewer, while the signed task, model and authority stay pinned.
+    reviewer = grant.binding.principal_id
     replacement = spend.binding_of(previous).model_copy(
-        update={"attempt": previous["attempt"] + 1}
+        update={
+            "attempt": previous["attempt"] + 1,
+            "principal_id": reviewer,
+            "actor_principal_id": reviewer,
+        }
     )
     return bool(
         replacement == grant.binding

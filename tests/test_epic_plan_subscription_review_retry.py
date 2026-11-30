@@ -9,6 +9,7 @@ from hub import repository as repo
 from hub.integrations import review_snapshot
 from hub.integrations.protocols import SnapshotArchive
 from hub.services import (
+    admin,
     epic_plan_canary,
     epic_plan_cursor as cursor,
     epic_plan_dispatch as dispatch,
@@ -23,6 +24,7 @@ from tests.test_epic_plan_production_transport import production_canary  # noqa:
 
 @pytest.mark.parametrize("send_started", [False, True])
 @pytest.mark.parametrize("canary", [False, True])
+@pytest.mark.parametrize("rotate_reviewer", [False, True])
 async def test_failed_review_retries_only_before_any_external_send(
     client,
     db,
@@ -32,6 +34,7 @@ async def test_failed_review_retries_only_before_any_external_send(
     production_canary,  # noqa: F811
     send_started,
     canary,
+    rotate_reviewer,
 ):
     _, owner, reviewer, _ = prepared
     target, identity, _ = production_canary
@@ -97,6 +100,11 @@ async def test_failed_review_retries_only_before_any_external_send(
             assert not await gates.begin_review_send(
                 db, first, local_dispatch_id=first_dispatch
             )
+        await admin.set_principal_roles(db, reviewer, ["developer"])
+        assert not await gates.begin_review_send(
+            db, first, local_dispatch_id=first_dispatch
+        )
+        await admin.set_principal_roles(db, reviewer, ["agent"])
         assert await gates.begin_review_send(
             db, first, local_dispatch_id=first_dispatch
         )
@@ -106,6 +114,15 @@ async def test_failed_review_retries_only_before_any_external_send(
         db, first, local_dispatch_id=first_dispatch
     )
 
+    if rotate_reviewer:
+        next_reviewer = await admin.create_principal(
+            db, kind="agent", username="replacement-reviewer", role_slug="agent"
+        )
+        reviewer = next_reviewer["id"]
+        monkeypatch.setenv(
+            "HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", str(reviewer)
+        )
+
     async with _new_connection(db_dsn) as restarted:
         await dispatch._follow_review(restarted)
         await dispatch._follow_review(restarted)
@@ -114,7 +131,9 @@ async def test_failed_review_retries_only_before_any_external_send(
         return
     assert worker.await_count == 2
     second = worker.await_args.kwargs["subscription_run"].permit
-    assert second.grant.binding == first.grant.binding.model_copy(update={"attempt": 2})
+    assert second.grant.binding == first.grant.binding.model_copy(
+        update={"attempt": 2, "principal_id": reviewer, "actor_principal_id": reviewer}
+    )
     replacement = await repo.get_review_dispatch_for_generation(db, task_id, 1)
     assert replacement["replaces_dispatch_id"] == first_dispatch
     await repo.set_review_dispatch_status(db, replacement["id"], "failed")
