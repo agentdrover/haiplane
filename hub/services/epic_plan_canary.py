@@ -22,6 +22,7 @@ from hub.services import (
     epic_plan_spend,
     epic_plan_subscription,
     policy_change,
+    project_policy,
 )
 
 APPROVAL_TASK = 2462
@@ -207,6 +208,50 @@ def _with_retry(snapshot: PlanSnapshot, retry: CanaryRetry | None) -> PlanSnapsh
     return snapshot.model_copy(update={"canary_retry": retry}) if retry else snapshot
 
 
+def _configured_project_retry() -> CanaryRetry | None:
+    raw = config.env_get("EPIC_PLAN_CANARY_PRE_REDEEM_RETRY", "") or ""
+    if not raw or len(raw) > 4096:
+        return None
+    try:
+        retry = CanaryRetry.model_validate_json(raw)
+    except ValidationError:
+        return None
+    return retry if retry.project_mapping is not None else None
+
+
+async def _project_retry_source(db, target: CanaryTarget, row) -> CanaryRetry | None:
+    retry = _configured_project_retry()
+    if (
+        retry is None
+        or retry.previous_version != row["version"]
+        or row["approved_principal_id"] != target.owner_principal_id
+    ):
+        return None
+    mapping = retry.project_mapping
+    project = await repo.resolve_project_for_task(db, target.task_id)
+    if (
+        mapping is None
+        or project is None
+        or mapping.repository != target.repository
+        or mapping.base_branch != project_policy.base_branch_of(project)
+    ):
+        return None
+    rows = await fetchall(
+        db,
+        """SELECT * FROM epic_plan_work WHERE executor_order_id=?
+           AND plan_version=? AND task_id=? AND sha=?""",
+        (
+            retry.previous_order_id,
+            retry.previous_version,
+            target.task_id,
+            target.starting_sha,
+        ),
+    )
+    if rows and await epic_plan_spend.pre_redeem_project_refusal(db, rows[0]):
+        return retry
+    return None
+
+
 async def _retry_source(db, target: CanaryTarget, version: str):
     rows = await fetchall(
         db,
@@ -243,7 +288,11 @@ async def _approval_snapshot(db, target: CanaryTarget, row) -> PlanSnapshot:
         return _with_retry(snapshot, saved.canary_retry)
     version = epic_plan._version(snapshot)
     state, _ = epic_plan._decision_state(row, version, epic_plan._now())
-    if row["version"] != version or state not in {"expired", "revoked"}:
+    if state not in {"expired", "revoked"}:
+        return snapshot
+    if retry := await _project_retry_source(db, target, row):
+        return _with_retry(snapshot, retry)
+    if row["version"] != version:
         return snapshot
     return _with_retry(snapshot, await _retry_source(db, target, version))
 

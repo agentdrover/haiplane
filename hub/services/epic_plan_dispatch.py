@@ -11,12 +11,18 @@ import aiosqlite
 
 from hub import config, repository as repo
 from hub.db import fetchall, write_transaction
-from hub.epic_plan_view import PlanDecision, PlanSnapshot
+from hub.epic_plan_view import (
+    CanaryProjectMapping,
+    CanaryRetry,
+    PlanDecision,
+    PlanSnapshot,
+)
 from hub.services import (
     admin,
     chat_pair,
     epic_plan,
     epic_plan_canary,
+    epic_plan_mapping,
     epic_plan_quota as quota,
     epic_plan_spend as spend,
     epic_plan_subscription as subscription,
@@ -193,7 +199,14 @@ async def _in_flight(db: aiosqlite.Connection) -> bool:
 
 
 async def _attempt(
-    db: aiosqlite.Connection, task_id: int, generation: int, limit: int
+    db: aiosqlite.Connection,
+    task_id: int,
+    generation: int,
+    limit: int,
+    *,
+    retry: CanaryRetry | None = None,
+    ready_mapping: CanaryProjectMapping | None = None,
+    binding: WorkBinding | None = None,
 ) -> tuple[int, str]:
     rows = await fetchall(
         db,
@@ -204,7 +217,7 @@ async def _attempt(
         (task_id, generation),
     )
     if not rows:
-        return 1, ""
+        return (0, "canary_previous_order_missing") if retry else (1, "")
     last = rows[0]
     if last["order_state"] != "closed":
         return 0, "pilot_order_in_flight"
@@ -214,6 +227,24 @@ async def _attempt(
         return 0, "pilot_previous_order_unreconciled"
     if last["attempt"] > limit:
         return 0, "pilot_retry_exhausted"
+    if retry and (
+        last["executor_order_id"] != retry.previous_order_id
+        or last["plan_version"] != retry.previous_version
+    ):
+        return 0, "canary_previous_order_moved"
+    if retry and retry.project_mapping:
+        if retry.project_mapping != ready_mapping:
+            return 0, "canary_project_mapping_not_attested"
+        if binding and (
+            last["sha"] != binding.sha
+            or last["model"] != binding.model
+            or last["principal_id"] != binding.principal_id
+            or last["actor_principal_id"] != binding.actor_principal_id
+        ):
+            return 0, "canary_previous_work_binding_moved"
+        if not await spend.pre_redeem_project_refusal(db, last):
+            return 0, "canary_pre_redeem_proof_changed"
+        return retry.attempt, ""
     if (
         last["report_outcome"] != "failed"
         or last["report_reason_code"] not in spend.RETRYABLE_EXECUTOR_FAILURES
@@ -249,11 +280,18 @@ async def _selection(db: aiosqlite.Connection, project: Any) -> Any:
 
 
 async def _locked_refusal(
-    db: aiosqlite.Connection, decision: PlanDecision, grant: SpendingGrant
+    db: aiosqlite.Connection,
+    decision: PlanDecision,
+    grant: SpendingGrant,
+    mapping_lease: epic_plan_mapping.MappingLease | None,
 ) -> str:
     binding = grant.binding
     if decision.version != binding.plan_version:
         return "plan_version_moved"
+    if mapping_lease and (
+        reason := await _mapping_refusal(db, decision, mapping_lease)
+    ):
+        return reason
     if "launch_bounded_executor" not in decision.snapshot.allowed_actions:
         return "pilot_execution_not_authorized"
     if (
@@ -272,6 +310,9 @@ async def _locked_refusal(
         binding.task_id,
         binding.generation,
         _executor_retry_limit(decision),
+        retry=decision.snapshot.canary_retry,
+        ready_mapping=mapping_lease.receipt.mapping if mapping_lease else None,
+        binding=binding,
     )
     if reason:
         return reason
@@ -323,7 +364,10 @@ async def _repair_limit_reached(
 
 
 async def _write_order(
-    db: aiosqlite.Connection, grant: SpendingGrant
+    db: aiosqlite.Connection,
+    grant: SpendingGrant,
+    *,
+    mapping_lease: epic_plan_mapping.MappingLease | None = None,
 ) -> tuple[int | None, str]:
     binding = grant.binding
     backend = transport.executor_transport(binding.host)
@@ -332,7 +376,7 @@ async def _write_order(
     try:
         async with write_transaction(db):
             decision = await epic_plan.active_decision(db, task_id=binding.task_id)
-            if reason := await _locked_refusal(db, decision, grant):
+            if reason := await _locked_refusal(db, decision, grant, mapping_lease):
                 return None, reason
             project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
             if project is None:
@@ -385,6 +429,8 @@ async def _write_order(
                 actor="hub",
                 payload={**binding.model_dump(), "order_id": order_id},
             )
+            if mapping_lease and (reason := await mapping_lease.blocker(db)):
+                epic_plan._refuse(reason)
     except epic_plan.PlanRefusal as exc:
         return None, exc.reason
     except skills.SkillBundleError:
@@ -394,7 +440,11 @@ async def _write_order(
     return order_id, ""
 
 
-async def start_next(db: aiosqlite.Connection) -> tuple[int | None, str]:
+async def start_next(
+    db: aiosqlite.Connection,
+    *,
+    mapping_lease: epic_plan_mapping.MappingLease | None = None,
+) -> tuple[int | None, str]:
     """One deterministic tick, including after a lost response or restart."""
     target = epic_plan_canary.configured_target()
     try:
@@ -403,6 +453,9 @@ async def start_next(db: aiosqlite.Connection) -> tuple[int | None, str]:
         )
     except epic_plan.PlanRefusal as exc:
         return None, exc.reason
+    if mapping_lease:
+        if reason := await _mapping_refusal(db, decision, mapping_lease):
+            return None, reason
     if "launch_bounded_executor" not in decision.snapshot.allowed_actions:
         return None, "pilot_execution_not_authorized"
     if target is not None and await epic_plan_canary.executor_used(
@@ -432,18 +485,42 @@ async def start_next(db: aiosqlite.Connection) -> tuple[int | None, str]:
     )
     if task is None:
         return None, "pilot_no_candidate"
-    return await _prepare_order(db, decision, task)
+    return await _prepare_order(db, decision, task, mapping_lease)
+
+
+async def _mapping_refusal(
+    db: aiosqlite.Connection,
+    decision: PlanDecision,
+    lease: epic_plan_mapping.MappingLease,
+) -> str:
+    retry = decision.snapshot.canary_retry
+    if (
+        decision.version != lease.receipt.plan_version
+        or retry is None
+        or retry.project_mapping != lease.receipt.mapping
+        or retry != epic_plan_canary._configured_project_retry()
+    ):
+        return "canary_project_mapping_pin_changed"
+    return await lease.blocker(db)
 
 
 async def _prepare_order(
-    db: aiosqlite.Connection, decision: PlanDecision, task: Any
+    db: aiosqlite.Connection,
+    decision: PlanDecision,
+    task: Any,
+    mapping_lease: epic_plan_mapping.MappingLease | None,
 ) -> tuple[int | None, str]:
     from hub.services import epic_plan_escalation
 
     task_id = int(task["id"])
     generation = int(task["submission_generation"] or 0) + 1
     attempt, reason = await _attempt(
-        db, task_id, generation, _executor_retry_limit(decision)
+        db,
+        task_id,
+        generation,
+        _executor_retry_limit(decision),
+        retry=decision.snapshot.canary_retry,
+        ready_mapping=mapping_lease.receipt.mapping if mapping_lease else None,
     )
     if not reason:
         binding, reason = await _binding(db, decision, task, generation, attempt)
@@ -456,7 +533,12 @@ async def _prepare_order(
                 else await get_grant(binding)
             )
             if grant is not None and grant.covers(binding):
-                order, reason = await _write_order(db, grant)
+                if mapping_lease is None:
+                    order, reason = await _write_order(db, grant)
+                else:
+                    order, reason = await _write_order(
+                        db, grant, mapping_lease=mapping_lease
+                    )
                 if order is not None:
                     return order, ""
             elif await quota.waiting(db, binding):

@@ -27,7 +27,12 @@ def add_parser(sub: Any, api: Any) -> None:
     )
     actions = plan.add_subparsers(dest="action", required=True)
     for name in ("show", "approve", "stopped", "revoked"):
-        action = actions.add_parser(name)
+        action = actions.add_parser(
+            name,
+            help="Show the signed terms and any k8 project mapping"
+            if name == "show"
+            else None,
+        )
         action.add_argument("epic_id", type=int)
         if name != "show":
             action.add_argument("--version", required=True)

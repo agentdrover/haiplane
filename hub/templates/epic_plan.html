@@ -13,6 +13,11 @@
     <dt>Версия Hub</dt><dd><code>{{ plan.canary.hub_release_sha }}</code></dd>
     {% if plan.snapshot.canary_retry %}
     <dt>Повторная попытка</dt><dd>№{{ plan.snapshot.canary_retry.attempt }} после заказа №{{ plan.snapshot.canary_retry.previous_order_id }}</dd>
+    {% if plan.snapshot.canary_retry.project_mapping %}
+    {% set mapping = plan.snapshot.canary_retry.project_mapping %}
+    <dt>Привязка проекта на k8</dt><dd>{{ mapping.repository }} · {{ mapping.base_branch }} · поколение <code>{{ mapping.generation }}</code></dd>
+    <dt>SHA-256 привязки</dt><dd><code style="overflow-wrap:anywhere">{{ mapping.file_sha256 }}</code></dd>
+    {% endif %}
     {% endif %}
     <dt>Допуск</dt><dd>Один заказ Codex на k8 и одно независимое Grok-ревью.</dd>
     {% endif %}

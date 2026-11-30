@@ -27,6 +27,7 @@ from hub import config
 from hub.auth import LoginRateLimiter, current_identity, require_human_or_admin
 from hub.services import (
     epic_plan_k8,
+    epic_plan_mapping,
     executor_host_slots,
     executor_orders,
     executor_quota_probe,
@@ -234,6 +235,45 @@ async def _has_unredeemed(db: Any, host: str) -> bool:
         (host,),
     )
     return await cursor.fetchone() is not None
+
+
+async def _canary_k8_caller(request: Request, name: str) -> config.TokenIdentity:
+    await _host_caller(request, name)
+    who = current_identity(request)
+    if name != "k8" or who.auth_source != "db_api_key":
+        raise HTTPException(403, detail={"reason": "canary_k8_credential_required"})
+    return who
+
+
+@router.get("/api/executor-hosts/{name}/canary-retry")
+async def api_canary_retry_clock(
+    name: str, request: Request, response: Response
+) -> dict:
+    """Provide Hub time while the caller is already holding the native lock."""
+    await _canary_k8_caller(request, name)
+    response.headers.update(_PROBE_CACHE_HEADERS)
+    return {"server_time": int(time.time())}
+
+
+@router.post("/api/executor-hosts/{name}/canary-retry")
+async def api_canary_retry(
+    name: str,
+    receipt: epic_plan_mapping.MappingReceipt,
+    request: Request,
+    response: Response,
+) -> dict:
+    """Reserve only the signed linked attempt while k8 holds the apply lock."""
+    from hub.services import epic_plan_dispatch
+
+    who = await _canary_k8_caller(request, name)
+    lease = epic_plan_mapping.MappingLease.from_identity(receipt, who)
+    if lease is None:
+        raise HTTPException(403, detail={"reason": "canary_k8_credential_required"})
+    response.headers.update(_PROBE_CACHE_HEADERS)
+    order_id, reason = await epic_plan_dispatch.start_next(
+        _db(request), mapping_lease=lease
+    )
+    return {"order_id": order_id, "reason": reason}
 
 
 @router.get("/api/executor-hosts/{name}/orders")

@@ -59,10 +59,24 @@ class PlanDispatchAuthority(BaseModel):
     review_subscription: SubscriptionEvidence | None = None
 
 
+class CanaryProjectMapping(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    base_branch: str = Field(min_length=1, max_length=255)
+    generation: str = Field(pattern=r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$")
+    file_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class CanaryRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
     previous_version: str = Field(pattern=r"^[0-9a-f]{64}$")
     previous_order_id: int = Field(gt=0)
     attempt: Literal[2] = 2
+    project_mapping: CanaryProjectMapping | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class PlanSnapshot(BaseModel):
