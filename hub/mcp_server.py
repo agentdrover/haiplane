@@ -4109,7 +4109,7 @@ async def hub_executor_slots() -> CallToolResult:
 
 @mcp.tool()
 async def hub_epic_plan(epic_id: int) -> CallToolResult:
-    """Read pilot or #2462 verification scope, terms, blockers and decision eligibility."""
+    """Read pilot or #2462 scope, terms, k8 mapping, blockers and decision eligibility."""
     try:
         data = await _api_get(f"/api/tasks/{epic_id}/epic-plan")
     except HubApiError as exc:
