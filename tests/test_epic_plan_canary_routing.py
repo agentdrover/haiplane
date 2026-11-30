@@ -144,8 +144,9 @@ async def test_canary_accepts_verified_cross_project_dependency(
     assert await executor_orders.deliver_orders(db, "k8", subscription_v2=True) == []
 
 
+@pytest.mark.parametrize("change", ["base", "into_canary_project"])
 async def test_cross_project_routing_change_blocks_signed_canary(
-    db, monkeypatch, production_canary
+    db, monkeypatch, production_canary, change
 ):
     target, owner, _ = production_canary
     project_id = await _foreign_dependency(db, target["task_id"], merged=True)
@@ -154,7 +155,13 @@ async def test_cross_project_routing_change_blocks_signed_canary(
     await epic_plan_canary.approve(db, view.version, owner)
     order, reason = await dispatch.start_next(db)
     assert order is not None, reason
-    await repository.update_project(db, project_id, default_branch="main")
+    if change == "base":
+        await repository.update_project(db, project_id, default_branch="main")
+    else:
+        project = await repository.get_project_by_slug(db, epic_plan.PROJECT)
+        await db.execute(
+            "UPDATE tasks SET project_id=? WHERE id=2481", (project["id"],)
+        )
     await db.commit()
     with pytest.raises(
         epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
@@ -191,7 +198,9 @@ async def test_canary_rejects_unverified_cross_project_dependency(
         await epic_plan_canary.approve(db, clean.version, owner)
 
 
-@pytest.mark.parametrize("case", ["missing", "wrong_merge", "moved_repo", "moved_base"])
+@pytest.mark.parametrize(
+    "case", ["missing", "wrong_merge", "moved_repo", "moved_base", "moved_project"]
+)
 async def test_cross_project_merge_requires_its_original_route_before_reading(
     db, monkeypatch, production_canary, case
 ):
@@ -208,6 +217,11 @@ async def test_cross_project_merge_requires_its_original_route_before_reading(
         await repository.update_project(db, project_id, repo="example/other")
     if case == "moved_base":
         await repository.update_project(db, project_id, default_branch="main")
+    if case == "moved_project":
+        project = await repository.get_project_by_slug(db, epic_plan.PROJECT)
+        await db.execute(
+            "UPDATE tasks SET project_id=? WHERE id=2481", (project["id"],)
+        )
     await db.commit()
     with pytest.raises(
         epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"

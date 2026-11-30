@@ -158,7 +158,7 @@ async def _check_canary_dependency(
     project = await repo.resolve_project_for_task(db, task_id)
     if project is None:
         _refuse("plan_cross_project")
-    if int(project["id"]) == project_id:
+    if expected_delivery is None and int(project["id"]) == project_id:
         return
     if (
         expected_delivery is None
