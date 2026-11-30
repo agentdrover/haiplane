@@ -6022,7 +6022,9 @@ async def last_merge_origin(db: aiosqlite.Connection, task_id: int) -> str:
     return ("outside_gate" if rows[0]["reconciliation"] else "gate") if rows else ""
 
 
-async def merge_sha_for_task(db: aiosqlite.Connection, task_id: int) -> str:
+async def merge_sha_for_task(
+    db: aiosqlite.Connection, task_id: int, *, project_id: int | None = None
+) -> str:
     """The merge commit the delivery gate recorded for this task, or "".
 
     Used as the default subject of a live check: what shipped is what should
@@ -6033,8 +6035,9 @@ async def merge_sha_for_task(db: aiosqlite.Connection, task_id: int) -> str:
         await _fetchall_with_current_merges(
             db,
             "SELECT merge_sha FROM current_pipeline_merges WHERE task_id = ? "
+            "AND (? IS NULL OR project_id = ?) "
             "AND COALESCE(merge_sha, '') != '' ORDER BY id DESC LIMIT 1",
-            (task_id,),
+            (task_id, project_id, project_id),
         )
     )
     return str(dict(rows[0])["merge_sha"]) if rows else ""
