@@ -711,7 +711,8 @@ async def begin_review_send(
         if not await _reviewer_still_independent(
             db, decision, work, row["principal_id"]
         ):
-            await note_review_blocker(db, task, INDEPENDENT_REVIEWER_UNAVAILABLE)
+            if reservation.grant.authority_kind == "included_subscription":
+                await note_review_blocker(db, task, INDEPENDENT_REVIEWER_UNAVAILABLE)
             return False
         return await _mark_review_send_started(db, row)
 
