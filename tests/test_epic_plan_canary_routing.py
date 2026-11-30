@@ -9,11 +9,15 @@ from hub import repository
 from hub.services import (
     epic_plan,
     epic_plan_canary,
+    epic_plan_cursor as cursor,
+    epic_plan_subscription as subscription,
+    epic_plan_transport as transport,
     executor_orders,
 )
 from hub.services import (
     epic_plan_dispatch as dispatch,
 )
+from hub.services.epic_plan_dispatch import review_route_ready
 from tests.test_epic_plan_production_transport import (
     keys as keys,
 )
@@ -36,6 +40,36 @@ async def _close_ordinary_routes(db, *, review="dispatch"):
     await repository.update_project(db, project["id"], gate_policy=policy)
     await db.commit()
     return project["id"], policy
+
+
+async def test_dedicated_reviewer_required_before_the_owner_can_sign(
+    db, monkeypatch, prepared, production_canary
+):
+    target, identity, _ = production_canary
+    _, _, reviewer, _ = prepared
+    setting = "HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID"
+    route = cursor.CursorRoute(subscription.configured_profiles().review, "/fixture")
+    monkeypatch.setattr(transport, "review_transport", lambda: route)
+    monkeypatch.setattr(dispatch, "review_route_ready", review_route_ready)
+    monkeypatch.delenv(setting, raising=False)
+    blocker = "pilot_independent_reviewer_unavailable"
+    assert await dispatch.preflight(db) == blocker
+    ordinary = await epic_plan.read_plan(db, epic_plan.EPIC_ID, identity)
+    assert ordinary.dispatch_blocker == blocker
+    with pytest.raises(epic_plan.PlanRefusal, match=blocker):
+        await epic_plan.approve(db, epic_plan.EPIC_ID, ordinary.version, identity)
+    await _close_ordinary_routes(db)
+    plan = await epic_plan_canary.read(db, identity)
+    assert plan.dispatch_blocker == blocker
+    monkeypatch.setenv(setting, str(target["owner_principal_id"]))
+    with pytest.raises(epic_plan.PlanRefusal, match=blocker):
+        await epic_plan_canary.approve(db, plan.version, identity)
+    monkeypatch.setenv(setting, str(reviewer))
+    plan = await epic_plan_canary.read(db, identity)
+    assert not plan.dispatch_blocker
+    assert (
+        await epic_plan_canary.approve(db, plan.version, identity)
+    ).state == "active"
 
 
 async def test_dedicated_signed_canary_uses_one_subscription_order(

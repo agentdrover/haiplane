@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import aiosqlite
 
+from hub import config
 from hub import repository as repo
 from hub.db import fetchall, write_transaction
 from hub.epic_plan_view import PlanDecision
@@ -152,6 +153,13 @@ class ReviewBlocker:
     decision: PlanDecision | None = None
 
 
+INDEPENDENT_REVIEWER_UNAVAILABLE = ReviewBlocker(
+    "pilot_independent_reviewer_unavailable",
+    "operator",
+    "restore_independent_reviewer_principal",
+)
+
+
 async def review_blocker(
     db: aiosqlite.Connection, task: Any, project: Any
 ) -> ReviewBlocker | None:
@@ -266,6 +274,31 @@ async def independent_reviewer(
     return "tasks.read" in perms and "tasks.human_gate" not in perms
 
 
+async def subscription_reviewer_principal(
+    db: aiosqlite.Connection, excluded: set[int] | None = None
+) -> int | None:
+    from hub import auth
+    from hub.services import review_dispatch
+
+    raw = config.env_get("EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", "")
+    if len(raw) > 18 or not raw.isascii() or not raw.isdecimal():
+        return None
+    principal_id = int(raw)
+    if principal_id <= 0 or auth._is_open_mode():
+        return None
+    ordinary_principals = (
+        await review_dispatch.local_reviewer_principal_id(db),
+        await review_dispatch.reviewer_principal_id(db),
+    )
+    if principal_id in ordinary_principals:
+        return None
+    if not await independent_reviewer(db, principal_id, excluded or set()):
+        return None
+    if await admin.get_effective_role(db, principal_id) != "agent":
+        return None
+    return principal_id
+
+
 @dataclass(frozen=True)
 class ReviewPermit:
     id: int
@@ -286,6 +319,8 @@ async def _reviewer_still_independent(
     }
     if acting is not None:
         excluded.add(int(acting["id"]))
+    if subscription.is_subscription_decision(decision):
+        return reviewer == await subscription_reviewer_principal(db, excluded)
     return await independent_reviewer(db, reviewer, excluded)
 
 
@@ -324,15 +359,7 @@ async def reserve_review(
     if principal_id is None or not await _reviewer_still_independent(
         db, decision, work, principal_id
     ):
-        await note_review_blocker(
-            db,
-            task,
-            ReviewBlocker(
-                "pilot_independent_reviewer_unavailable",
-                "operator",
-                "restore_independent_reviewer_principal",
-            ),
-        )
+        await note_review_blocker(db, task, INDEPENDENT_REVIEWER_UNAVAILABLE)
         return False, None
     if not 1 <= attempt <= _review_retry_limit(decision) + 1:
         return False, None
@@ -387,9 +414,18 @@ async def _failed_unsent_local_dispatch(db, work, dispatch_id: int | None):
         """SELECT d.* FROM review_dispatches d
            WHERE d.id=? AND d.task_id=? AND d.submission_generation=?
              AND d.channel='local' AND d.status='failed'
-             AND NOT EXISTS (SELECT 1 FROM machine_reviews m
-                 WHERE m.task_id=d.task_id AND m.submission_generation=d.submission_generation)""",
-        (dispatch_id, work["task_id"], work["generation"]),
+             AND NOT EXISTS (
+                 SELECT 1 FROM machine_reviews m WHERE m.dispatch_id=d.id
+                 AND m.task_id=d.task_id AND m.submission_generation=d.submission_generation
+                 AND m.principal_id=? AND (m.reviewed_sha=? OR m.reviewed_sha='')
+             )""",
+        (
+            dispatch_id,
+            work["task_id"],
+            work["generation"],
+            work["principal_id"],
+            work["sha"],
+        ),
     )
 
 
@@ -421,8 +457,16 @@ async def review_retry_source(db, task, dispatch_id: int):
 async def _reconciled_review_retry(db, previous, grant, retry_dispatch_id) -> bool:
     if grant.authority_kind != "included_subscription":
         return previous["charged_cents"] is not None
+    # The caller rechecks the configured reviewer inside the reservation
+    # transaction. A failed dispatch with no send marker may rotate that
+    # reviewer, while the signed task, model and authority stay pinned.
+    reviewer = grant.binding.principal_id
     replacement = spend.binding_of(previous).model_copy(
-        update={"attempt": previous["attempt"] + 1}
+        update={
+            "attempt": previous["attempt"] + 1,
+            "principal_id": reviewer,
+            "actor_principal_id": reviewer,
+        }
     )
     return bool(
         replacement == grant.binding
@@ -555,6 +599,23 @@ async def attach_dispatch(
         )
 
 
+async def subscription_dispatch_report(
+    db: aiosqlite.Connection, dispatch_id: int
+) -> tuple[bool, dict[str, Any] | None]:
+    """Read this dispatch's result, including its own unpinned text fallback."""
+    row = await _one(
+        db,
+        """SELECT m.* FROM epic_plan_work w LEFT JOIN machine_reviews m
+           ON m.dispatch_id=w.review_dispatch_id AND m.principal_id=w.principal_id
+           AND m.task_id=w.task_id AND m.submission_generation=w.generation
+           AND (m.reviewed_sha=w.sha OR (m.reviewed_sha='' AND m.pin_verified=0))
+           WHERE w.phase='review' AND w.review_dispatch_id=? AND w.authority_source GLOB ?
+           ORDER BY m.id DESC LIMIT 1""",
+        (dispatch_id, subscription.SOURCE_PREFIX + "*"),
+    )
+    return row is not None, dict(row) if row is not None and row["id"] else None
+
+
 async def _clean_independent_review(db: aiosqlite.Connection, task: Any) -> bool:
     row = await _one(
         db,
@@ -562,9 +623,21 @@ async def _clean_independent_review(db: aiosqlite.Connection, task: Any) -> bool
            ON w.review_dispatch_id=m.dispatch_id AND w.principal_id=m.principal_id
            AND w.task_id=m.task_id AND w.generation=m.submission_generation
            AND w.sha=m.reviewed_sha
-           WHERE w.task_id=? AND w.generation=? AND w.sha=?
+           WHERE w.task_id=? AND w.generation=? AND w.sha=? AND w.phase='review'
+           AND (w.authority_source NOT GLOB ? OR (
+               w.review_send_started_at IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM review_dispatches newer
+                   WHERE newer.replaces_dispatch_id=w.review_dispatch_id
+               )
+           ))
            ORDER BY m.id DESC LIMIT 1""",
-        (task["id"], task["submission_generation"], task["submission_sha"]),
+        (
+            task["id"],
+            task["submission_generation"],
+            task["submission_sha"],
+            subscription.SOURCE_PREFIX + "*",
+        ),
     )
     if row is None or row["incomplete"] != 0:
         return False
@@ -659,10 +732,13 @@ async def begin_review_send(
             or task["risk_class"] not in {"R0", "R1", "R2"}
             or not await _trusted_ci(db, task)
             or await _steward_stop(db, task)
-            or not await _reviewer_still_independent(
-                db, decision, work, row["principal_id"]
-            )
         ):
+            return False
+        if not await _reviewer_still_independent(
+            db, decision, work, row["principal_id"]
+        ):
+            if reservation.grant.authority_kind == "included_subscription":
+                await note_review_blocker(db, task, INDEPENDENT_REVIEWER_UNAVAILABLE)
             return False
         return await _mark_review_send_started(db, row)
 
