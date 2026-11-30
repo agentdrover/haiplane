@@ -1087,8 +1087,9 @@ async def test_every_review_path_carries_the_only_tests_symbols(
         # #1561: обратная вторая дверь — облако после отказа локального deep.
         "_cloud_after_local",
     }
+    assert _callers_of(tree, "_review_before_cloud") == {"maybe_dispatch_review"}
     assert _callers_of(tree, "dispatch_local_review") == {
-        "maybe_dispatch_review",
+        "_review_before_cloud",
         "open_second_door",
         # #1561: deep по политике проекта идёт в локальный путь первым.
         "_local_first_order",

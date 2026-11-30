@@ -18,9 +18,11 @@ from hub.services import (
     ci_contract,
     ci_trust,
     epic_plan,
+    epic_plan_canary,
     epic_plan_authority as authority,
     epic_plan_quota as quota,
     epic_plan_spend as spend,
+    epic_plan_subscription as subscription,
     epic_plan_transport as transport,
     project_policy,
     verdict_owner,
@@ -42,7 +44,9 @@ async def execution(db: aiosqlite.Connection, task: Any) -> Any:
 
 
 async def managed(db: aiosqlite.Connection, task_id: int) -> bool:
-    return task_id in epic_plan.LEAVES and await epic_plan._under_pilot(db, task_id)
+    if task_id in epic_plan.LEAVES:
+        return await epic_plan._under_pilot(db, task_id)
+    return await epic_plan_canary.managed(db, task_id)
 
 
 async def by_order_refusal(
@@ -50,13 +54,13 @@ async def by_order_refusal(
 ) -> str:
     work = await _one(
         db,
-        "SELECT plan_version,grant_expires_at,charged_cents FROM epic_plan_work WHERE executor_order_id=?",
+        "SELECT task_id,plan_version,grant_expires_at,charged_cents FROM epic_plan_work WHERE executor_order_id=?",
         (order_id,),
     )
     if work is None:
         return ""
     try:
-        current = await epic_plan.active_decision(db)
+        current = await epic_plan.active_decision(db, task_id=work["task_id"])
     except epic_plan.PlanRefusal as exc:
         return exc.reason
     if current.version != work["plan_version"]:
@@ -74,7 +78,7 @@ async def _scope(
     db: aiosqlite.Connection, task: Any
 ) -> tuple[PlanDecision | None, Any, str]:
     try:
-        current = await epic_plan.active_decision(db)
+        current = await epic_plan.active_decision(db, task_id=int(task["id"]))
     except epic_plan.PlanRefusal as exc:
         return None, None, exc.reason
     return await _check_review_scope(db, task, current)
@@ -154,7 +158,7 @@ async def review_blocker(
     if not await managed(db, int(task["id"])):
         return None
     try:
-        decision = await epic_plan.active_decision(db)
+        decision = await epic_plan.active_decision(db, task_id=int(task["id"]))
     except epic_plan.PlanRefusal as exc:
         return ReviewBlocker(exc.reason, "plan_owner", "check_plan_authorization")
     if not project_policy.review_dispatch_enabled(
@@ -285,6 +289,16 @@ async def _reviewer_still_independent(
     return await independent_reviewer(db, reviewer, excluded)
 
 
+def _review_retry_limit(decision: PlanDecision) -> int:
+    if (
+        decision.snapshot.epic_id == epic_plan_canary.APPROVAL_TASK
+        and subscription.is_subscription_decision(decision)
+    ):
+        # A failed pre-send dispatch may be replaced without spending the one Grok send.
+        return 1
+    return decision.snapshot.terms.technical_retries
+
+
 async def reserve_review(
     db: aiosqlite.Connection,
     task: Any,
@@ -294,14 +308,18 @@ async def reserve_review(
     principal_id: int | None,
     attempt: int,
     issue_access: bool = False,
+    retry_dispatch_id: int | None = None,
 ) -> tuple[bool, ReviewPermit | None]:
     """Reserve cap for one identifiable provider attempt, even across restart."""
     if not await managed(db, int(task["id"])):
         return True, None
-    if channel != "cloud" or transport.review_transport() is None:
+    if transport.review_transport() is None:
         return False, None
     decision, work, reason = await _scope(db, task)
     if decision is None or reason or not await can_prepare_review(db, task):
+        return False, None
+    is_subscription = subscription.is_subscription_decision(decision)
+    if channel != ("local" if is_subscription else "cloud"):
         return False, None
     if principal_id is None or not await _reviewer_still_independent(
         db, decision, work, principal_id
@@ -316,7 +334,7 @@ async def reserve_review(
             ),
         )
         return False, None
-    if not 1 <= attempt <= decision.snapshot.terms.technical_retries + 1:
+    if not 1 <= attempt <= _review_retry_limit(decision) + 1:
         return False, None
     binding = authority.WorkBinding(
         phase="review",
@@ -333,7 +351,11 @@ async def reserve_review(
     )
     if await quota.waiting(db, binding, before_reset=True):
         return False, None
-    grant = await authority.get_grant(binding)
+    grant = (
+        subscription.grant(decision, binding)
+        if is_subscription
+        else await authority.get_grant(binding)
+    )
     if grant is None or not grant.covers(binding):
         if await quota.waiting(db, binding):
             return False, None
@@ -347,11 +369,74 @@ async def reserve_review(
             ),
         )
         return False, None
-    return await _write_review_reservation(db, grant, issue_access=issue_access)
+    return await _write_review_reservation(
+        db, grant, issue_access=issue_access, retry_dispatch_id=retry_dispatch_id
+    )
+
+
+async def _failed_unsent_local_dispatch(db, work, dispatch_id: int | None):
+    if (
+        dispatch_id is None
+        or work["review_dispatch_id"] != dispatch_id
+        or work["review_send_started_at"] is not None
+        or not subscription.is_subscription_source(work["authority_source"])
+    ):
+        return None
+    return await _one(
+        db,
+        """SELECT d.* FROM review_dispatches d
+           WHERE d.id=? AND d.task_id=? AND d.submission_generation=?
+             AND d.channel='local' AND d.status='failed'
+             AND NOT EXISTS (SELECT 1 FROM machine_reviews m
+                 WHERE m.task_id=d.task_id AND m.submission_generation=d.submission_generation)""",
+        (dispatch_id, work["task_id"], work["generation"]),
+    )
+
+
+async def review_retry_source(db, task, dispatch_id: int):
+    decision, _, reason = await _scope(db, task)
+    if (
+        decision is None
+        or reason
+        or not subscription.is_subscription_decision(decision)
+    ):
+        return None
+    previous = await _one(
+        db,
+        """SELECT * FROM epic_plan_work WHERE task_id=? AND generation=?
+           AND phase='review' ORDER BY attempt DESC LIMIT 1""",
+        (task["id"], task["submission_generation"]),
+    )
+    if (
+        previous is None
+        or previous["attempt"] > _review_retry_limit(decision)
+        or previous["plan_version"] != decision.version
+        or previous["sha"] != task["submission_sha"]
+    ):
+        return None
+    dispatch = await _failed_unsent_local_dispatch(db, previous, dispatch_id)
+    return (dict(dispatch), previous["attempt"] + 1) if dispatch else None
+
+
+async def _reconciled_review_retry(db, previous, grant, retry_dispatch_id) -> bool:
+    if grant.authority_kind != "included_subscription":
+        return previous["charged_cents"] is not None
+    replacement = spend.binding_of(previous).model_copy(
+        update={"attempt": previous["attempt"] + 1}
+    )
+    return bool(
+        replacement == grant.binding
+        and previous["authority_source"] == spend.source_for(grant)
+        and await _failed_unsent_local_dispatch(db, previous, retry_dispatch_id)
+    )
 
 
 async def _write_review_reservation(
-    db: aiosqlite.Connection, grant: authority.SpendingGrant, *, issue_access: bool
+    db: aiosqlite.Connection,
+    grant: authority.SpendingGrant,
+    *,
+    issue_access: bool,
+    retry_dispatch_id: int | None = None,
 ) -> tuple[bool, ReviewPermit | None]:
     binding = grant.binding
     async with write_transaction(db):
@@ -367,6 +452,7 @@ async def _write_review_reservation(
         if (
             decision is None
             or reason
+            or not 1 <= binding.attempt <= _review_retry_limit(decision) + 1
             or task["risk_class"] not in {"R0", "R1", "R2"}
             or not await _trusted_ci(db, task)
             or await _steward_stop(db, task)
@@ -412,11 +498,14 @@ async def _write_review_reservation(
                     if same
                     else (False, None)
                 )
-            if (
-                previous["attempt"] > binding.attempt
-                or previous["charged_cents"] is None
+            if previous[
+                "attempt"
+            ] > binding.attempt or not await _reconciled_review_retry(
+                db, previous, grant, retry_dispatch_id
             ):
                 return False, None
+        elif retry_dispatch_id is not None:
+            return False, None
         if refusal := await spend.refusal(db, decision, grant):
             from hub.services import epic_plan_escalation
 
@@ -514,7 +603,7 @@ async def approval_refusal(
         return "pilot_review_unavailable"
     if automatic:
         try:
-            decision = await epic_plan.active_decision(db)
+            decision = await epic_plan.active_decision(db, task_id=int(task["id"]))
         except epic_plan.PlanRefusal as exc:
             return exc.reason
         if verdict_owner.written_owner(dict(task))[0] == verdict_owner.OWNER_HUMAN:
@@ -529,7 +618,10 @@ async def approval_refusal(
 
 
 async def begin_review_send(
-    db: aiosqlite.Connection, reservation: ReviewPermit
+    db: aiosqlite.Connection,
+    reservation: ReviewPermit,
+    *,
+    local_dispatch_id: int | None = None,
 ) -> bool:
     """Order the single send against plan revocation inside the Hub database."""
     # A nested write_transaction would leave the marker uncommitted
@@ -540,7 +632,15 @@ async def begin_review_send(
         row = await _one(
             db, "SELECT * FROM epic_plan_work WHERE id=?", (reservation.id,)
         )
-        if row is None or not _matches_unsent_review(row, reservation.grant):
+        if row is None or not _matches_unsent_review(
+            row, reservation.grant, local_dispatch_id
+        ):
+            return False
+        if local_dispatch_id is not None and not await _one(
+            db,
+            "SELECT 1 FROM review_dispatches WHERE id=? AND channel='local' AND status='active'",
+            (local_dispatch_id,),
+        ):
             return False
         task = await repo.get_task(db, row["task_id"])
         if (
@@ -567,15 +667,20 @@ async def begin_review_send(
         return await _mark_review_send_started(db, row)
 
 
-def _matches_unsent_review(row: Any, grant: authority.SpendingGrant) -> bool:
+def _matches_unsent_review(
+    row: Any, grant: authority.SpendingGrant, local_dispatch_id: int | None = None
+) -> bool:
     return (
         row["phase"] == "review"
-        and row["review_dispatch_id"] is None
+        and row["review_dispatch_id"] == local_dispatch_id
+        and (
+            local_dispatch_id is None or grant.authority_kind == "included_subscription"
+        )
         and row["review_send_started_at"] is None
         and row["send_count"] == 1
         and row["charged_cents"] is None
         and row["authority_ref"] == grant.reference
-        and row["authority_source"] == authority.configured_source_fingerprint()
+        and row["authority_source"] == spend.source_for(grant)
         and row["ceiling_cents"] == grant.ceiling_cents
         and datetime.fromisoformat(row["grant_expires_at"]) == grant.expires_at
         and grant.covers(spend.binding_of(row))

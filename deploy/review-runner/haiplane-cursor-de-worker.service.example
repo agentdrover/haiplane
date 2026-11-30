@@ -1,0 +1,30 @@
+[Unit]
+Description=Haiplane independent Cursor review worker through Amnezia DE
+BindsTo=k8-agent-network.service
+After=k8-agent-network.service
+ConditionPathExists=/etc/haiplane-cursor-k8/enabled
+
+[Service]
+Type=exec
+User=haiplane-cursor-worker
+Group=haiplane-cursor-review
+UMask=0077
+EnvironmentFile=/etc/haiplane-cursor-k8/worker.env
+LoadCredential=hub-review-key:/etc/haiplane-cursor-k8/hub-review-key
+StateDirectory=haiplane-cursor-worker
+StateDirectoryMode=0700
+NetworkNamespacePath=/run/netns/k8-agent-de
+BindReadOnlyPaths=/run/netns/k8-agent-de:/run/k8-agent-network/namespace
+BindReadOnlyPaths=/run/k8-agent-network/resolv.conf:/etc/resolv.conf
+BindReadOnlyPaths=/run/k8-agent-network/nsswitch.conf:/etc/nsswitch.conf
+InaccessiblePaths=-/run/nscd -/run/systemd/resolve/io.systemd.Resolve -/run/dbus/system_bus_socket
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy RES_OPTIONS LOCALDOMAIN HOSTALIASES SSLKEYLOGFILE SSL_CERT_FILE SSL_CERT_DIR OPENSSL_CONF OPENSSL_MODULES
+# The worker needs the two fixed NOPASSWD commands to change user.
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/haiplane-cursor-worker/cursor-remote-worker.py --credential %d/hub-review-key --state %S/haiplane-cursor-worker --account-fingerprint ${CURSOR_ACCOUNT_FINGERPRINT}
+KillMode=control-group
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=12s
+
+[Install]
+WantedBy=k8-agent-network.service

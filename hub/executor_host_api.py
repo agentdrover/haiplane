@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, Field, ValidationError
@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field, ValidationError
 from hub import config
 from hub.auth import LoginRateLimiter, current_identity, require_human_or_admin
 from hub.services import (
+    epic_plan_k8,
     executor_host_slots,
     executor_orders,
     executor_quota_probe,
@@ -77,6 +78,7 @@ class ExecutorOrderPhase(BaseModel):
     # проверка целых - в memory_wait.validate_mib (строка, boolean, дробь - 422).
     need_mib: object = None
     free_mib: object = None
+    subscription: epic_plan_k8.Use | None = None
 
 
 class ExecutorOrderReport(BaseModel):
@@ -240,7 +242,7 @@ async def api_executor_host_orders(
     request: Request,
     response: Response,
     wait: int = Query(default=0, ge=0, description="Long-poll секунд (до 60)"),
-    admission_version: executor_quota_probe.Switch | None = None,
+    admission_version: Literal["1", "2"] | None = None,
 ) -> dict:
     """Незакрытые невыкупленные заказы хоста; long-poll по образцу /api/events.
 
@@ -251,6 +253,7 @@ async def api_executor_host_orders(
     db = _db(request)
     if admission_version is not None:
         response.headers.update(_PROBE_CACHE_HEADERS)
+    if admission_version == "1":
         return {
             "host": name,
             "orders": [],
@@ -271,7 +274,9 @@ async def api_executor_host_orders(
         orders: list[dict[str, Any]] = []
         while True:
             if await _has_unredeemed(db, name):
-                orders = await executor_orders.deliver_orders(db, name)
+                orders = await executor_orders.deliver_orders(
+                    db, name, subscription_v2=admission_version == "2"
+                )
             if orders or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(1.0)
@@ -340,13 +345,34 @@ async def api_executor_quota_probe_receipt(
 
 
 @router.get("/api/executor-hosts/{name}/orders/{order_id}")
-async def api_executor_order_read(name: str, order_id: int, request: Request) -> dict:
+async def api_executor_order_read(
+    name: str,
+    order_id: int,
+    request: Request,
+    response: Response,
+    admission_version: Literal["2"] | None = None,
+    phase: epic_plan_k8.Phase | None = None,
+) -> dict:
     """Итог заказа своего хоста: состояние, причина закрытия, задача (#1831).
 
     После сдачи сессии прогона отозваны (#1783), и сдачу хост проверяет этим
     чтением. Без кода, токенов и постановки. Чужой и несуществующий заказ — один 404.
     """
     await _order_read_access(request, name)
+    if admission_version is not None or phase is not None:
+        response.headers.update(_PROBE_CACHE_HEADERS)
+        if admission_version != "2" or phase is None:
+            raise HTTPException(
+                422,
+                detail={"reason": "subscription_phase_required"},
+                headers=_PROBE_CACHE_HEADERS,
+            )
+        try:
+            return await epic_plan_k8.check_phase(_db(request), name, order_id, phase)
+        except executor_orders.HostError as exc:
+            raise HTTPException(
+                exc.status, detail=exc.detail, headers=_PROBE_CACHE_HEADERS
+            ) from exc
     outcome = await executor_orders.read_order_outcome(_db(request), name, order_id)
     if outcome is None:
         raise HTTPException(404, detail={"reason": "order_not_found"})
@@ -386,7 +412,11 @@ async def api_executor_order_ack(
 
 @router.post("/api/executor-hosts/{name}/orders/{order_id}/phase")
 async def api_executor_order_phase(
-    name: str, order_id: int, body: ExecutorOrderPhase, request: Request
+    name: str,
+    order_id: int,
+    body: ExecutorOrderPhase,
+    request: Request,
+    response: Response,
 ) -> dict:
     """Фаза прогона на хосте (#1817): только вперёд, у выкупленного заказа.
 
@@ -406,6 +436,22 @@ async def api_executor_order_phase(
             },
         )
     _phase_limiter.record(name)
+    if body.phase == "subscription" or body.subscription is not None:
+        response.headers.update(_PROBE_CACHE_HEADERS)
+        if body.phase != "subscription" or body.subscription is None:
+            raise HTTPException(
+                422,
+                detail={"reason": "subscription_effect_required"},
+                headers=_PROBE_CACHE_HEADERS,
+            )
+        try:
+            return await epic_plan_k8.authorize(
+                _db(request), name, order_id, body.subscription
+            )
+        except executor_orders.HostError as exc:
+            raise HTTPException(
+                exc.status, detail=exc.detail, headers=_PROBE_CACHE_HEADERS
+            ) from exc
     try:
         return await launch_feedback.record_phase(
             _db(request),

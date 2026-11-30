@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from hub.auth import CSRF_HEADER_NAME, current_identity
 from hub.csrf import request_session_token_ok
 from hub.epic_plan_view import PlanConfirm, PlanDecision, PlanTerminate, PlanView
-from hub.services import epic_plan
+from hub.services import epic_plan, epic_plan_canary
 
 router = APIRouter()
 
@@ -17,7 +17,7 @@ def _db(request: Request):
 def check_reader(request: Request, epic_id: int):
     identity = current_identity(request)
     if (
-        epic_id != epic_plan.EPIC_ID
+        epic_id not in (epic_plan.EPIC_ID, epic_plan_canary.APPROVAL_TASK)
         or not identity.has_permission("tasks.read")
         or identity.scopes_damaged
         or (identity.scopes is not None and epic_plan.PROJECT not in identity.scopes)

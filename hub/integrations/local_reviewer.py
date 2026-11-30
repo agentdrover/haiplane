@@ -94,6 +94,7 @@ log = logging.getLogger(__name__)
 # другого мегабайты не нужны, а неограниченное чтение чужого stdout — это
 # способ уронить хаб по памяти.
 OUTPUT_CAP = 200_000
+SPOOL_RESULT_MAX_BYTES = 6 * OUTPUT_CAP + 4096
 
 # Тот же код, что у git и gh (integrations/proc.py): шелловая конвенция для
 # снятого по таймауту, отличимая от любого кода, который вернул бы сам CLI.
@@ -1073,6 +1074,8 @@ SPOOL_CLAIMED = "claimed"
 SPOOL_CANCEL = "cancel"
 SPOOL_RESULT = "result.json"
 SPOOL_HEARTBEAT = "heartbeat"
+SPOOL_SUBSCRIPTION_AUTHORITY = "subscription-authority.json"
+SPOOL_SUBSCRIPTION_STARTED = "subscription-started"
 SPOOL_SNAPSHOT = review_snapshot.SPOOL_SNAPSHOT
 JOB_VERSION = 1
 # Задание со снимком исходников (#1599): старая служба знает только 1 и
@@ -1083,6 +1086,7 @@ JOB_FIELDS = ("version", "timeout_sec")
 # Профиль advisor (#1649): задание version=3 с закрытым полем profile. Старые
 # службы (v1, v2) его отклоняют до запуска модели; src.tar в нём запрещён.
 JOB_VERSION_ADVISOR = 3
+JOB_VERSION_SUBSCRIPTION = 4
 PROFILE_ADVISOR = "advisor"
 JOB_FIELDS_ADVISOR = ("version", "timeout_sec", "profile", "model")
 # Блок возможностей в heartbeat службы (JSON): версии заданий, профили,
@@ -1210,6 +1214,13 @@ def _take_drain_lock(fd: int) -> None:
             time.sleep(DRAIN_LOCK_POLL_SEC)
 
 
+@dataclass(frozen=True)
+class SubscriptionJob:
+    terms_fingerprint: str
+    start_before: int
+    authority: bytes | None = None
+
+
 def _submit_job_unless_draining(
     spool: str,
     prompt: str,
@@ -1220,6 +1231,7 @@ def _submit_job_unless_draining(
     name: str = "",
     model: str = "",
     abort: Callable[[], bool] | None = None,
+    subscription: SubscriptionJob | None = None,
 ) -> str:
     """Проверка маркера И публикация задания под одним замком (#1588).
 
@@ -1246,6 +1258,19 @@ def _submit_job_unless_draining(
         owner = _fresh_drain_marker(spool)
         if owner is not None:
             raise DrainActive(f"{DRAIN_REASON} [{owner}]")
+        if subscription is not None:
+            if not staged or time.time() >= subscription.start_before:
+                raise DrainActive(
+                    "просрочен допуск подписочного ревью или отсутствует снимок"
+                )
+            return _submit_job(
+                spool,
+                prompt,
+                limit,
+                jobdir=staged,
+                version=JOB_VERSION_SUBSCRIPTION,
+                subscription=subscription,
+            )
         if staged:
             return _submit_job(
                 spool, prompt, limit, jobdir=staged, version=JOB_VERSION_SNAPSHOT
@@ -1311,14 +1336,15 @@ def _runner_not_ready() -> list[str]:
     return missing + runner_problem()
 
 
-def runner_problem() -> list[str]:
+def runner_problem(spool: str | None = None) -> list[str]:
     """Названная причина, если службы-исполнителя нет или она не отвечает.
 
     Спрашивается у системы, а не у настроек: служба «настроена» и при этом
     не запущена — именно такое состояние и надо назвать до заказа, а не после
     получаса ожидания.
     """
-    spool = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
+    if spool is None:
+        spool = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
     if not spool:
         return []  # отсутствие настройки уже названо в not_ready()
     if not os.path.isdir(spool):
@@ -1367,6 +1393,7 @@ def _submit_job(
     profile: str = "",
     name: str = "",
     model: str = "",
+    subscription: SubscriptionJob | None = None,
 ) -> str:
     """Положить задание в очередь. Возвращает каталог задания.
 
@@ -1392,6 +1419,13 @@ def _submit_job(
                 "profile": profile,
                 "model": model,
             }
+        if subscription is not None:
+            job["terms_fingerprint"] = subscription.terms_fingerprint
+            job["start_before"] = subscription.start_before
+            if subscription.authority is not None:
+                _write_spool_file(
+                    jobdir, SPOOL_SUBSCRIPTION_AUTHORITY, subscription.authority
+                )
         _write_spool_file(jobdir, SPOOL_JOB, json.dumps(job).encode())
     except OSError:
         shutil.rmtree(jobdir, ignore_errors=True)
@@ -1415,7 +1449,7 @@ def _write_spool_file(jobdir: str, name: str, data: bytes) -> None:
 def _read_result(jobdir: str) -> dict[str, Any] | None:
     try:
         with open(os.path.join(jobdir, SPOOL_RESULT), "rb") as handle:
-            raw = handle.read(OUTPUT_CAP * 2 + 4096)
+            raw = handle.read(SPOOL_RESULT_MAX_BYTES)
     except OSError:
         return None
     try:
@@ -1514,6 +1548,25 @@ async def _await_result(
         await asyncio.sleep(RUNNER_POLL_SEC)
 
 
+async def _await_remote_review(
+    jobdir: str, limit: int, started: float, start_before: int
+) -> LocalRun | None:
+    accepted = os.path.join(jobdir, SPOOL_SUBSCRIPTION_STARTED)
+    deadline = started + limit
+    while True:
+        result = _read_result(jobdir)
+        if result is not None:
+            return _result_to_run(result, started)
+        if time.monotonic() >= deadline:
+            return await _time_out(jobdir, started)
+        if time.time() >= start_before and not os.path.exists(accepted):
+            _cancel_job(jobdir, withdraw=False)
+            _REFUSAL.set("Cursor review start permission expired while waiting for k8")
+            return None
+        # A brief loss of DE must not delete the same job or its pending receipt.
+        await asyncio.sleep(RUNNER_POLL_SEC)
+
+
 async def _time_out(
     jobdir: str, started: float, *, cancelled: bool = False
 ) -> LocalRun:
@@ -1541,13 +1594,26 @@ async def _time_out(
 
 
 async def _run_via_runner(
-    prompt: str, limit: int, snapshot: bytes | None = None
+    prompt: str,
+    limit: int,
+    snapshot: bytes | None = None,
+    *,
+    spool: str | None = None,
+    subscription: SubscriptionJob | None = None,
 ) -> LocalRun | None:
     """Прогон через службу-исполнитель. ``None`` — запуска не было."""
     started = time.monotonic()
-    spool = config.LOCAL_REVIEW_SPOOL_DIR.strip()
+    if spool is None:
+        spool = config.LOCAL_REVIEW_SPOOL_DIR.strip()
     publishing = asyncio.ensure_future(
-        asyncio.to_thread(_submit_job_unless_draining, spool, prompt, limit, snapshot)
+        asyncio.to_thread(
+            _submit_job_unless_draining,
+            spool,
+            prompt,
+            limit,
+            snapshot,
+            subscription=subscription,
+        )
     )
     try:
         # В потоке: замок и запись промта — блокирующие вызовы, event loop
@@ -1570,7 +1636,12 @@ async def _run_via_runner(
         _REFUSAL.set(f"задание не записано в очередь службы: {exc}")
         return None
     try:
-        run = await _await_result(jobdir, limit, started)
+        if subscription is not None and subscription.authority is not None:
+            run = await _await_remote_review(
+                jobdir, limit, started, subscription.start_before
+            )
+        else:
+            run = await _await_result(jobdir, limit, started)
         if run is None and snapshot is not None:
             _REFUSAL.set(_old_runner_hint(refusal()))
         return run
@@ -1621,6 +1692,8 @@ class RunnerCapabilities:
     review_timeout_sec: int = 0
     max_timeout_sec: int = 0
     problem: str = ""
+    subscription_terms_fingerprint: str = ""
+    subscription_remote: bool = False
 
 
 def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
@@ -1646,14 +1719,19 @@ def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
             review_timeout_sec=int(timeouts.get("review_sec") or 0),
             max_timeout_sec=int(timeouts.get("max_sec") or 0),
             problem=str(block.get("advisor_problem") or ""),
+            subscription_terms_fingerprint=str(
+                block.get("subscription_terms_fingerprint") or ""
+            ),
+            subscription_remote=block.get("subscription_remote") is True,
         )
     except (TypeError, ValueError, AttributeError):
         return None
 
 
-def runner_capabilities() -> RunnerCapabilities | None:
+def runner_capabilities(spool: str | None = None) -> RunnerCapabilities | None:
     """Возможности службы по её heartbeat в spool; ``None`` — не прочитать."""
-    spool = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
+    if spool is None:
+        spool = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
     if not spool:
         return None
     try:

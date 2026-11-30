@@ -36,6 +36,7 @@ class SpendingGrant(BaseModel):
     binding: WorkBinding
     reference: str = Field(pattern=r"^[A-Za-z0-9_.-]{12,128}$")
     ceiling_cents: int = Field(ge=0)
+    authority_kind: Literal["external", "included_subscription"] = "external"
     subscription_account_fingerprint: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$"
     )
@@ -129,7 +130,9 @@ async def get_grant(binding: WorkBinding) -> SpendingGrant | None:
         grant = SpendingGrant.model_validate_json(data)
     except ValidationError:
         return None
-    return grant if grant.covers(binding) else None
+    return (
+        grant if grant.authority_kind == "external" and grant.covers(binding) else None
+    )
 
 
 async def get_charge(binding: WorkBinding, reference: str) -> ChargeReceipt | None:

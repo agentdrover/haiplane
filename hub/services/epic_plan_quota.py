@@ -73,20 +73,27 @@ async def refusal(
             WAITING if await waiting(db, binding, before_reset=True) else ""
         )
     reset = grant.reset_at.astimezone(UTC).isoformat() if grant.reset_at else None
+    await record_wait(db, binding, reset_at=reset)
+    return WAITING
+
+
+async def record_wait(
+    db: aiosqlite.Connection, binding: WorkBinding, *, reset_at: str | None = None
+) -> None:
+    """Park the existing binding under the caller's transaction."""
     key = _key(binding)
     inserted = await db.execute(
         """INSERT OR IGNORE INTO epic_plan_quota_waits (binding_key,task_id,reset_at)
            VALUES (?,?,?)""",
-        (key, binding.task_id, reset),
+        (key, binding.task_id, reset_at),
     )
     if inserted.rowcount == 1:
-        await _note(db, binding, resumed=False, reset_at=reset)
+        await _note(db, binding, resumed=False, reset_at=reset_at)
     else:
         await db.execute(
             "UPDATE epic_plan_quota_waits SET reset_at=? WHERE binding_key=?",
-            (reset, key),
+            (reset_at, key),
         )
-    return WAITING
 
 
 async def resume(db: aiosqlite.Connection, binding: WorkBinding) -> None:

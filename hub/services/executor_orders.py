@@ -1009,14 +1009,18 @@ def _order_view(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def deliver_orders(db: aiosqlite.Connection, host: str) -> list[dict[str, Any]]:
+async def deliver_orders(
+    db: aiosqlite.Connection, host: str, *, subscription_v2: bool = False
+) -> list[dict[str, Any]]:
     """Незакрытые невыкупленные заказы хоста; первая отдача ставит delivered.
 
     Повторная отдача до ack — тот же id: ответ мог потеряться по дороге, и хост
     дедуплицирует по id. Коммитит только то, что изменилось.
     """
+    from hub.services import epic_plan_k8
     from hub.services.epic_plan_gates import by_order_refusal
 
+    offers = []
     async with write_transaction(db):
         await settle(db, host=host)
         rows = [
@@ -1030,7 +1034,13 @@ async def deliver_orders(db: aiosqlite.Connection, host: str) -> list[dict[str, 
         ]
         rows = [row for row in rows if not await by_order_refusal(db, int(row["id"]))]
         for row in rows:
+            fields = await epic_plan_k8.delivery_fields(
+                db, row["id"], subscription_v2=subscription_v2
+            )
+            if fields is None:
+                continue
             if row["state"] != STATE_PENDING:
+                offers.append(_order_view(row) | fields)
                 continue
             cursor = await db.execute(
                 "UPDATE executor_orders SET state = 'delivered', "
@@ -1048,7 +1058,8 @@ async def deliver_orders(db: aiosqlite.Connection, host: str) -> list[dict[str, 
                     summary=f"executor order #{row['id']} delivered to host {host}",
                     commit=False,
                 )
-    return [_order_view(r) for r in rows]
+                offers.append(_order_view(row) | fields)
+    return offers
 
 
 async def _own_order(

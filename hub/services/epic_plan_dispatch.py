@@ -16,8 +16,10 @@ from hub.services import (
     admin,
     chat_pair,
     epic_plan,
+    epic_plan_canary,
     epic_plan_quota as quota,
     epic_plan_spend as spend,
+    epic_plan_subscription as subscription,
     epic_plan_transport as transport,
     executor_orders as orders,
     executor_skill_bundle as skills,
@@ -33,7 +35,6 @@ from hub.services.epic_plan_authority import (
 
 HOST: Literal["k8"] = "k8"
 _SHA = re.compile(r"^[0-9a-f]{40}$")
-_RETRYABLE = frozenset({"vm_failed", "setup_failed", "hub_unavailable", "timeout"})
 
 
 async def _agent(db: aiosqlite.Connection) -> int | None:
@@ -90,10 +91,15 @@ async def review_route_ready(
     db: aiosqlite.Connection, project: Any, excluded: set[int]
 ) -> bool:
     from hub.integrations import cursor_cloud
-    from hub.services import epic_plan_gates, review_dispatch
+    from hub.services import epic_plan_cursor, epic_plan_gates, review_dispatch
 
-    if transport.review_transport() is None:
+    backend = transport.review_transport()
+    if backend is None:
         return False
+    if isinstance(backend, epic_plan_cursor.CursorRoute):
+        return bool(project["repo"]) and await epic_plan_gates.independent_reviewer(
+            db, await review_dispatch.local_reviewer_principal_id(db), excluded
+        )
     routes = await review_dispatch.review_reach(db, project_policy.forge_of(project))
     return (
         "cloud" in routes.ways
@@ -115,6 +121,9 @@ async def _starting_sha(db: aiosqlite.Connection, task: Any) -> str:
     branch = (
         task["branch"] if task["submission_generation"] else context.get("base_branch")
     )
+    target = epic_plan_canary.configured_target()
+    if target is not None and target.task_id == int(task["id"]):
+        branch = target.branch
     if not branch:
         return ""
     heads = await plugins.git_ops.remote_heads([branch], repo=workspace)
@@ -150,13 +159,15 @@ async def _attempt(
     last = rows[0]
     if last["order_state"] != "closed":
         return 0, "pilot_order_in_flight"
-    if last["charged_cents"] is None or not last["report_outcome"]:
+    if not last["report_outcome"] or not await spend.executor_failure_reconciled(
+        db, last
+    ):
         return 0, "pilot_previous_order_unreconciled"
     if last["attempt"] > limit:
         return 0, "pilot_retry_exhausted"
     if (
         last["report_outcome"] != "failed"
-        or last["report_reason_code"] not in _RETRYABLE
+        or last["report_reason_code"] not in spend.RETRYABLE_EXECUTOR_FAILURES
     ):
         return 0, "pilot_outcome_needs_decision"
     return int(last["attempt"]) + 1, ""
@@ -196,6 +207,11 @@ async def _locked_refusal(
         return "plan_version_moved"
     if "launch_bounded_executor" not in decision.snapshot.allowed_actions:
         return "pilot_execution_not_authorized"
+    if (
+        decision.snapshot.epic_id == epic_plan_canary.APPROVAL_TASK
+        and await epic_plan_canary.executor_used(db, decision.version)
+    ):
+        return "canary_executor_already_reserved"
     if blocker := await epic_plan.start_blocker(db, binding.task_id):
         return str(blocker["reason"])
     if await _in_flight(db):
@@ -206,12 +222,17 @@ async def _locked_refusal(
         db,
         binding.task_id,
         binding.generation,
-        decision.snapshot.terms.technical_retries,
+        _executor_retry_limit(decision),
     )
     if reason:
         return reason
     if attempt != binding.attempt:
         return "pilot_attempt_moved"
+    if (
+        decision.snapshot.canary_retry
+        and attempt != decision.snapshot.canary_retry.attempt
+    ):
+        return "canary_retry_attempt_moved"
     return await quota.refusal(db, decision, grant) or await spend.refusal(
         db, decision, grant
     )
@@ -261,7 +282,7 @@ async def _write_order(
         return None, "pilot_metered_transport_unavailable"
     try:
         async with write_transaction(db):
-            decision = await epic_plan.active_decision(db)
+            decision = await epic_plan.active_decision(db, task_id=binding.task_id)
             if reason := await _locked_refusal(db, decision, grant):
                 return None, reason
             project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
@@ -321,12 +342,19 @@ async def _write_order(
 
 async def start_next(db: aiosqlite.Connection) -> tuple[int | None, str]:
     """One deterministic tick, including after a lost response or restart."""
+    target = epic_plan_canary.configured_target()
     try:
-        decision = await epic_plan.active_decision(db)
+        decision = await epic_plan.active_decision(
+            db, task_id=target.task_id if target else None
+        )
     except epic_plan.PlanRefusal as exc:
         return None, exc.reason
     if "launch_bounded_executor" not in decision.snapshot.allowed_actions:
         return None, "pilot_execution_not_authorized"
+    if target is not None and await epic_plan_canary.executor_used(
+        db, decision.version
+    ):
+        return None, "canary_executor_already_reserved"
     if (
         transport.executor_transport(HOST) is None
         or transport.review_transport() is None
@@ -339,7 +367,11 @@ async def start_next(db: aiosqlite.Connection) -> tuple[int | None, str]:
         return None, reason
     if await _in_flight(db):
         return None, "pilot_order_in_flight"
-    task = await _selection(db, project)
+    task = (
+        await _selection(db, project)
+        if target is None
+        else await repo.get_task(db, target.task_id)
+    )
     if task is None:
         return None, "pilot_no_candidate"
     return await _prepare_order(db, decision, task)
@@ -353,14 +385,18 @@ async def _prepare_order(
     task_id = int(task["id"])
     generation = int(task["submission_generation"] or 0) + 1
     attempt, reason = await _attempt(
-        db, task_id, generation, decision.snapshot.terms.technical_retries
+        db, task_id, generation, _executor_retry_limit(decision)
     )
     if not reason:
         binding, reason = await _binding(db, decision, task, generation, attempt)
         if binding is not None:
             if await quota.waiting(db, binding, before_reset=True):
                 return None, quota.WAITING
-            grant = await get_grant(binding)
+            grant = (
+                subscription.grant(decision, binding)
+                if subscription.is_subscription_decision(decision)
+                else await get_grant(binding)
+            )
             if grant is not None and grant.covers(binding):
                 order, reason = await _write_order(db, grant)
                 if order is not None:
@@ -373,6 +409,12 @@ async def _prepare_order(
         return None, reason
     await epic_plan_escalation.maybe_notify(db, decision, task, reason)
     return None, reason
+
+
+def _executor_retry_limit(decision: PlanDecision) -> int:
+    if retry := decision.snapshot.canary_retry:
+        return retry.attempt - 1
+    return decision.snapshot.terms.technical_retries
 
 
 async def _binding(
@@ -396,6 +438,14 @@ async def _binding(
     sha = await _starting_sha(db, task)
     if not sha:
         return None, "pilot_starting_sha_unverified"
+    if decision.snapshot.epic_id == epic_plan_canary.APPROVAL_TASK:
+        target = epic_plan_canary.configured_target()
+        if (
+            target is None
+            or target.task_id != int(task["id"])
+            or sha != target.starting_sha
+        ):
+            return None, "canary_starting_sha_changed"
     return WorkBinding(
         phase="executor",
         project=epic_plan.PROJECT,
@@ -430,9 +480,12 @@ async def sweep(db: aiosqlite.Connection) -> None:
 
 async def _follow_review(db: aiosqlite.Connection) -> None:
     """The CI report can arrive after submission; retry its normal review door."""
+    from hub.services import epic_plan_gates as gates
     from hub.services import review_dispatch
 
-    for task_id in sorted(epic_plan.LEAVES):
+    target = epic_plan_canary.configured_target()
+    task_ids = epic_plan.LEAVES if target is None else {target.task_id}
+    for task_id in sorted(task_ids):
         task = await repo.get_task(db, task_id)
         if (
             task is None
@@ -440,8 +493,14 @@ async def _follow_review(db: aiosqlite.Connection) -> None:
             or not await epic_plan._under_pilot(db, task_id)
         ):
             continue
-        if await repo.get_review_dispatch_for_generation(
+        previous = await repo.get_review_dispatch_for_generation(
             db, task_id, int(task["submission_generation"] or 0)
+        )
+        if previous is None:
+            await review_dispatch.maybe_dispatch_review(db, task_id)
+        elif previous["status"] == "failed" and await gates.review_retry_source(
+            db, task, previous["id"]
         ):
-            continue
-        await review_dispatch.maybe_dispatch_review(db, task_id)
+            await review_dispatch.maybe_dispatch_review(
+                db, task_id, replaces_dispatch_id=previous["id"]
+            )

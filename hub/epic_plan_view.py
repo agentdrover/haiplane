@@ -59,6 +59,12 @@ class PlanDispatchAuthority(BaseModel):
     review_subscription: SubscriptionEvidence | None = None
 
 
+class CanaryRetry(BaseModel):
+    previous_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    previous_order_id: int = Field(gt=0)
+    attempt: Literal[2] = 2
+
+
 class PlanSnapshot(BaseModel):
     schema_version: Literal["1", "2", "3"] = "1"
     epic_id: int
@@ -72,6 +78,9 @@ class PlanSnapshot(BaseModel):
     allowed_actions: list[str]
     exceptions: list[str]
     dispatch_authority: PlanDispatchAuthority | None = None
+    canary_retry: CanaryRetry | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     nodes: list[PlanNode]
 
 
@@ -87,6 +96,17 @@ class PlanDecision(BaseModel):
     terminal_at: str | None = None
 
 
+class CanaryTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    task_id: int = Field(gt=0)
+    owner_principal_id: int = Field(gt=0)
+    repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    branch: str = Field(pattern=r"^task-[0-9]+/[a-z0-9][a-z0-9-]{0,80}$")
+    starting_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    hub_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class PlanView(BaseModel):
     version: str
     snapshot: PlanSnapshot
@@ -95,6 +115,7 @@ class PlanView(BaseModel):
     can_decide: bool
     dispatch_blocker: str = ""
     decision: PlanDecision | None
+    canary: CanaryTarget | None = None
 
 
 class PlanConfirm(BaseModel):

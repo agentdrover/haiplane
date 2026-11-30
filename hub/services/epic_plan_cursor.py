@@ -1,0 +1,318 @@
+"""Independent Grok review through an explicitly attested subscription runner."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import dataclass, replace
+from typing import Any
+
+import aiosqlite
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from hub import config, db as hub_db
+from hub.integrations import local_reviewer, review_snapshot
+from hub.services import (
+    epic_plan_cursor_remote as remote,
+    epic_plan_gates as gates,
+    epic_plan_subscription as subscription,
+)
+from hub.services.epic_plan_authority import WorkBinding
+
+
+class RemoteAuthority(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    work_id: int = Field(gt=0)
+    dispatch_id: int = Field(gt=0)
+    binding: WorkBinding
+
+
+async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> bool:
+    from hub.services import epic_plan
+
+    try:
+        request = RemoteAuthority.model_validate_json(authority)
+        binding = request.binding
+        if binding.phase != "review" or binding.host != "local":
+            return False
+        decision = await epic_plan.active_decision(db, task_id=binding.task_id)
+    except (ValidationError, epic_plan.PlanRefusal):
+        return False
+    grant = subscription.grant(decision, binding)
+    if grant is None:
+        return False
+    return await gates.begin_review_send(
+        db,
+        gates.ReviewPermit(request.work_id, grant),
+        local_dispatch_id=request.dispatch_id,
+    )
+
+
+@dataclass(frozen=True)
+class CursorRoute:
+    profile: subscription.SubscriptionProfile
+    spool: str
+    remote: bool = False
+
+    def subscription(self):
+        return self.profile.evidence()
+
+
+@dataclass(frozen=True)
+class CursorRun:
+    route: CursorRoute
+    permit: gates.ReviewPermit
+
+
+def configured_profile_spool() -> CursorRoute | None:
+    profiles = subscription.configured_profiles()
+    spool = (config.env_get("EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", "") or "").strip()
+    if profiles is None or not os.path.isabs(spool):
+        return None
+    ordinary = (config.LOCAL_REVIEW_SPOOL_DIR or "").strip()
+    if ordinary and os.path.realpath(spool) == os.path.realpath(ordinary):
+        return None
+    return CursorRoute(profiles.review, spool, remote.configured_key() is not None)
+
+
+def configured_route() -> CursorRoute | None:
+    route = configured_profile_spool()
+    if route is None:
+        return None
+    spool, profile = route.spool, route.profile
+    if local_reviewer.runner_problem(spool):
+        return None
+    capabilities = local_reviewer.runner_capabilities(spool)
+    if (
+        capabilities is None
+        or capabilities.subscription_terms_fingerprint
+        != profile.evidence().terms_fingerprint
+        or local_reviewer.JOB_VERSION_SUBSCRIPTION not in capabilities.job_versions
+        or route.remote != capabilities.subscription_remote
+    ):
+        return None
+    return route
+
+
+async def dispatch_if_managed(
+    db: aiosqlite.Connection,
+    task: dict[str, Any],
+    *,
+    branch: str,
+    generation: int,
+    force_profile: str,
+    force_model: str,
+    replaces_dispatch_id: int | None,
+) -> bool | None:
+    from hub.services import review_dispatch
+
+    from hub.services import epic_plan_canary
+
+    if not await gates.managed(db, task["id"]):
+        return None
+    if (
+        subscription.configured_profiles() is None
+        and not await epic_plan_canary.managed(db, task["id"])
+    ):
+        return None
+    route = configured_route()
+    if route is None:
+        await gates.note_review_blocker(
+            db,
+            task,
+            gates.ReviewBlocker(
+                "pilot_cursor_subscription_unavailable",
+                "operator",
+                "restore_subscription_runner",
+            ),
+        )
+        return False
+    retry = (
+        await gates.review_retry_source(db, task, replaces_dispatch_id)
+        if replaces_dispatch_id is not None
+        else None
+    )
+    if replaces_dispatch_id is not None and retry is None:
+        return False
+    if not await review_dispatch._claim_the_order(
+        db, task["id"], generation, force_profile, replaces_dispatch_id, ""
+    ):
+        return False
+    try:
+        return await _dispatch(
+            db, task, route, branch, generation, force_profile, force_model, retry
+        )
+    finally:
+        await review_dispatch._release_the_order(
+            db, task["id"], generation, force_profile, replaces_dispatch_id, ""
+        )
+        await db.commit()
+
+
+async def _dispatch(
+    db, task, route, branch, generation, force_profile, force_model, retry=None
+) -> bool:
+    from hub.services import review_dispatch
+
+    principal = await review_dispatch.local_reviewer_principal_id(db)
+    model = await gates.select_review_model(db, task, force_model)
+    if principal is None or model is None or model != route.profile.model:
+        return False
+    order = await review_dispatch.prepare_review_order(
+        db,
+        task,
+        branch=branch,
+        generation=generation,
+        force_profile=force_profile,
+        principal_id=principal,
+        force_model=model,
+        inline_diff=True,
+        defer_access_code=True,
+    )
+    if (
+        order.model != model
+        or not order.access_code
+        or order.prompt.count(order.access_code) != 1
+        or order.snapshot is None
+        or order.snapshot.sha != task["submission_sha"]
+        or not local_reviewer._snapshot_bytes(order.snapshot)
+        or not await review_dispatch._submission_still_live(
+            db, task, branch, generation
+        )
+    ):
+        return False
+    previous, attempt = retry if retry is not None else (None, 1)
+    ready, permit = await gates.reserve_review(
+        db,
+        task,
+        channel="local",
+        model=model,
+        principal_id=principal,
+        attempt=attempt,
+        issue_access=True,
+        retry_dispatch_id=previous["id"] if previous is not None else None,
+    )
+    if not ready or permit is None or permit.reconcile or not permit.access_code:
+        return False
+    order = replace(
+        order,
+        access_code=permit.access_code,
+        prompt=order.prompt.replace(order.access_code, permit.access_code, 1),
+    )
+    dispatch_id, _ = await review_dispatch._insert_local_dispatch(
+        db,
+        task,
+        order,
+        "Grok через подписочный Cursor CLI",
+        principal,
+        generation,
+        previous,
+        False,
+        subscription_reservation=permit,
+    )
+    if dispatch_id is None:
+        return False
+    await review_dispatch._start_local_run(
+        db,
+        dispatch_id,
+        task["id"],
+        generation,
+        order.prompt,
+        order.access_code,
+        principal,
+        order.snapshot,
+        subscription_run=CursorRun(route, permit),
+    )
+    return True
+
+
+async def _begin(db_path, live_db, dispatch_id, run: CursorRun) -> bool:
+    if db_path:
+        target = await hub_db.connect(db_path)
+        try:
+            return await gates.begin_review_send(
+                target, run.permit, local_dispatch_id=dispatch_id
+            )
+        finally:
+            await target.close()
+    if live_db is None:
+        return False
+    return await gates.begin_review_send(
+        live_db, run.permit, local_dispatch_id=dispatch_id
+    )
+
+
+async def run_review(
+    run: CursorRun,
+    prompt: str,
+    *,
+    snapshot,
+    prompt_at_slot,
+    db_path,
+    live_db,
+    dispatch_id,
+) -> local_reviewer.LocalRun | None:
+    local_reviewer._REFUSAL.set("")
+    if snapshot is None or snapshot.sha != run.permit.grant.binding.sha:
+        local_reviewer._REFUSAL.set("снимок исходников не соответствует SHA допуска")
+        return None
+    data = local_reviewer._snapshot_bytes(snapshot)
+    if not data:
+        local_reviewer._REFUSAL.set(
+            "архив исходников для подписочного ревью недоступен"
+        )
+        return None
+    async with local_reviewer._HOST_BUDGET:
+        if local_reviewer._fresh_drain_marker(run.route.spool):
+            local_reviewer._REFUSAL.set(
+                "очередь подписочного ревью закрыта на выкладку"
+            )
+            return None
+        if configured_route() != run.route:
+            local_reviewer._REFUSAL.set(
+                "маршрут подписочного ревью изменился или недоступен"
+            )
+            return None
+        fresh_prompt = await prompt_at_slot(prompt)
+        if fresh_prompt == prompt:
+            local_reviewer._REFUSAL.set("не удалось обновить код доставки отчёта")
+            return None
+        if configured_route() != run.route:
+            local_reviewer._REFUSAL.set(
+                "маршрут подписочного ревью изменился или недоступен"
+            )
+            return None
+        if not run.route.remote and not await _begin(
+            db_path, live_db, dispatch_id, run
+        ):
+            local_reviewer._REFUSAL.set("допуск к отправке подписочного ревью отклонён")
+            return None
+        bound_prompt = review_snapshot.resolve_path(
+            fresh_prompt, snapshot.placeholder, review_snapshot.RUNNER_PATH
+        )
+        return await local_reviewer._run_via_runner(
+            bound_prompt,
+            config.LOCAL_REVIEW_TIMEOUT_SEC,
+            data,
+            spool=run.route.spool,
+            subscription=local_reviewer.SubscriptionJob(
+                terms_fingerprint=run.route.profile.evidence().terms_fingerprint,
+                start_before=int(
+                    min(run.permit.grant.expires_at.timestamp(), time.time() + 120)
+                ),
+                authority=(
+                    json.dumps(
+                        {
+                            "work_id": run.permit.id,
+                            "dispatch_id": dispatch_id,
+                            "binding": run.permit.grant.binding.model_dump(mode="json"),
+                        },
+                        separators=(",", ":"),
+                    ).encode()
+                    if run.route.remote
+                    else None
+                ),
+            ),
+        )

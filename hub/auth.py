@@ -147,6 +147,7 @@ _PUBLIC_PATHS: Final[frozenset[str]] = frozenset(
         "/favicon.ico",
         "/robots.txt",
         "/api/admin/bootstrap",
+        config.CURSOR_REVIEW_WORKER_PATH,
         # Chat-pair redeem (#961): the caller has no identity yet — the code IS
         # the credential. Guarded by its own per-IP limiter and by a code that
         # works once and lives minutes.
@@ -609,7 +610,9 @@ def _ci_scoped_forbidden(method: str, path: str) -> Response:
 
 # Public paths whose Bearer is a credential of their own, not a session: the
 # bootstrap token is checked by the handler (#1664).
-_BEARER_IS_OWN_CREDENTIAL: Final[frozenset[str]] = frozenset({"/api/admin/bootstrap"})
+_BEARER_IS_OWN_CREDENTIAL: Final[frozenset[str]] = frozenset(
+    {"/api/admin/bootstrap", config.CURSOR_REVIEW_WORKER_PATH}
+)
 
 _PUBLIC_PREFIXES: Final[tuple[str, ...]] = ("/static/",)
 

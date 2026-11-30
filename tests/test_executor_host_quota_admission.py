@@ -73,7 +73,11 @@ async def test_order_bound_quota_admission(world, monkeypatch):
     assert explicit.status_code == 200
     assert explicit.headers["Cache-Control"] == "no-store"
     assert explicit.json() == {"host": "k8", "orders": [], "probe_orders": []}
-    assert (await _feed(world, version="2")).status_code == 422
+    explicit_v2 = await _feed(world, version="2")
+    assert explicit_v2.status_code == 200
+    assert explicit_v2.headers["Cache-Control"] == "no-store"
+    assert explicit_v2.json() == {"host": "k8", "orders": []}
+    assert (await _feed(world, version="3")).status_code == 422
 
 
 async def test_probe_phases_bind_one_id_and_refuse_wrong_callers(world, issued):
