@@ -380,7 +380,11 @@ async def _decide_route(
         # автопилота не доходим: она ищет машинный отчёт, которого у такой
         # задачи нет, и отвечала бы «нет отчёта» вместо настоящей причины.
         return _human(AUTOMATION_REFUSAL_CODE, AUTOMATION_REFUSAL)
-    from hub.services.epic_plan_gates import approval_refusal, review_blocker
+    from hub.services.epic_plan_gates import (
+        VERDICT_OUTSIDE_SCOPE,
+        approval_refusal,
+        review_blocker,
+    )
 
     if blocker := await review_blocker(
         db, task, await repo.resolve_project_for_task(db, task_id)
@@ -407,6 +411,8 @@ async def _decide_route(
             code, detail = CODE_OWNER_WRITTEN, owner_reason
         return _human(code, detail or owner_reason)
     stance = await auto_verdict.autopilot_stance(db, task_id, observe=observe)
+    if stance.code == VERDICT_OUTSIDE_SCOPE:
+        return _human(stance.code, stance.reason)
     if stance.outcome == auto_verdict.OUTCOME_APPROVE:
         return VerdictRoute(
             DECIDER_POLICY,

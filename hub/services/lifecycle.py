@@ -4431,9 +4431,22 @@ async def _vstep_pilot_approval(state: VerdictContext) -> None:
     from hub.services.network_receipt_submission import require_owner_verdict
 
     await require_owner_verdict(state)
-    from hub.services.epic_plan_gates import approval_refusal, managed
+    from hub.services.epic_plan_gates import (
+        VERDICT_OUTSIDE_SCOPE,
+        approval_refusal,
+        managed,
+        verdict_outside_scope,
+    )
 
     if not await managed(state.db, state.task_id):
+        if not state.human_caller and await verdict_outside_scope(
+            state.db,
+            state.task_id,
+            await repo.resolve_project_for_task(state.db, state.task_id),
+        ):
+            raise HTTPException(
+                409, detail={"reason": VERDICT_OUTSIDE_SCOPE, "task_id": state.task_id}
+            )
         return
     await _require_pilot_verdict_actor(state)
     fresh = await repo.get_task(state.db, state.task_id)

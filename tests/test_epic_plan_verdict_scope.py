@@ -1,0 +1,105 @@
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import HTTPException
+
+from hub import config, repository as repo
+from hub.models import TaskReviewVerdict
+from hub.services import epic_plan, epic_plan_gates, lifecycle, verdict_route
+from tests.test_auto_verdict import _events, _post_review, _submitted_task
+from tests.test_epic_plan_approval import PLAN, pilot as pilot
+from tests.test_epic_plan_dispatch import HEAD, _put_submission
+from tests.test_epic_plan_dispatch import keys as keys, prepared as prepared
+
+
+async def test_outside_pilot_verdict_stays_human(client, db, monkeypatch):
+    monkeypatch.setattr(config, "AUTO_APPROVE_MAX_CLASS", "r1")
+    task_id = await _submitted_task(
+        client,
+        db,
+        epic_plan.PROJECT,
+        {"executor_launch": "manual", "review": "dispatch", "verdict": "auto"},
+    )
+    await _post_review(client, task_id)
+
+    task = await repo.get_task(db, task_id)
+    assert task["status"] == "review"
+    assert not task["review_verdict"]
+    assert not await _events(db, "review_verdict_recorded", task_id)
+    route = await verdict_route.verdict_route(db, task_id)
+    assert route.decider == verdict_route.DECIDER_HUMAN
+    assert route.code == "pilot_verdict_outside_scope"
+
+    await lifecycle.record_review_verdict(
+        db, task_id, TaskReviewVerdict(verdict="approved"), human_caller=True
+    )
+    assert (await repo.get_task(db, task_id))["review_verdict"] == "approved"
+
+
+@pytest.mark.parametrize("steward", [False, True])
+async def test_device_acceptance_verdict_write_requires_human(db, pilot, steward):
+    task = await _put_submission(db, 2381, 1, HEAD)
+    state = lifecycle.VerdictContext(
+        db=db,
+        task_id=2381,
+        task=dict(task),
+        body=TaskReviewVerdict(verdict="approved", agent="policy"),
+        applied_by_steward=steward,
+    )
+    with pytest.raises(HTTPException) as refused:
+        await lifecycle._vstep_pilot_approval(state)
+    assert refused.value.status_code == 409
+    assert refused.value.detail["reason"] == "pilot_verdict_outside_scope"
+
+    state.human_caller = True
+    state.applied_by_steward = False
+    await lifecycle._vstep_pilot_approval(state)
+
+
+async def test_signed_pilot_verdict_keeps_existing_gates(
+    client, db, prepared, monkeypatch
+):
+    _, owner, _, _ = prepared
+    task = await _put_submission(db, 2377, 1, HEAD)
+    monkeypatch.setattr(
+        epic_plan_gates, "_check_review_scope", AsyncMock(return_value=(None, None, ""))
+    )
+    trusted_ci = AsyncMock(return_value=True)
+    monkeypatch.setattr(epic_plan_gates, "_trusted_ci", trusted_ci)
+    monkeypatch.setattr(
+        epic_plan_gates, "_clean_independent_review", AsyncMock(return_value=True)
+    )
+    state = lifecycle.VerdictContext(
+        db=db,
+        task_id=2377,
+        task=dict(task),
+        body=TaskReviewVerdict(verdict="approved", agent="policy"),
+    )
+    await lifecycle._vstep_pilot_approval(state)
+    trusted_ci.assert_awaited_once()
+
+    version = (await epic_plan.active_decision(db)).version
+    response = await client.post(
+        PLAN + "/terminate",
+        headers=owner,
+        json={"state": "revoked", "reason": "Пилот остановлен", "version": version},
+    )
+    assert response.status_code == 200, response.text
+    with pytest.raises(HTTPException) as refused:
+        await lifecycle._vstep_pilot_approval(state)
+    assert refused.value.detail["reason"] == "plan_revoked"
+    assert not (await repo.get_task(db, 2377))["review_verdict"]
+
+
+async def test_scope_preserves_human_and_other_project_verdicts(
+    client, db, monkeypatch
+):
+    monkeypatch.setattr(config, "AUTO_APPROVE_MAX_CLASS", "r1")
+    task_id = await _submitted_task(
+        client, db, "unrelated-fixture", {"verdict": "auto"}
+    )
+    await _post_review(client, task_id)
+
+    assert (await repo.get_task(db, task_id))["review_verdict"] == "approved"
+    [verdict] = await _events(db, "review_verdict_recorded", task_id)
+    assert verdict["actor"] == "policy"

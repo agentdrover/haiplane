@@ -29,6 +29,19 @@ from hub.services import (
     verdict_owner,
 )
 
+VERDICT_OUTSIDE_SCOPE = "pilot_verdict_outside_scope"
+VERDICT_OUTSIDE_SCOPE_REASON = (
+    "Задача вне четырёх листов пилота #2373. Вердикт остаётся за человеком."
+)
+
+
+async def verdict_outside_scope(
+    db: aiosqlite.Connection, task_id: int, project: Any
+) -> bool:
+    if project is None or project["slug"] != epic_plan.PROJECT:
+        return False
+    return task_id not in epic_plan.LEAVES or not await managed(db, task_id)
+
 
 async def _one(db: aiosqlite.Connection, query: str, values: tuple) -> Any:
     rows = await fetchall(db, query, values)
