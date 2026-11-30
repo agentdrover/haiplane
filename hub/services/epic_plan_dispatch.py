@@ -366,7 +366,8 @@ async def _repair_limit_reached(
 async def _write_order(
     db: aiosqlite.Connection,
     grant: SpendingGrant,
-    mapping_lease: epic_plan_mapping.MappingLease | None,
+    *,
+    mapping_lease: epic_plan_mapping.MappingLease | None = None,
 ) -> tuple[int | None, str]:
     binding = grant.binding
     backend = transport.executor_transport(binding.host)
@@ -532,7 +533,12 @@ async def _prepare_order(
                 else await get_grant(binding)
             )
             if grant is not None and grant.covers(binding):
-                order, reason = await _write_order(db, grant, mapping_lease)
+                if mapping_lease is None:
+                    order, reason = await _write_order(db, grant)
+                else:
+                    order, reason = await _write_order(
+                        db, grant, mapping_lease=mapping_lease
+                    )
                 if order is not None:
                     return order, ""
             elif await quota.waiting(db, binding):
