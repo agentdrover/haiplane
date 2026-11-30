@@ -189,36 +189,37 @@ async def _dispatch(
     ):
         return False
     previous, attempt = retry if retry is not None else (None, 1)
-    ready, permit = await gates.reserve_review(
-        db,
-        task,
-        channel="local",
-        model=model,
-        principal_id=principal,
-        attempt=attempt,
-        issue_access=True,
-        retry_dispatch_id=previous["id"] if previous is not None else None,
-    )
-    if not ready or permit is None or permit.reconcile or not permit.access_code:
-        return False
-    order = replace(
-        order,
-        access_code=permit.access_code,
-        prompt=order.prompt.replace(order.access_code, permit.access_code, 1),
-    )
-    dispatch_id, _ = await review_dispatch._insert_local_dispatch(
-        db,
-        task,
-        order,
-        "Grok через подписочный Cursor CLI",
-        principal,
-        generation,
-        previous,
-        False,
-        subscription_reservation=permit,
-    )
-    if dispatch_id is None:
-        return False
+    async with hub_db.write_transaction(db):
+        ready, permit = await gates.reserve_review(
+            db,
+            task,
+            channel="local",
+            model=model,
+            principal_id=principal,
+            attempt=attempt,
+            issue_access=True,
+            retry_dispatch_id=previous["id"] if previous is not None else None,
+        )
+        if not ready or permit is None or permit.reconcile or not permit.access_code:
+            return False
+        order = replace(
+            order,
+            access_code=permit.access_code,
+            prompt=order.prompt.replace(order.access_code, permit.access_code, 1),
+        )
+        dispatch_id, _ = await review_dispatch._insert_local_dispatch(
+            db,
+            task,
+            order,
+            "Grok через подписочный Cursor CLI",
+            principal,
+            generation,
+            previous,
+            False,
+            subscription_reservation=permit,
+        )
+        if dispatch_id is None:
+            raise RuntimeError("Subscription reservation has no local dispatch")
     await review_dispatch._start_local_run(
         db,
         dispatch_id,

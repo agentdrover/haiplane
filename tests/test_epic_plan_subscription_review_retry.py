@@ -47,7 +47,7 @@ async def _has_clean_report(db, task_id, dispatch_id, reviewer, *, superseded=Fa
         await db.execute("RELEASE review_receipt")
 
 
-@pytest.mark.parametrize("send_started", [False, True])
+@pytest.mark.parametrize("mode", ["unsent", "unrelated_report", "bound_report", "sent"])
 @pytest.mark.parametrize("canary", [False, True])
 @pytest.mark.parametrize("rotate_reviewer", [False, True])
 async def test_failed_review_retries_only_before_any_external_send(
@@ -57,10 +57,11 @@ async def test_failed_review_retries_only_before_any_external_send(
     monkeypatch,
     prepared,  # noqa: F811
     production_canary,  # noqa: F811
-    send_started,
+    mode,
     canary,
     rotate_reviewer,
 ):
+    send_started = mode == "sent"
     _, owner, reviewer, _ = prepared
     target, identity, _ = production_canary
     route = cursor.CursorRoute(
@@ -114,6 +115,8 @@ async def test_failed_review_retries_only_before_any_external_send(
     worker = AsyncMock()
     monkeypatch.setattr(review_dispatch, "prepare_review_order", compose)
     monkeypatch.setattr(review_dispatch, "_start_local_run", worker)
+    if rotate_reviewer and mode == "unsent":
+        await _assert_transaction_rolls_back(db, db_dsn, task_id, monkeypatch)
     assert await review_dispatch.maybe_dispatch_review(db, task_id)
     first = worker.await_args.kwargs["subscription_run"].permit
     first_dispatch = (await repo.get_review_dispatch_for_generation(db, task_id, 1))[
@@ -159,10 +162,38 @@ async def test_failed_review_retries_only_before_any_external_send(
             "HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", str(reviewer)
         )
 
+    if mode == "unrelated_report":
+        await db.execute(
+            """INSERT INTO machine_reviews (
+                   task_id,submission_generation,principal_id,reviewed_sha,
+                   incomplete,findings_confirmed,unresolved
+               ) VALUES (?,1,?,?,0,'[]','[]')""",
+            (task_id, reviewer, HEAD),
+        )
+        await db.commit()
+        failed = await repo.get_review_dispatch_for_generation(db, task_id, 1)
+        assert (
+            await review_dispatch._dispatch_report(db, task_id, 1, dict(failed)) is None
+        )
+    if mode == "bound_report":
+        await db.execute(
+            """INSERT INTO machine_reviews (
+                   task_id,submission_generation,principal_id,dispatch_id,reviewed_sha
+               ) VALUES (?,1,?,?,?)""",
+            (task_id, first.grant.binding.principal_id, first_dispatch, HEAD),
+        )
+        await db.commit()
+        failed = await repo.get_review_dispatch_for_generation(db, task_id, 1)
+        report = await review_dispatch._dispatch_report(db, task_id, 1, dict(failed))
+        assert report["dispatch_id"] == first_dispatch
+    if rotate_reviewer and mode == "unsent":
+        await _assert_transaction_rolls_back(
+            db, db_dsn, task_id, monkeypatch, replaces_dispatch_id=first_dispatch
+        )
     async with _new_connection(db_dsn) as restarted:
         await dispatch._follow_review(restarted)
         await dispatch._follow_review(restarted)
-    if send_started:
+    if send_started or mode == "bound_report":
         worker.assert_awaited_once()
         return
     assert worker.await_count == 2
@@ -176,3 +207,32 @@ async def test_failed_review_retries_only_before_any_external_send(
     await db.commit()
     await dispatch._follow_review(db)
     assert worker.await_count == 2
+
+
+async def _assert_transaction_rolls_back(
+    db, db_dsn, task_id, monkeypatch, *, replaces_dispatch_id=None
+):
+    attempts_before = 0 if replaces_dispatch_id is None else 1
+    attach = gates.attach_dispatch
+
+    async def interrupted(*args):
+        await attach(*args)
+        raise RuntimeError("interrupted before dispatch commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gates, "attach_dispatch", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted before dispatch commit"):
+            await review_dispatch.maybe_dispatch_review(
+                db, task_id, replaces_dispatch_id=replaces_dispatch_id
+            )
+    async with _new_connection(db_dsn) as restarted:
+        for table, where in (
+            ("epic_plan_work", "task_id=? AND phase='review'"),
+            ("review_dispatches", "task_id=?"),
+            ("chat_pair_codes", "bound_task_id=? AND kind='reviewer'"),
+        ):
+            async with restarted.execute(
+                f"SELECT count(*) FROM {table} WHERE {where}",  # nosec B608
+                (task_id,),
+            ) as result:
+                assert (await result.fetchone())[0] == attempts_before

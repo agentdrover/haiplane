@@ -414,9 +414,18 @@ async def _failed_unsent_local_dispatch(db, work, dispatch_id: int | None):
         """SELECT d.* FROM review_dispatches d
            WHERE d.id=? AND d.task_id=? AND d.submission_generation=?
              AND d.channel='local' AND d.status='failed'
-             AND NOT EXISTS (SELECT 1 FROM machine_reviews m
-                 WHERE m.task_id=d.task_id AND m.submission_generation=d.submission_generation)""",
-        (dispatch_id, work["task_id"], work["generation"]),
+             AND NOT EXISTS (
+                 SELECT 1 FROM machine_reviews m WHERE m.dispatch_id=d.id
+                 AND m.task_id=d.task_id AND m.submission_generation=d.submission_generation
+                 AND m.principal_id=? AND m.reviewed_sha=?
+             )""",
+        (
+            dispatch_id,
+            work["task_id"],
+            work["generation"],
+            work["principal_id"],
+            work["sha"],
+        ),
     )
 
 
@@ -588,6 +597,23 @@ async def attach_dispatch(
             "UPDATE epic_plan_work SET review_dispatch_id=? WHERE id=?",
             (dispatch_id, reservation.id),
         )
+
+
+async def subscription_dispatch_report(
+    db: aiosqlite.Connection, dispatch_id: int
+) -> tuple[bool, dict[str, Any] | None]:
+    """Read only a subscription order's pinned report, with no legacy fallback."""
+    row = await _one(
+        db,
+        """SELECT m.* FROM epic_plan_work w LEFT JOIN machine_reviews m
+           ON m.dispatch_id=w.review_dispatch_id AND m.principal_id=w.principal_id
+           AND m.task_id=w.task_id AND m.submission_generation=w.generation
+           AND m.reviewed_sha=w.sha
+           WHERE w.phase='review' AND w.review_dispatch_id=? AND w.authority_source GLOB ?
+           ORDER BY m.id DESC LIMIT 1""",
+        (dispatch_id, subscription.SOURCE_PREFIX + "*"),
+    )
+    return row is not None, dict(row) if row is not None and row["id"] else None
 
 
 async def _clean_independent_review(db: aiosqlite.Connection, task: Any) -> bool:

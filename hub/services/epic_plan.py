@@ -346,7 +346,7 @@ async def _dispatch_blocker(
         return "pilot_dispatch_signature_required"
     from hub.services.epic_plan_dispatch import preflight
 
-    return await preflight(db)
+    return await preflight(db, owner_principal_id=decision.approved_principal_id)
 
 
 async def read_plan(

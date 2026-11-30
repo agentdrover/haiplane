@@ -77,25 +77,44 @@ def _routing_refusal(project: Any, *, signed_canary: bool = False) -> str:
     return ""
 
 
-async def preflight(db: aiosqlite.Connection) -> str:
+async def preflight(
+    db: aiosqlite.Connection, *, owner_principal_id: int | None = None
+) -> str:
     """Cheap, read-only prerequisite display. The order rechecks under its lock."""
+    from hub.services import epic_plan_cursor, epic_plan_gates
+
     project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
     if project is None:
         return "pilot_project_moved"
     if reason := _routing_refusal(project):
         return reason
-    if await _agent(db) is None:
+    issuer = await _agent(db)
+    if issuer is None:
         return "pilot_issuer_unavailable"
     if HOST not in await orders.enabled_host_names(db):
         return "pilot_host_unavailable"
-    if (
-        transport.executor_transport(HOST) is None
-        or transport.review_transport() is None
-    ):
+    review = transport.review_transport()
+    if transport.executor_transport(HOST) is None or review is None:
         return "pilot_metered_transport_unavailable"
+    if isinstance(
+        review, epic_plan_cursor.CursorRoute
+    ) and not await review_prerequisite(db, project, issuer, owner_principal_id):
+        return epic_plan_gates.INDEPENDENT_REVIEWER_UNAVAILABLE.reason
     if not await checkpoint_available(db, int(project["id"])):
         return "pilot_checkpoint_unavailable"
     return ""
+
+
+async def review_prerequisite(
+    db: aiosqlite.Connection, project: Any, issuer: int, owner: int | None
+) -> bool:
+    excluded = {issuer}
+    if owner is not None:
+        excluded.add(owner)
+    acting = await chat_pair.get_acting_agent(db)
+    if acting is not None:
+        excluded.add(int(acting["id"]))
+    return await review_route_ready(db, project, excluded)
 
 
 async def review_route_ready(
