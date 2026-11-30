@@ -9,8 +9,10 @@ import aiosqlite
 from pydantic import BaseModel, ConfigDict, Field
 
 from hub.db import fetchall, write_transaction
+from hub.epic_plan_view import CanaryProjectMapping, PlanSnapshot
 from hub.services import (
     epic_plan,
+    epic_plan_canary,
     epic_plan_gates as gates,
     epic_plan_quota as quota,
     epic_plan_spend as spend,
@@ -29,6 +31,9 @@ class Context(BaseModel):
     order_id: int = Field(gt=0)
     binding: WorkBinding
     authority_ref: str = Field(pattern=r"^isub-[0-9a-f]{64}$")
+    project_mapping: CanaryProjectMapping | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class Use(BaseModel):
@@ -103,11 +108,13 @@ async def _work(db: aiosqlite.Connection, order_id: int) -> Any:
     return None
 
 
-def _context(work: Any) -> Context:
+def _context(work: Any, snapshot: PlanSnapshot | None = None) -> Context:
+    retry = snapshot.canary_retry if snapshot else None
     return Context(
         order_id=work["executor_order_id"],
         binding=spend.binding_of(work),
         authority_ref=work["authority_ref"],
+        project_mapping=retry.project_mapping if retry else None,
     )
 
 
@@ -119,7 +126,17 @@ async def delivery_fields(
         return {}
     if not subscription_v2:
         return None
-    return {"quota_required": True, "quota_context": _context(work).model_dump()}
+    snapshot = None
+    if work["attempt"] == 2:
+        decision = await epic_plan._decision_row(
+            db, epic_plan_canary.APPROVAL_TASK, work["plan_version"]
+        )
+        if decision is not None:
+            snapshot = PlanSnapshot.model_validate_json(decision["snapshot"])
+    return {
+        "quota_required": True,
+        "quota_context": _context(work, snapshot).model_dump(),
+    }
 
 
 async def _current_grant(db, host, order_id):
@@ -131,8 +148,8 @@ async def _current_grant(db, host, order_id):
         raise _refused(404, "subscription_order_not_found")
     if refusal := await gates.by_order_refusal(db, order_id):
         raise _refused(409, refusal)
-    context = _context(work)
-    current = await _active(db, context.binding.task_id)
+    current = await _active(db, work["task_id"])
+    context = _context(work, current.snapshot)
     grant = subscription.grant(current, context.binding)
     if (
         grant is None
@@ -143,15 +160,20 @@ async def _current_grant(db, host, order_id):
         or order["generation"] != context.binding.generation
     ):
         raise _refused(409, "pilot_subscription_binding_changed")
-    return work, order, grant
+    return work, order, grant, context
 
 
 def _reply(
-    work, grant: SpendingGrant, phase: Phase, *, ready: bool, reason: str = ""
+    context: Context,
+    grant: SpendingGrant,
+    phase: Phase,
+    *,
+    ready: bool,
+    reason: str = "",
 ) -> dict:
     now = datetime.now(UTC)
     return {
-        "context": _context(work).model_dump(),
+        "context": context.model_dump(),
         "phase": phase,
         "status": "ready" if ready else "wait",
         "state_version": 1,
@@ -169,12 +191,12 @@ def _reply(
 async def check_phase(
     db: aiosqlite.Connection, host: str, order_id: int, phase: Phase
 ) -> dict:
-    work, order, grant = await _current_grant(db, host, order_id)
+    work, order, grant, context = await _current_grant(db, host, order_id)
     if await quota.waiting(db, grant.binding):
-        return _reply(work, grant, phase, ready=False, reason="quota_exhausted")
+        return _reply(context, grant, phase, ready=False, reason="quota_exhausted")
     if phase == "before_exec" and await _awaiting_effect_reconciliation(db, work["id"]):
         return _reply(
-            work,
+            context,
             grant,
             phase,
             ready=False,
@@ -183,7 +205,7 @@ async def check_phase(
     states = (
         orders._UNREDEEMED if phase == "before_redeem" else (orders.STATE_REDEEMED,)
     )
-    return _reply(work, grant, phase, ready=order["state"] in states)
+    return _reply(context, grant, phase, ready=order["state"] in states)
 
 
 async def _awaiting_effect_reconciliation(db, work_id: int) -> bool:
@@ -297,10 +319,10 @@ async def authorize(
     db: aiosqlite.Connection, host: str, order_id: int, use: Use
 ) -> dict:
     async with write_transaction(db):
-        work, order, grant = await _current_grant(db, host, order_id)
+        work, order, grant, context = await _current_grant(db, host, order_id)
         if (
             order["state"] != orders.STATE_REDEEMED
-            or use.context != _context(work)
+            or use.context != context
             or use.account_fingerprint != grant.subscription_account_fingerprint
             or use.terms_fingerprint != grant.subscription_terms_fingerprint
         ):
@@ -308,4 +330,4 @@ async def authorize(
         if use.action in ("exec", "resume") and await quota.waiting(db, grant.binding):
             raise _refused(409, quota.WAITING)
         recorded = await _record_effect(db, work["id"], use)
-        return recorded or _reply(work, grant, "before_exec", ready=True)
+        return recorded or _reply(context, grant, "before_exec", ready=True)

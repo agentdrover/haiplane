@@ -491,6 +491,8 @@ SLOT_RUNNER_ALLOWLIST: Final[tuple[tuple[str, str], ...]] = (
     ("POST", "/api/executor-hosts/{name}/orders/{order_id}/ack"),
     ("POST", "/api/executor-hosts/{name}/orders/{order_id}/phase"),
     ("POST", "/api/executor-hosts/{name}/orders/{order_id}/report"),
+    ("GET", "/api/executor-hosts/{name}/canary-retry"),
+    ("POST", "/api/executor-hosts/{name}/canary-retry"),
     # #1973: заказ роли k8 - lease, старт, отчёт; кода implementer здесь нет.
     ("GET", "/api/executor-hosts/{name}/role-orders"),
     ("POST", "/api/executor-hosts/{name}/role-orders/{order_id}/started"),

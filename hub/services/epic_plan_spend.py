@@ -166,6 +166,43 @@ async def executor_failure_reconciled(db: aiosqlite.Connection, work: Any) -> bo
     )
 
 
+async def pre_redeem_project_refusal(db: aiosqlite.Connection, work: Any) -> bool:
+    """Prove the specific k8 preflight refusal from the durable order and ACK."""
+    if not subscription.is_subscription_source(work["authority_source"]):
+        return False
+    rows = await fetchall(
+        db,
+        """SELECT 1 FROM epic_plan_work w
+           JOIN executor_orders o ON o.id=w.executor_order_id
+           JOIN tasks t ON t.id=w.task_id
+           WHERE w.id=? AND w.phase='executor' AND w.attempt=1
+             AND w.host='k8' AND w.ceiling_cents=0 AND w.charged_cents IS NULL
+             AND o.host=w.host AND o.task_id=w.task_id AND o.generation=w.generation
+             AND t.status='open' AND w.generation=COALESCE(t.submission_generation,0)+1
+             AND o.state='closed' AND o.ack_result='redeem_failed'
+             AND o.close_reason=o.ack_result AND o.pair_code_id IS NOT NULL
+             AND julianday(o.delivered_at)<=julianday(o.acked_at)
+             AND julianday(o.acked_at)<julianday(o.expires_at)
+             AND julianday(o.acked_at)<=julianday(o.closed_at)
+             AND julianday(o.closed_at)<=julianday(o.reported_at)
+             AND o.report_outcome='failed' AND o.report_reason_code='other'
+             AND o.report_note='order project not configured on k8; code not spent'
+             AND o.report_sha='' AND o.report_branch=''
+             AND o.redeemed_at IS NULL AND o.first_redeemed_at IS NULL
+             AND o.session_id IS NULL AND o.retry_until IS NULL AND o.redeem_rotations=0
+             AND NOT EXISTS (
+                 SELECT 1 FROM chat_pair_sessions s
+                 WHERE s.executor_run_id=o.executor_run_id OR s.code_id=o.pair_code_id
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM chat_pair_codes c
+                 WHERE c.id=o.pair_code_id AND c.redeemed_at IS NOT NULL
+             )""",
+        (work["id"],),
+    )
+    return bool(rows) and await executor_failure_reconciled(db, work)
+
+
 async def settle(db: aiosqlite.Connection, row: Any) -> None:
     """Only a final charge from the configured cost authority releases a hold."""
     if (
