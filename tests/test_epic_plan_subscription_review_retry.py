@@ -22,6 +22,31 @@ from tests.test_epic_plan_dispatch import keys, pilot, prepared  # noqa: F401
 from tests.test_epic_plan_production_transport import production_canary  # noqa: F401
 
 
+async def _has_clean_report(db, task_id, dispatch_id, reviewer, *, superseded=False):
+    await db.execute("SAVEPOINT review_receipt")
+    try:
+        if superseded:
+            await db.execute(
+                """INSERT INTO review_dispatches (
+                       task_id,submission_generation,agent_id,run_id,model,
+                       channel,replaces_dispatch_id
+                   ) VALUES (?,1,'replacement','replacement','fixture','local',?)""",
+                (task_id, dispatch_id),
+            )
+        await db.execute(
+            """INSERT INTO machine_reviews (
+                   task_id,submission_generation,principal_id,dispatch_id,
+                   reviewed_sha,incomplete,findings_confirmed,unresolved
+               ) VALUES (?,1,?,?,?,0,'[]','[]')""",
+            (task_id, reviewer, dispatch_id, HEAD),
+        )
+        task = await repo.get_task(db, task_id)
+        return await gates._clean_independent_review(db, task)
+    finally:
+        await db.execute("ROLLBACK TO review_receipt")
+        await db.execute("RELEASE review_receipt")
+
+
 @pytest.mark.parametrize("send_started", [False, True])
 @pytest.mark.parametrize("canary", [False, True])
 @pytest.mark.parametrize("rotate_reviewer", [False, True])
@@ -94,6 +119,7 @@ async def test_failed_review_retries_only_before_any_external_send(
     first_dispatch = (await repo.get_review_dispatch_for_generation(db, task_id, 1))[
         "id"
     ]
+    assert not await _has_clean_report(db, task_id, first_dispatch, reviewer)
     if send_started:
         with monkeypatch.context() as changed:
             changed.delenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID")
@@ -104,9 +130,19 @@ async def test_failed_review_retries_only_before_any_external_send(
         assert not await gates.begin_review_send(
             db, first, local_dispatch_id=first_dispatch
         )
+        async with db.execute(
+            """SELECT count(*) FROM epic_plan_review_notice_keys
+               WHERE task_id=? AND generation=1 AND sha=? AND reason=?""",
+            (task_id, HEAD, "pilot_independent_reviewer_unavailable"),
+        ) as cursor_notice:
+            assert (await cursor_notice.fetchone())[0] == 1
         await admin.set_principal_roles(db, reviewer, ["agent"])
         assert await gates.begin_review_send(
             db, first, local_dispatch_id=first_dispatch
+        )
+        assert await _has_clean_report(db, task_id, first_dispatch, reviewer)
+        assert not await _has_clean_report(
+            db, task_id, first_dispatch, reviewer, superseded=True
         )
     await repo.set_review_dispatch_status(db, first_dispatch, "failed")
     await db.commit()

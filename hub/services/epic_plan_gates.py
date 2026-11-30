@@ -597,9 +597,21 @@ async def _clean_independent_review(db: aiosqlite.Connection, task: Any) -> bool
            ON w.review_dispatch_id=m.dispatch_id AND w.principal_id=m.principal_id
            AND w.task_id=m.task_id AND w.generation=m.submission_generation
            AND w.sha=m.reviewed_sha
-           WHERE w.task_id=? AND w.generation=? AND w.sha=?
+           WHERE w.task_id=? AND w.generation=? AND w.sha=? AND w.phase='review'
+           AND (w.authority_source NOT GLOB ? OR (
+               w.review_send_started_at IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM review_dispatches newer
+                   WHERE newer.replaces_dispatch_id=w.review_dispatch_id
+               )
+           ))
            ORDER BY m.id DESC LIMIT 1""",
-        (task["id"], task["submission_generation"], task["submission_sha"]),
+        (
+            task["id"],
+            task["submission_generation"],
+            task["submission_sha"],
+            subscription.SOURCE_PREFIX + "*",
+        ),
     )
     if row is None or row["incomplete"] != 0:
         return False
@@ -694,10 +706,12 @@ async def begin_review_send(
             or task["risk_class"] not in {"R0", "R1", "R2"}
             or not await _trusted_ci(db, task)
             or await _steward_stop(db, task)
-            or not await _reviewer_still_independent(
-                db, decision, work, row["principal_id"]
-            )
         ):
+            return False
+        if not await _reviewer_still_independent(
+            db, decision, work, row["principal_id"]
+        ):
+            await note_review_blocker(db, task, INDEPENDENT_REVIEWER_UNAVAILABLE)
             return False
         return await _mark_review_send_started(db, row)
 
