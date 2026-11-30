@@ -135,33 +135,46 @@ async def _check_project(
         _refuse("plan_cross_project")
 
 
-async def _canary_dependency_binding(
-    db: aiosqlite.Connection, blocker: dict[str, Any], project_id: int
+def _canary_delivery_fingerprint(
+    project_id: int, repository: str, base: str, merge: str
 ) -> str:
+    return _digest(
+        {
+            "project_id": project_id,
+            "repository": repository,
+            "base": base,
+            "merge": merge,
+        }
+    )
+
+
+async def _check_canary_dependency(
+    db: aiosqlite.Connection,
+    blocker: dict[str, Any],
+    project_id: int,
+    expected_delivery: str | None,
+) -> None:
     task_id = int(blocker["task_id"])
     project = await repo.resolve_project_for_task(db, task_id)
     if project is None:
         _refuse("plan_cross_project")
     if int(project["id"]) == project_id:
-        return ""
+        return
     if (
-        project["archived"]
+        expected_delivery is None
+        or project["archived"]
         or project["status"] != "active"
         or not project["repo"]
+        or project_policy.forge_of(project) != "github"
         or blocker["status"] != "completed"
     ):
         _refuse("plan_dependency_delivery_unverified")
-    # A delivery registry entry alone has no pinned repository or base.
+    # Legacy gate rows attest the merge. The configured pin supplies its route.
     merge = await repo.merge_sha_for_task(db, task_id, project_id=int(project["id"]))
-    if not merge:
+    if not merge or expected_delivery != _canary_delivery_fingerprint(
+        project["id"], project["repo"], project_policy.base_branch_of(project), merge
+    ):
         _refuse("plan_dependency_delivery_unverified")
-    return _digest(
-        {
-            "project_id": project["id"],
-            "routing": _execution_target(project),
-            "merge": merge,
-        }
-    )
 
 
 async def _node(
@@ -169,7 +182,7 @@ async def _node(
     row: aiosqlite.Row,
     project_id: int,
     *,
-    canary_dependencies: dict[int, str] | None = None,
+    canary_delivery_pins: dict[int, str] | None = None,
 ) -> PlanNode:
     task_id = int(row["id"])
     await _check_project(db, task_id, project_id)
@@ -177,10 +190,12 @@ async def _node(
     blockers = deps["blocked_by"]
     for blocker in blockers:
         blocker_id = int(blocker["task_id"])
-        if canary_dependencies is None:
+        if canary_delivery_pins is None:
             await _check_project(db, blocker_id, project_id)
-        elif binding := await _canary_dependency_binding(db, blocker, project_id):
-            canary_dependencies[blocker_id] = binding
+        else:
+            await _check_canary_dependency(
+                db, blocker, project_id, canary_delivery_pins.get(blocker_id)
+            )
     ac_rows = await repo.list_acceptance_criteria(db, task_id)
     return PlanNode(
         task_id=task_id,

@@ -5,7 +5,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import aiosqlite
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hub import config, repository as repo
 from hub.db import fetchall, write_transaction
@@ -58,6 +58,43 @@ def configured_target() -> CanaryTarget | None:
     return target
 
 
+class _DeliveryPin(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    task_id: int = Field(gt=0)
+    project_id: int = Field(gt=0)
+    repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    base: str = Field(min_length=1, max_length=255)
+    merge_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+class _DeliveryPins(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    canary_task_id: int = Field(gt=0)
+    dependencies: list[_DeliveryPin] = Field(max_length=32)
+
+
+def _configured_delivery_pins(task_id: int) -> dict[int, str]:
+    """Pin GitHub PR merge routes for this canary in its deployment environment."""
+    raw = config.env_get("EPIC_PLAN_CANARY_DELIVERY_PINS", "") or ""
+    if not raw or len(raw) > 16384:
+        return {}
+    try:
+        pins = _DeliveryPins.model_validate_json(raw)
+    except ValidationError:
+        return {}
+    if pins.canary_task_id != task_id:
+        return {}
+    fingerprints = {
+        pin.task_id: epic_plan._canary_delivery_fingerprint(
+            pin.project_id, pin.repository, pin.base, pin.merge_sha
+        )
+        for pin in pins.dependencies
+    }
+    return fingerprints if len(fingerprints) == len(pins.dependencies) else {}
+
+
 async def managed(db: aiosqlite.Connection, task_id: int) -> bool:
     target = configured_target()
     if target is not None and target.task_id == task_id:
@@ -101,10 +138,11 @@ async def _snapshot(
         technical_retries=0,
     )
     dispatch = epic_plan._dispatch_authority()
-    dependencies: dict[int, str] = {}
-    node = await epic_plan._node(
-        db, row, int(project["id"]), canary_dependencies=dependencies
-    )
+    pins = _configured_delivery_pins(target.task_id)
+    node = await epic_plan._node(db, row, int(project["id"]), canary_delivery_pins=pins)
+    dependencies = {
+        blocker: pins[blocker] for blocker in node.blocked_by if blocker in pins
+    }
     return PlanSnapshot(
         schema_version="3",
         epic_id=APPROVAL_TASK,
