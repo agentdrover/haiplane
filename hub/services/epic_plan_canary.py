@@ -101,7 +101,10 @@ async def _snapshot(
         technical_retries=0,
     )
     dispatch = epic_plan._dispatch_authority()
-    node = await epic_plan._node(db, row, int(project["id"]), canary=True)
+    dependencies: dict[int, str] = {}
+    node = await epic_plan._node(
+        db, row, int(project["id"]), canary_dependencies=dependencies
+    )
     return PlanSnapshot(
         schema_version="3",
         epic_id=APPROVAL_TASK,
@@ -112,6 +115,7 @@ async def _snapshot(
             {
                 "target": target.model_dump(),
                 "routing": epic_plan._execution_target(project),
+                **({"dependencies": dependencies} if dependencies else {}),
             }
         ),
         project_leaf_ceiling_cents=0,

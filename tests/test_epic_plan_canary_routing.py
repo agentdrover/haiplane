@@ -45,26 +45,44 @@ async def _close_ordinary_routes(db, *, review="dispatch"):
     return project["id"], policy
 
 
-async def _foreign_dependency(db, task_id, *, state=None, status="completed"):
+async def _foreign_dependency(
+    db, task_id, *, state=None, status="completed", merged=False
+):
     project = await repository.get_project_by_slug(db, "default")
+    await repository.update_project(
+        db,
+        project["id"],
+        repo="example/foreign",
+        default_branch="develop",
+        workspace_path="/fixture/foreign-missing",
+    )
     await db.execute(
-        """INSERT INTO tasks (id,title,status,project_id)
-           VALUES (2481,'Foreign dependency title',?,?)""",
-        (status, project["id"]),
+        """INSERT INTO tasks (id,title,status,project_id,submission_sha)
+           VALUES (2481,'Foreign dependency title',?,?,?)""",
+        (status, project["id"], "e" * 40),
     )
     await repository.add_task_dependency(db, task_id, 2481)
+    if merged:
+        await repository.record_pipeline_merge(
+            db,
+            task_id=2481,
+            project_id=project["id"],
+            pr_number=123,
+            merge_sha="f" * 40,
+        )
     if state is not None:
         await repository.record_delivery_discrepancy(
             db, task_id=2481, state=state, reason="fixture delivery"
         )
     await db.commit()
+    return project["id"]
 
 
 async def test_canary_accepts_verified_cross_project_dependency(
     client, db, monkeypatch, production_canary
 ):
     target, _, _ = production_canary
-    await _foreign_dependency(db, target["task_id"], state=delivery_state.DELIVERED)
+    await _foreign_dependency(db, target["task_id"], merged=True)
     session = await admin.create_browser_session(db, target["owner_principal_id"])
     client.cookies.set(brand.COOKIE_NAME, session)
     origin = str(client.base_url).rstrip("/")
@@ -91,30 +109,51 @@ async def test_canary_accepts_verified_cross_project_dependency(
     )
     assert signed.status_code == 303, signed.text
     assert (await epic_plan_canary.active(db)).version == api.json()["version"]
-    await repository.record_delivery_discrepancy(
-        db, task_id=2481, state=delivery_state.UNKNOWN, reason="fixture unverified"
-    )
+    order, reason = await dispatch.start_next(db)
+    assert order is not None, reason
+    [offer] = await executor_orders.deliver_orders(db, "k8", subscription_v2=True)
+    assert (offer["id"], offer["task_id"]) == (order, target["task_id"])
+    assert await dispatch.start_next(db) == (None, "canary_executor_already_reserved")
+    await db.execute("DELETE FROM pipeline_merges WHERE task_id=2481")
     await db.commit()
     with pytest.raises(
         epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
     ):
         await epic_plan_canary.active(db)
+    assert await executor_orders.deliver_orders(db, "k8", subscription_v2=True) == []
+
+
+async def test_cross_project_routing_change_blocks_signed_canary(db, production_canary):
+    target, owner, _ = production_canary
+    project_id = await _foreign_dependency(db, target["task_id"], merged=True)
+    view = await epic_plan_canary.read(db, owner)
+    await epic_plan_canary.approve(db, view.version, owner)
+    order, reason = await dispatch.start_next(db)
+    assert order is not None, reason
+    await repository.update_project(db, project_id, default_branch="main")
+    await db.commit()
+    with pytest.raises(epic_plan.PlanRefusal, match="canary_version_changed"):
+        await epic_plan_canary.active(db)
+    assert await executor_orders.deliver_orders(db, "k8", subscription_v2=True) == []
 
 
 @pytest.mark.parametrize(
-    ("state", "status"),
+    ("state", "status", "merged"),
     [
-        (None, "completed"),
-        (delivery_state.UNKNOWN, "completed"),
-        (delivery_state.DELIVERED, "running"),
+        (None, "completed", False),
+        (delivery_state.UNKNOWN, "completed", False),
+        (delivery_state.DELIVERED, "completed", False),
+        (delivery_state.DELIVERED, "running", True),
     ],
 )
 async def test_canary_rejects_unverified_cross_project_dependency(
-    db, production_canary, state, status
+    db, production_canary, state, status, merged
 ):
     target, owner, _ = production_canary
     clean = await epic_plan_canary.read(db, owner)
-    await _foreign_dependency(db, target["task_id"], state=state, status=status)
+    await _foreign_dependency(
+        db, target["task_id"], state=state, status=status, merged=merged
+    )
     with pytest.raises(
         epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
     ):
