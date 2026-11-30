@@ -193,6 +193,32 @@ async def test_failed_review_retries_only_before_any_external_send(
         failed = await repo.get_review_dispatch_for_generation(db, task_id, 1)
         report = await review_dispatch._dispatch_report(db, task_id, 1, dict(failed))
         assert report["dispatch_id"] == first_dispatch
+        with monkeypatch.context() as patch:
+            policy = AsyncMock(wraps=review_dispatch._policy_and_novelty_allow)
+            patch.setattr(review_dispatch, "_policy_and_novelty_allow", policy)
+            async with _new_connection(db_dsn) as dirty:
+                await dirty.execute(
+                    "UPDATE tasks SET title='Uncommitted fixture' WHERE id=?",
+                    (task_id,),
+                )
+                dirty_task = dict(await repo.get_task(dirty, task_id))
+                assert (
+                    await review_dispatch._report_already_covers_this_sha(
+                        dirty, dirty_task
+                    )
+                    == report["id"]
+                )
+                assert (
+                    await gates.review_retry_source(dirty, dirty_task, first_dispatch)
+                    is None
+                )
+                assert not await review_dispatch.maybe_dispatch_review(
+                    dirty, task_id, replaces_dispatch_id=first_dispatch
+                )
+                assert dirty.in_transaction
+                await dirty.rollback()
+            policy.assert_not_awaited()
+        assert (await repo.get_task(db, task_id))["title"] != "Uncommitted fixture"
     if rotate_reviewer and mode == "unsent":
         await _assert_transaction_rolls_back(
             db, db_dsn, task_id, monkeypatch, replaces_dispatch_id=first_dispatch

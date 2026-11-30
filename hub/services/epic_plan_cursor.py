@@ -96,6 +96,15 @@ def configured_route() -> CursorRoute | None:
     return route
 
 
+async def uses_subscription_route(db: aiosqlite.Connection, task_id: int) -> bool:
+    from hub.services import epic_plan_canary
+
+    return await gates.managed(db, task_id) and (
+        subscription.configured_profiles() is not None
+        or await epic_plan_canary.managed(db, task_id)
+    )
+
+
 async def dispatch_if_managed(
     db: aiosqlite.Connection,
     task: dict[str, Any],
@@ -108,14 +117,7 @@ async def dispatch_if_managed(
 ) -> bool | None:
     from hub.services import review_dispatch
 
-    from hub.services import epic_plan_canary
-
-    if not await gates.managed(db, task["id"]):
-        return None
-    if (
-        subscription.configured_profiles() is None
-        and not await epic_plan_canary.managed(db, task["id"])
-    ):
+    if not await uses_subscription_route(db, task["id"]):
         return None
     if db.in_transaction:
         # The worker must see a committed dispatch. Leave the caller's work alone.

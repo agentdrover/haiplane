@@ -4707,10 +4707,13 @@ def _note_unknown_reviewer(task_id: int, expected_principal: int | None) -> None
 
 
 async def _automation_not_applicable_to_review(db, task):
+    from hub.services.epic_plan_cursor import uses_subscription_route
     from hub.services.network_receipt import dedicated_worker_required
 
-    return automation_not_applicable(task) or await dedicated_worker_required(
-        db, task["id"]
+    return (
+        automation_not_applicable(task)
+        or (db.in_transaction and await uses_subscription_route(db, task["id"]))
+        or await dedicated_worker_required(db, task["id"])
     )
 
 
