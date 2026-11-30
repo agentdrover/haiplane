@@ -96,6 +96,15 @@ def configured_route() -> CursorRoute | None:
     return route
 
 
+async def uses_subscription_route(db: aiosqlite.Connection, task_id: int) -> bool:
+    from hub.services import epic_plan_canary
+
+    return await gates.managed(db, task_id) and (
+        subscription.configured_profiles() is not None
+        or await epic_plan_canary.managed(db, task_id)
+    )
+
+
 async def dispatch_if_managed(
     db: aiosqlite.Connection,
     task: dict[str, Any],
@@ -108,15 +117,11 @@ async def dispatch_if_managed(
 ) -> bool | None:
     from hub.services import review_dispatch
 
-    from hub.services import epic_plan_canary
-
-    if not await gates.managed(db, task["id"]):
+    if not await uses_subscription_route(db, task["id"]):
         return None
-    if (
-        subscription.configured_profiles() is None
-        and not await epic_plan_canary.managed(db, task["id"])
-    ):
-        return None
+    if db.in_transaction:
+        # The worker must see a committed dispatch. Leave the caller's work alone.
+        return False
     route = configured_route()
     if route is None:
         await gates.note_review_blocker(
@@ -156,9 +161,14 @@ async def _dispatch(
 ) -> bool:
     from hub.services import review_dispatch
 
-    principal = await review_dispatch.local_reviewer_principal_id(db)
+    principal = await gates.subscription_reviewer_principal(db)
+    if principal is None:
+        await gates.note_review_blocker(
+            db, task, gates.INDEPENDENT_REVIEWER_UNAVAILABLE
+        )
+        return False
     model = await gates.select_review_model(db, task, force_model)
-    if principal is None or model is None or model != route.profile.model:
+    if model is None or model != route.profile.model:
         return False
     order = await review_dispatch.prepare_review_order(
         db,
@@ -184,36 +194,37 @@ async def _dispatch(
     ):
         return False
     previous, attempt = retry if retry is not None else (None, 1)
-    ready, permit = await gates.reserve_review(
-        db,
-        task,
-        channel="local",
-        model=model,
-        principal_id=principal,
-        attempt=attempt,
-        issue_access=True,
-        retry_dispatch_id=previous["id"] if previous is not None else None,
-    )
-    if not ready or permit is None or permit.reconcile or not permit.access_code:
-        return False
-    order = replace(
-        order,
-        access_code=permit.access_code,
-        prompt=order.prompt.replace(order.access_code, permit.access_code, 1),
-    )
-    dispatch_id, _ = await review_dispatch._insert_local_dispatch(
-        db,
-        task,
-        order,
-        "Grok через подписочный Cursor CLI",
-        principal,
-        generation,
-        previous,
-        False,
-        subscription_reservation=permit,
-    )
-    if dispatch_id is None:
-        return False
+    async with hub_db.write_transaction(db):
+        ready, permit = await gates.reserve_review(
+            db,
+            task,
+            channel="local",
+            model=model,
+            principal_id=principal,
+            attempt=attempt,
+            issue_access=True,
+            retry_dispatch_id=previous["id"] if previous is not None else None,
+        )
+        if not ready or permit is None or permit.reconcile or not permit.access_code:
+            return False
+        order = replace(
+            order,
+            access_code=permit.access_code,
+            prompt=order.prompt.replace(order.access_code, permit.access_code, 1),
+        )
+        dispatch_id, _ = await review_dispatch._insert_local_dispatch(
+            db,
+            task,
+            order,
+            "Grok через подписочный Cursor CLI",
+            principal,
+            generation,
+            previous,
+            False,
+            subscription_reservation=permit,
+        )
+        if dispatch_id is None:
+            raise RuntimeError("Subscription reservation has no local dispatch")
     await review_dispatch._start_local_run(
         db,
         dispatch_id,

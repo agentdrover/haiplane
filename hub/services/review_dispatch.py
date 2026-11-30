@@ -3287,6 +3287,7 @@ async def _policy_and_novelty_allow(
     project: Any,
     force_profile: str = "",
     force_model: str = "",
+    replaces_dispatch_id: int | None = None,
 ) -> bool:
     """Два тихих отказа диспетчера, стоящих рядом по одной причине.
 
@@ -3294,11 +3295,22 @@ async def _policy_and_novelty_allow(
     там, а здесь остаётся прежнее «можно ли заказывать». Вынесена отдельно,
     потому что maybe_dispatch_review стоит на потолке сложности вплотную.
     """
-    from hub.services.epic_plan_gates import note_review_blocker, review_blocker
+    from hub.services.epic_plan_gates import (
+        note_review_blocker,
+        review_blocker,
+        review_retry_source,
+    )
 
     if blocker := await review_blocker(db, task, project):
         await note_review_blocker(db, task, blocker)
         return False
+    if replaces_dispatch_id is not None and await review_retry_source(
+        db, task, replaces_dispatch_id
+    ):
+        # A proven unsent subscription dispatch has no reading to deduplicate.
+        return not db.in_transaction and await review_ci_gate.review_may_be_bought(
+            db, task, project
+        )
     return not await dispatch_refusal(db, task, project, force_profile, force_model)
 
 
@@ -4695,10 +4707,13 @@ def _note_unknown_reviewer(task_id: int, expected_principal: int | None) -> None
 
 
 async def _automation_not_applicable_to_review(db, task):
+    from hub.services.epic_plan_cursor import uses_subscription_route
     from hub.services.network_receipt import dedicated_worker_required
 
-    return automation_not_applicable(task) or await dedicated_worker_required(
-        db, task["id"]
+    return (
+        automation_not_applicable(task)
+        or (db.in_transaction and await uses_subscription_route(db, task["id"]))
+        or await dedicated_worker_required(db, task["id"])
     )
 
 
@@ -4790,7 +4805,7 @@ async def maybe_dispatch_review(
     if project is None:
         return False
     if not await _policy_and_novelty_allow(
-        db, task, project, force_profile, force_model
+        db, task, project, force_profile, force_model, replaces_dispatch_id
     ):
         # #1216: тихий отказ по политике перестаёт быть тихим. Помощник сам
         # разбирает, КТО отказал: у проверки новизны своя запись, и вторую
@@ -5609,6 +5624,8 @@ async def _insert_local_dispatch(
     базы хаба («database is locked», #1428). Политика перечитывается под этим
     локом: PATCH off не может закоммититься между чтением и INSERT. Запрет —
     ``(None, "")``.
+
+    Подписочный Cursor коммитит заказ вместе с допуском и одноразовым кодом.
     """
     task_id = int(task["id"])
     try:
@@ -5675,10 +5692,11 @@ async def _insert_local_dispatch(
             await epic_plan_gates.attach_dispatch(
                 db, subscription_reservation, dispatch_id
             )
-        await db.commit()
+        else:
+            await db.commit()
         return dispatch_id, run_id
     except BaseException:
-        if second_door or subscription_reservation is not None:
+        if second_door:
             await db.rollback()
         raise
 
@@ -6507,6 +6525,12 @@ async def _dispatch_report(
     author's parallel report closed the hub's own dispatch as done and fed the
     author's numbers to the usage cross-check (#1011).
     """
+    if dispatch is not None and dispatch.get("channel") == LOCAL_CHANNEL:
+        from hub.services.epic_plan_gates import subscription_dispatch_report
+
+        subscribed, report = await subscription_dispatch_report(db, dispatch["id"])
+        if subscribed:
+            return report
     expected = _expected_principal(dispatch)
     reports = [
         dict(r)

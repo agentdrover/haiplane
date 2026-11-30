@@ -394,9 +394,7 @@ async def test_reconciliation_and_quota_wait_do_not_duplicate_external_calls(
     monkeypatch.setattr(
         transport, "review_transport", epic_plan_cursor.configured_route
     )
-    monkeypatch.setattr(
-        review_dispatch, "local_reviewer_principal_id", AsyncMock(return_value=reviewer)
-    )
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", str(reviewer))
     monkeypatch.setattr(gates, "_trusted_ci", AsyncMock(return_value=True))
     monkeypatch.setattr(
         authority,
@@ -416,8 +414,11 @@ async def test_reconciliation_and_quota_wait_do_not_duplicate_external_calls(
     )
     await db.commit()
 
-    async def compose(connection, row, *, force_model, defer_access_code, **_):
+    async def compose(
+        connection, row, *, force_model, defer_access_code, principal_id, **_
+    ):
         assert defer_access_code
+        assert principal_id == reviewer
         code = "fixture-deferred-access"
         return review_dispatch.ReviewOrder(
             force_model,

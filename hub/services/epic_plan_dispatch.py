@@ -11,7 +11,7 @@ import aiosqlite
 
 from hub import config, repository as repo
 from hub.db import fetchall, write_transaction
-from hub.epic_plan_view import PlanDecision
+from hub.epic_plan_view import PlanDecision, PlanSnapshot
 from hub.services import (
     admin,
     chat_pair,
@@ -77,24 +77,61 @@ def _routing_refusal(project: Any, *, signed_canary: bool = False) -> str:
     return ""
 
 
-async def preflight(db: aiosqlite.Connection) -> str:
+async def preflight(
+    db: aiosqlite.Connection, *, owner_principal_id: int | None = None
+) -> str:
     """Cheap, read-only prerequisite display. The order rechecks under its lock."""
+    from hub.services import epic_plan_cursor, epic_plan_gates
+
     project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
     if project is None:
         return "pilot_project_moved"
     if reason := _routing_refusal(project):
         return reason
-    if await _agent(db) is None:
+    issuer = await _agent(db)
+    if issuer is None:
         return "pilot_issuer_unavailable"
     if HOST not in await orders.enabled_host_names(db):
         return "pilot_host_unavailable"
-    if (
-        transport.executor_transport(HOST) is None
-        or transport.review_transport() is None
-    ):
+    review = transport.review_transport()
+    if transport.executor_transport(HOST) is None or review is None:
         return "pilot_metered_transport_unavailable"
+    if isinstance(
+        review, epic_plan_cursor.CursorRoute
+    ) and not await review_prerequisite(db, project, issuer, owner_principal_id):
+        return epic_plan_gates.INDEPENDENT_REVIEWER_UNAVAILABLE.reason
     if not await checkpoint_available(db, int(project["id"])):
         return "pilot_checkpoint_unavailable"
+    return ""
+
+
+async def review_prerequisite(
+    db: aiosqlite.Connection, project: Any, issuer: int, owner: int | None
+) -> bool:
+    excluded = {issuer}
+    if owner is not None:
+        excluded.add(owner)
+    acting = await chat_pair.get_acting_agent(db)
+    if acting is not None:
+        excluded.add(int(acting["id"]))
+    return await review_route_ready(db, project, excluded)
+
+
+async def subscription_review_blocker(
+    db: aiosqlite.Connection, snapshot: PlanSnapshot, owner: int | None
+) -> str:
+    from hub.services import epic_plan_gates
+
+    authority = snapshot.dispatch_authority
+    if authority is None or not subscription.is_subscription_source(
+        authority.budget_source_fingerprint
+    ):
+        return ""
+    project = await repo.get_project_by_slug(db, snapshot.project)
+    if project is None or not await review_prerequisite(
+        db, project, authority.issuer_principal_id, owner
+    ):
+        return epic_plan_gates.INDEPENDENT_REVIEWER_UNAVAILABLE.reason
     return ""
 
 
@@ -108,8 +145,9 @@ async def review_route_ready(
     if backend is None:
         return False
     if isinstance(backend, epic_plan_cursor.CursorRoute):
-        return bool(project["repo"]) and await epic_plan_gates.independent_reviewer(
-            db, await review_dispatch.local_reviewer_principal_id(db), excluded
+        return bool(project["repo"]) and (
+            await epic_plan_gates.subscription_reviewer_principal(db, excluded)
+            is not None
         )
     routes = await review_dispatch.review_reach(db, project_policy.forge_of(project))
     return (
@@ -503,6 +541,8 @@ async def _follow_review(db: aiosqlite.Connection) -> None:
     from hub.services import epic_plan_gates as gates
     from hub.services import review_dispatch
 
+    if db.in_transaction:
+        return
     target = epic_plan_canary.configured_target()
     task_ids = epic_plan.LEAVES if target is None else {target.task_id}
     for task_id in sorted(task_ids):

@@ -151,6 +151,16 @@ def _runtime_blocker(target: CanaryTarget, snapshot: PlanSnapshot) -> str:
     return ""
 
 
+async def _approval_blocker(
+    db: aiosqlite.Connection, target: CanaryTarget, snapshot: PlanSnapshot
+) -> str:
+    from hub.services.epic_plan_dispatch import subscription_review_blocker
+
+    if blocker := _runtime_blocker(target, snapshot):
+        return blocker
+    return await subscription_review_blocker(db, snapshot, target.owner_principal_id)
+
+
 def _with_retry(snapshot: PlanSnapshot, retry: CanaryRetry | None) -> PlanSnapshot:
     return snapshot.model_copy(update={"canary_retry": retry}) if retry else snapshot
 
@@ -210,7 +220,7 @@ async def read(db: aiosqlite.Connection, identity: config.TokenIdentity) -> Plan
         decision=decision,
         canary=target,
         can_decide=_is_owner(identity, target.owner_principal_id),
-        dispatch_blocker=_runtime_blocker(target, snapshot),
+        dispatch_blocker=await _approval_blocker(db, target, snapshot),
     )
 
 
@@ -234,7 +244,7 @@ async def approve(db, version: str, identity: config.TokenIdentity):
         snapshot = await _approval_snapshot(db, target, row)
         if version != epic_plan._version(snapshot):
             epic_plan._refuse("canary_version_changed")
-        if blocker := _runtime_blocker(target, snapshot):
+        if blocker := await _approval_blocker(db, target, snapshot):
             epic_plan._refuse(blocker)
         if row and row["version"] == version:
             epic_plan._refuse_inactive_signature(row, epic_plan._now())

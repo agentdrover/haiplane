@@ -12,7 +12,7 @@ from hub import config
 from hub.epic_plan_view import PlanDecision, SubscriptionEvidence
 from hub.services.epic_plan_authority import SpendingGrant, WorkBinding
 
-_SOURCE_PREFIX = "included-v1:"
+SOURCE_PREFIX = "included-v1:"
 CURSOR_REVIEW_MODEL = "grok-4.7-high"
 _LOGIN_ROUTES = {
     "codex_chatgpt": ("OpenAI", "k8", "launch_bounded_executor"),
@@ -50,7 +50,7 @@ class SubscriptionProfiles(BaseModel):
 
     @property
     def fingerprint(self) -> str:
-        return _SOURCE_PREFIX + sha256(self.model_dump_json().encode()).hexdigest()
+        return SOURCE_PREFIX + sha256(self.model_dump_json().encode()).hexdigest()
 
 
 def configured_profiles() -> SubscriptionProfiles | None:
@@ -77,7 +77,7 @@ def is_subscription_decision(decision: PlanDecision) -> bool:
 
 
 def is_subscription_source(source: str) -> bool:
-    return source.startswith(_SOURCE_PREFIX)
+    return source.startswith(SOURCE_PREFIX)
 
 
 def _matching_profile(
