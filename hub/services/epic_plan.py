@@ -23,7 +23,7 @@ from hub.epic_plan_view import (
 )
 from hub.models import ACTIVE_STATUSES, QUEUED_STATUSES
 from hub.services import policy_change, project_policy
-from hub.services.delivery_state import with_cached_delivery
+from hub.services.delivery_state import blocker_delivery_cached, with_cached_delivery
 from hub.services.refinement import row_to_ac
 from hub.services.statement_generation import statement_fingerprint
 
@@ -128,22 +128,43 @@ def _execution_target(project: aiosqlite.Row) -> str:
 
 
 async def _check_project(
-    db: aiosqlite.Connection, task_id: int, project_id: int
+    db: aiosqlite.Connection,
+    task_id: int,
+    project_id: int,
+    *,
+    canary_dependency: dict[str, Any] | None = None,
 ) -> None:
     project = await repo.resolve_project_for_task(db, task_id)
-    if project is None or int(project["id"]) != project_id:
+    if project is not None and int(project["id"]) == project_id:
+        return
+    if project is None or canary_dependency is None:
         _refuse("plan_cross_project")
+    if (
+        canary_dependency["status"] != "completed"
+        or (await blocker_delivery_cached(db, canary_dependency))["delivered"]
+        is not True
+    ):
+        _refuse("plan_dependency_delivery_unverified")
 
 
 async def _node(
-    db: aiosqlite.Connection, row: aiosqlite.Row, project_id: int
+    db: aiosqlite.Connection,
+    row: aiosqlite.Row,
+    project_id: int,
+    *,
+    canary: bool = False,
 ) -> PlanNode:
     task_id = int(row["id"])
     await _check_project(db, task_id, project_id)
     deps = await repo.list_task_dependencies(db, task_id)
-    blockers = [int(blocker["task_id"]) for blocker in deps["blocked_by"]]
-    for blocker_id in blockers:
-        await _check_project(db, blocker_id, project_id)
+    blockers = deps["blocked_by"]
+    for blocker in blockers:
+        await _check_project(
+            db,
+            int(blocker["task_id"]),
+            project_id,
+            canary_dependency=blocker if canary else None,
+        )
     ac_rows = await repo.list_acceptance_criteria(db, task_id)
     return PlanNode(
         task_id=task_id,
@@ -157,7 +178,7 @@ async def _node(
         scope_in=deserialize_str_list(row["scope_in"]),
         scope_out=deserialize_str_list(row["scope_out"]),
         acceptance_criteria=[row_to_ac(ac) for ac in ac_rows],
-        blocked_by=blockers,
+        blocked_by=[int(blocker["task_id"]) for blocker in blockers],
         allowed=task_id in INCLUDED and not row["archived"],
         leaf=task_id in LEAVES,
     )

@@ -1,12 +1,15 @@
 """Exercise an owner-signed canary on a project with ordinary dispatch closed."""
 
 import json
+import re
 from unittest.mock import AsyncMock
 
 import pytest
 
-from hub import repository
+from hub import brand, repository
 from hub.services import (
+    admin,
+    delivery_state,
     epic_plan,
     epic_plan_canary,
     epic_plan_cursor as cursor,
@@ -40,6 +43,86 @@ async def _close_ordinary_routes(db, *, review="dispatch"):
     await repository.update_project(db, project["id"], gate_policy=policy)
     await db.commit()
     return project["id"], policy
+
+
+async def _foreign_dependency(db, task_id, *, state=None, status="completed"):
+    project = await repository.get_project_by_slug(db, "default")
+    await db.execute(
+        """INSERT INTO tasks (id,title,status,project_id)
+           VALUES (2481,'Foreign dependency title',?,?)""",
+        (status, project["id"]),
+    )
+    await repository.add_task_dependency(db, task_id, 2481)
+    if state is not None:
+        await repository.record_delivery_discrepancy(
+            db, task_id=2481, state=state, reason="fixture delivery"
+        )
+    await db.commit()
+
+
+async def test_canary_accepts_verified_cross_project_dependency(
+    client, db, monkeypatch, production_canary
+):
+    target, _, _ = production_canary
+    await _foreign_dependency(db, target["task_id"], state=delivery_state.DELIVERED)
+    session = await admin.create_browser_session(db, target["owner_principal_id"])
+    client.cookies.set(brand.COOKIE_NAME, session)
+    origin = str(client.base_url).rstrip("/")
+    monkeypatch.setenv("HAIPLANE_HUB_URL", origin)
+    web = "/tasks/2462/epic-plan"
+    page = await client.get(web)
+    assert page.status_code == 200, page.text
+    assert "2481" in page.text
+    assert "Foreign dependency title" not in page.text
+    token = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+    assert token
+    api = await client.get("/api" + web)
+    assert api.status_code == 200, api.text
+    assert api.json()["snapshot"]["nodes"][0]["blocked_by"] == [2481]
+    assert api.json()["can_decide"]
+    signed = await client.post(
+        web,
+        data={
+            "action": "approve",
+            "version": api.json()["version"],
+            "csrf_token": token[1],
+        },
+        headers={"Origin": origin},
+    )
+    assert signed.status_code == 303, signed.text
+    assert (await epic_plan_canary.active(db)).version == api.json()["version"]
+    await repository.record_delivery_discrepancy(
+        db, task_id=2481, state=delivery_state.UNKNOWN, reason="fixture unverified"
+    )
+    await db.commit()
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+    ):
+        await epic_plan_canary.active(db)
+
+
+@pytest.mark.parametrize(
+    ("state", "status"),
+    [
+        (None, "completed"),
+        (delivery_state.UNKNOWN, "completed"),
+        (delivery_state.DELIVERED, "running"),
+    ],
+)
+async def test_canary_rejects_unverified_cross_project_dependency(
+    db, production_canary, state, status
+):
+    target, owner, _ = production_canary
+    clean = await epic_plan_canary.read(db, owner)
+    await _foreign_dependency(db, target["task_id"], state=state, status=status)
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+    ):
+        await epic_plan_canary.read(db, owner)
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+    ):
+        await epic_plan_canary.approve(db, clean.version, owner)
 
 
 async def test_dedicated_reviewer_required_before_the_owner_can_sign(

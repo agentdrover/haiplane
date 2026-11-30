@@ -101,7 +101,7 @@ async def _snapshot(
         technical_retries=0,
     )
     dispatch = epic_plan._dispatch_authority()
-    node = await epic_plan._node(db, row, int(project["id"]))
+    node = await epic_plan._node(db, row, int(project["id"]), canary=True)
     return PlanSnapshot(
         schema_version="3",
         epic_id=APPROVAL_TASK,
