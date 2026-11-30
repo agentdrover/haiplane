@@ -54,6 +54,10 @@ async def test_dedicated_reviewer_required_before_the_owner_can_sign(
     monkeypatch.delenv(setting, raising=False)
     blocker = "pilot_independent_reviewer_unavailable"
     assert await dispatch.preflight(db) == blocker
+    ordinary = await epic_plan.read_plan(db, epic_plan.EPIC_ID, identity)
+    assert ordinary.dispatch_blocker == blocker
+    with pytest.raises(epic_plan.PlanRefusal, match=blocker):
+        await epic_plan.approve(db, epic_plan.EPIC_ID, ordinary.version, identity)
     await _close_ordinary_routes(db)
     plan = await epic_plan_canary.read(db, identity)
     assert plan.dispatch_blocker == blocker

@@ -117,6 +117,9 @@ async def dispatch_if_managed(
         and not await epic_plan_canary.managed(db, task["id"])
     ):
         return None
+    if db.in_transaction:
+        # The worker must see a committed dispatch. Leave the caller's work alone.
+        return False
     route = configured_route()
     if route is None:
         await gates.note_review_blocker(

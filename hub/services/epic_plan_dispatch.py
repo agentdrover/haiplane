@@ -11,7 +11,7 @@ import aiosqlite
 
 from hub import config, repository as repo
 from hub.db import fetchall, write_transaction
-from hub.epic_plan_view import PlanDecision
+from hub.epic_plan_view import PlanDecision, PlanSnapshot
 from hub.services import (
     admin,
     chat_pair,
@@ -115,6 +115,24 @@ async def review_prerequisite(
     if acting is not None:
         excluded.add(int(acting["id"]))
     return await review_route_ready(db, project, excluded)
+
+
+async def subscription_review_blocker(
+    db: aiosqlite.Connection, snapshot: PlanSnapshot, owner: int | None
+) -> str:
+    from hub.services import epic_plan_gates
+
+    authority = snapshot.dispatch_authority
+    if authority is None or not subscription.is_subscription_source(
+        authority.budget_source_fingerprint
+    ):
+        return ""
+    project = await repo.get_project_by_slug(db, snapshot.project)
+    if project is None or not await review_prerequisite(
+        db, project, authority.issuer_principal_id, owner
+    ):
+        return epic_plan_gates.INDEPENDENT_REVIEWER_UNAVAILABLE.reason
+    return ""
 
 
 async def review_route_ready(
@@ -523,6 +541,8 @@ async def _follow_review(db: aiosqlite.Connection) -> None:
     from hub.services import epic_plan_gates as gates
     from hub.services import review_dispatch
 
+    if db.in_transaction:
+        return
     target = epic_plan_canary.configured_target()
     task_ids = epic_plan.LEAVES if target is None else {target.task_id}
     for task_id in sorted(task_ids):

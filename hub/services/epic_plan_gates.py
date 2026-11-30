@@ -417,7 +417,7 @@ async def _failed_unsent_local_dispatch(db, work, dispatch_id: int | None):
              AND NOT EXISTS (
                  SELECT 1 FROM machine_reviews m WHERE m.dispatch_id=d.id
                  AND m.task_id=d.task_id AND m.submission_generation=d.submission_generation
-                 AND m.principal_id=? AND m.reviewed_sha=?
+                 AND m.principal_id=? AND (m.reviewed_sha=? OR m.reviewed_sha='')
              )""",
         (
             dispatch_id,
@@ -602,13 +602,13 @@ async def attach_dispatch(
 async def subscription_dispatch_report(
     db: aiosqlite.Connection, dispatch_id: int
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Read only a subscription order's pinned report, with no legacy fallback."""
+    """Read this dispatch's result, including its own unpinned text fallback."""
     row = await _one(
         db,
         """SELECT m.* FROM epic_plan_work w LEFT JOIN machine_reviews m
            ON m.dispatch_id=w.review_dispatch_id AND m.principal_id=w.principal_id
            AND m.task_id=w.task_id AND m.submission_generation=w.generation
-           AND m.reviewed_sha=w.sha
+           AND (m.reviewed_sha=w.sha OR (m.reviewed_sha='' AND m.pin_verified=0))
            WHERE w.phase='review' AND w.review_dispatch_id=? AND w.authority_source GLOB ?
            ORDER BY m.id DESC LIMIT 1""",
         (dispatch_id, subscription.SOURCE_PREFIX + "*"),

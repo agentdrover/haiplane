@@ -47,7 +47,9 @@ async def _has_clean_report(db, task_id, dispatch_id, reviewer, *, superseded=Fa
         await db.execute("RELEASE review_receipt")
 
 
-@pytest.mark.parametrize("mode", ["unsent", "unrelated_report", "bound_report", "sent"])
+@pytest.mark.parametrize(
+    "mode", ["unsent", "unrelated_report", "bound_report", "text_report", "sent"]
+)
 @pytest.mark.parametrize("canary", [False, True])
 @pytest.mark.parametrize("rotate_reviewer", [False, True])
 async def test_failed_review_retries_only_before_any_external_send(
@@ -175,12 +177,17 @@ async def test_failed_review_retries_only_before_any_external_send(
         assert (
             await review_dispatch._dispatch_report(db, task_id, 1, dict(failed)) is None
         )
-    if mode == "bound_report":
+    if mode in {"bound_report", "text_report"}:
         await db.execute(
             """INSERT INTO machine_reviews (
                    task_id,submission_generation,principal_id,dispatch_id,reviewed_sha
                ) VALUES (?,1,?,?,?)""",
-            (task_id, first.grant.binding.principal_id, first_dispatch, HEAD),
+            (
+                task_id,
+                first.grant.binding.principal_id,
+                first_dispatch,
+                "" if mode == "text_report" else HEAD,
+            ),
         )
         await db.commit()
         failed = await repo.get_review_dispatch_for_generation(db, task_id, 1)
@@ -190,10 +197,26 @@ async def test_failed_review_retries_only_before_any_external_send(
         await _assert_transaction_rolls_back(
             db, db_dsn, task_id, monkeypatch, replaces_dispatch_id=first_dispatch
         )
+        async with _new_connection(db_dsn) as dirty:
+            await dirty.execute(
+                "UPDATE tasks SET title='Uncommitted fixture' WHERE id=?", (task_id,)
+            )
+            await dispatch._follow_review(dirty)
+            worker.assert_awaited_once()
+            assert dirty.in_transaction
+            await dirty.rollback()
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                review_dispatch.review_ci_gate,
+                "review_may_be_bought",
+                AsyncMock(return_value=False),
+            )
+            await dispatch._follow_review(db)
+            worker.assert_awaited_once()
     async with _new_connection(db_dsn) as restarted:
         await dispatch._follow_review(restarted)
         await dispatch._follow_review(restarted)
-    if send_started or mode == "bound_report":
+    if send_started or mode in {"bound_report", "text_report"}:
         worker.assert_awaited_once()
         return
     assert worker.await_count == 2

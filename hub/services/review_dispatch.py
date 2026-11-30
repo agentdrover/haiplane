@@ -3308,7 +3308,9 @@ async def _policy_and_novelty_allow(
         db, task, replaces_dispatch_id
     ):
         # A proven unsent subscription dispatch has no reading to deduplicate.
-        return True
+        return not db.in_transaction and await review_ci_gate.review_may_be_bought(
+            db, task, project
+        )
     return not await dispatch_refusal(db, task, project, force_profile, force_model)
 
 

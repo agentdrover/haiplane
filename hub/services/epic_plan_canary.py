@@ -154,18 +154,11 @@ def _runtime_blocker(target: CanaryTarget, snapshot: PlanSnapshot) -> str:
 async def _approval_blocker(
     db: aiosqlite.Connection, target: CanaryTarget, snapshot: PlanSnapshot
 ) -> str:
-    from hub.services import epic_plan_dispatch, epic_plan_gates
+    from hub.services.epic_plan_dispatch import subscription_review_blocker
 
     if blocker := _runtime_blocker(target, snapshot):
         return blocker
-    dispatch = snapshot.dispatch_authority
-    assert dispatch is not None  # Required by the runtime check.
-    project = await repo.get_project_by_slug(db, snapshot.project)
-    if project is None or not await epic_plan_dispatch.review_prerequisite(
-        db, project, dispatch.issuer_principal_id, target.owner_principal_id
-    ):
-        return epic_plan_gates.INDEPENDENT_REVIEWER_UNAVAILABLE.reason
-    return ""
+    return await subscription_review_blocker(db, snapshot, target.owner_principal_id)
 
 
 def _with_retry(snapshot: PlanSnapshot, retry: CanaryRetry | None) -> PlanSnapshot:

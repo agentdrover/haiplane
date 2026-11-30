@@ -334,6 +334,8 @@ def _decision(
 async def _dispatch_blocker(
     db: aiosqlite.Connection, current: PlanSnapshot, decision: PlanDecision | None
 ) -> str:
+    from hub.services.epic_plan_dispatch import preflight, subscription_review_blocker
+
     if current.dispatch_authority is None:
         from hub.services.epic_plan_authority import configured_source_fingerprint
 
@@ -343,9 +345,10 @@ async def _dispatch_blocker(
             else "pilot_spending_authority_unavailable"
         )
     if decision is None or decision.state != "active":
-        return "pilot_dispatch_signature_required"
-    from hub.services.epic_plan_dispatch import preflight
-
+        return (
+            await subscription_review_blocker(db, current, current.owner_principal_id)
+            or "pilot_dispatch_signature_required"
+        )
     return await preflight(db, owner_principal_id=decision.approved_principal_id)
 
 
@@ -413,6 +416,7 @@ async def approve(
 ) -> PlanDecision:
     from hub.services import epic_plan_canary
     from hub.services.epic_plan_admission import prepare_drafts, open_prepared_drafts
+    from hub.services.epic_plan_dispatch import subscription_review_blocker
 
     if epic_id == epic_plan_canary.APPROVAL_TASK:
         return await epic_plan_canary.approve(db, version, identity)
@@ -432,6 +436,8 @@ async def approve(
             return _decision(existing, current_version)
         if version != current_version:
             _refuse("plan_version_moved")
+        if blocker := await subscription_review_blocker(db, current, owner):
+            _refuse(blocker)
         at = _now()
         await db.execute(
             "UPDATE epic_plan_decisions SET terminal_state='stopped',terminal_principal_id=?,"
