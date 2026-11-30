@@ -1,12 +1,15 @@
 """Exercise an owner-signed canary on a project with ordinary dispatch closed."""
 
 import json
+import re
 from unittest.mock import AsyncMock
 
 import pytest
 
-from hub import repository
+from hub import brand, repository
 from hub.services import (
+    admin,
+    delivery_state,
     epic_plan,
     epic_plan_canary,
     epic_plan_cursor as cursor,
@@ -40,6 +43,190 @@ async def _close_ordinary_routes(db, *, review="dispatch"):
     await repository.update_project(db, project["id"], gate_policy=policy)
     await db.commit()
     return project["id"], policy
+
+
+async def _foreign_dependency(
+    db, task_id, *, state=None, status="completed", merged=False
+):
+    project = await repository.get_project_by_slug(db, "default")
+    await repository.update_project(
+        db,
+        project["id"],
+        repo="example/foreign",
+        default_branch="develop",
+        workspace_path="/fixture/foreign-missing",
+    )
+    await db.execute(
+        """INSERT INTO tasks (id,title,status,project_id,submission_sha)
+           VALUES (2481,'Foreign dependency title',?,?,?)""",
+        (status, project["id"], "e" * 40),
+    )
+    await repository.add_task_dependency(db, task_id, 2481)
+    if merged:
+        await repository.record_pipeline_merge(
+            db,
+            task_id=2481,
+            project_id=project["id"],
+            pr_number=123,
+            merge_sha="f" * 40,
+        )
+    if state is not None:
+        await repository.record_delivery_discrepancy(
+            db, task_id=2481, state=state, reason="fixture delivery"
+        )
+    await db.commit()
+    return project["id"]
+
+
+def _pin_foreign_delivery(monkeypatch, task_id, project_id, *, merge_sha="f" * 40):
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_CANARY_DELIVERY_PINS",
+        json.dumps(
+            {
+                "canary_task_id": task_id,
+                "dependencies": [
+                    {
+                        "task_id": 2481,
+                        "project_id": project_id,
+                        "repository": "example/foreign",
+                        "base": "develop",
+                        "merge_sha": merge_sha,
+                    }
+                ],
+            }
+        ),
+    )
+
+
+async def test_canary_accepts_verified_cross_project_dependency(
+    client, db, monkeypatch, production_canary
+):
+    target, _, _ = production_canary
+    project_id = await _foreign_dependency(db, target["task_id"], merged=True)
+    _pin_foreign_delivery(monkeypatch, target["task_id"], project_id)
+    session = await admin.create_browser_session(db, target["owner_principal_id"])
+    client.cookies.set(brand.COOKIE_NAME, session)
+    origin = str(client.base_url).rstrip("/")
+    monkeypatch.setenv("HAIPLANE_HUB_URL", origin)
+    web = "/tasks/2462/epic-plan"
+    page = await client.get(web)
+    assert page.status_code == 200, page.text
+    assert "2481" in page.text
+    assert "Foreign dependency title" not in page.text
+    token = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+    assert token
+    api = await client.get("/api" + web)
+    assert api.status_code == 200, api.text
+    assert api.json()["snapshot"]["nodes"][0]["blocked_by"] == [2481]
+    assert api.json()["can_decide"]
+    signed = await client.post(
+        web,
+        data={
+            "action": "approve",
+            "version": api.json()["version"],
+            "csrf_token": token[1],
+        },
+        headers={"Origin": origin},
+    )
+    assert signed.status_code == 303, signed.text
+    assert (await epic_plan_canary.active(db)).version == api.json()["version"]
+    order, reason = await dispatch.start_next(db)
+    assert order is not None, reason
+    [offer] = await executor_orders.deliver_orders(db, "k8", subscription_v2=True)
+    assert (offer["id"], offer["task_id"]) == (order, target["task_id"])
+    assert await dispatch.start_next(db) == (None, "canary_executor_already_reserved")
+    await db.execute("DELETE FROM pipeline_merges WHERE task_id=2481")
+    await db.commit()
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+    ):
+        await epic_plan_canary.active(db)
+    assert await executor_orders.deliver_orders(db, "k8", subscription_v2=True) == []
+
+
+@pytest.mark.parametrize("change", ["base", "into_canary_project"])
+async def test_cross_project_routing_change_blocks_signed_canary(
+    db, monkeypatch, production_canary, change
+):
+    target, owner, _ = production_canary
+    project_id = await _foreign_dependency(db, target["task_id"], merged=True)
+    _pin_foreign_delivery(monkeypatch, target["task_id"], project_id)
+    view = await epic_plan_canary.read(db, owner)
+    await epic_plan_canary.approve(db, view.version, owner)
+    order, reason = await dispatch.start_next(db)
+    assert order is not None, reason
+    if change == "base":
+        await repository.update_project(db, project_id, default_branch="main")
+    else:
+        project = await repository.get_project_by_slug(db, epic_plan.PROJECT)
+        await db.execute(
+            "UPDATE tasks SET project_id=? WHERE id=2481", (project["id"],)
+        )
+    await db.commit()
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+    ):
+        await epic_plan_canary.active(db)
+    assert await executor_orders.deliver_orders(db, "k8", subscription_v2=True) == []
+
+
+@pytest.mark.parametrize(
+    ("state", "status", "merged"),
+    [
+        (None, "completed", False),
+        (delivery_state.UNKNOWN, "completed", False),
+        (delivery_state.DELIVERED, "completed", False),
+        (delivery_state.DELIVERED, "running", True),
+    ],
+)
+async def test_canary_rejects_unverified_cross_project_dependency(
+    db, monkeypatch, production_canary, state, status, merged
+):
+    target, owner, _ = production_canary
+    clean = await epic_plan_canary.read(db, owner)
+    project_id = await _foreign_dependency(
+        db, target["task_id"], state=state, status=status, merged=merged
+    )
+    _pin_foreign_delivery(monkeypatch, target["task_id"], project_id)
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+    ):
+        await epic_plan_canary.read(db, owner)
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+    ):
+        await epic_plan_canary.approve(db, clean.version, owner)
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "wrong_merge", "moved_repo", "moved_base", "moved_project"]
+)
+async def test_cross_project_merge_requires_its_original_route_before_reading(
+    db, monkeypatch, production_canary, case
+):
+    target, owner, _ = production_canary
+    project_id = await _foreign_dependency(db, target["task_id"], merged=True)
+    if case != "missing":
+        _pin_foreign_delivery(
+            monkeypatch,
+            target["task_id"],
+            project_id,
+            merge_sha="d" * 40 if case == "wrong_merge" else "f" * 40,
+        )
+    if case == "moved_repo":
+        await repository.update_project(db, project_id, repo="example/other")
+    if case == "moved_base":
+        await repository.update_project(db, project_id, default_branch="main")
+    if case == "moved_project":
+        project = await repository.get_project_by_slug(db, epic_plan.PROJECT)
+        await db.execute(
+            "UPDATE tasks SET project_id=? WHERE id=2481", (project["id"],)
+        )
+    await db.commit()
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+    ):
+        await epic_plan_canary.read(db, owner)
 
 
 async def test_dedicated_reviewer_required_before_the_owner_can_sign(
