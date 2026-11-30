@@ -32,6 +32,8 @@ PROJECT: Literal["receipt-split-calculator"] = "receipt-split-calculator"
 GROUPS = frozenset({2374, 2375, 2376})
 LEAVES = frozenset({2377, 2378, 2379, 2380})
 INCLUDED = GROUPS | LEAVES | {EPIC_ID}
+CONTROL_LEAF_ID = 2468
+CONTROL_LEAF_PARENT_ID = 2376
 TERMS = PlanTerms(
     billing_mode="included_only",
     quota_action="wait_for_reset",
@@ -290,6 +292,25 @@ def _allowed_actions(
     return actions
 
 
+async def _product_nodes(
+    db: aiosqlite.Connection, rows: list[aiosqlite.Row], project_id: int
+) -> list[PlanNode]:
+    nodes = []
+    for row in rows:
+        if row["id"] == CONTROL_LEAF_ID:
+            # The control leaf is governed by the separate #2462 plan.
+            await _check_project(db, CONTROL_LEAF_ID, project_id)
+            if (
+                row["parent_id"] != CONTROL_LEAF_PARENT_ID
+                or row["task_type"] != "task"
+                or any(child["parent_id"] == CONTROL_LEAF_ID for child in rows)
+            ):
+                _refuse("plan_scope_changed")
+            continue
+        nodes.append(await _node(db, row, project_id))
+    return nodes
+
+
 async def snapshot(db: aiosqlite.Connection, epic_id: int) -> PlanSnapshot:
     if epic_id != EPIC_ID:
         _refuse("pilot_not_found", 404)
@@ -326,7 +347,7 @@ async def snapshot(db: aiosqlite.Connection, epic_id: int) -> PlanSnapshot:
         allowed_actions=_allowed_actions(project, dispatch),
         dispatch_authority=dispatch,
         exceptions=EXCEPTIONS,
-        nodes=[await _node(db, row, int(project["id"])) for row in rows],
+        nodes=await _product_nodes(db, rows, int(project["id"])),
     )
 
 
