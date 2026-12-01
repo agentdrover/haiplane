@@ -14,6 +14,7 @@ from hub.services import (
     epic_plan,
     epic_plan_canary,
     epic_plan_dispatch,
+    epic_plan_k8,
     executor_orders,
     project_policy,
 )
@@ -157,6 +158,8 @@ async def test_replacement_issues_once(client, db, replacement, monkeypatch):
         offer["quota_context"]["project_mapping"]
         == target["replacement"]["project_mapping"]
     )
+    ready = await epic_plan_k8.check_phase(db, "k8", landed[0], "before_redeem")
+    assert ready["status"] == "ready" and ready["context"] == offer["quota_context"]
     again = await attest(signed.version, k8_release_sha="f" * 40)
     assert again.json() == {
         "order_id": None,
