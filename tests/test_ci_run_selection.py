@@ -51,6 +51,7 @@ class Evidence:
         self.runs = [self.native, self.old]
         self.pr = {
             "state": "open",
+            "merge_commit_sha": "f" * 40,
             "head": {"ref": HEAD_REF, "sha": HEAD, "repo": {"full_name": REPO}},
             "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
         }
