@@ -58,6 +58,7 @@ from hub.db import (
 from hub.integrations.registry import plugins
 from hub.services.gate_pipeline import Step, capped_at_warn, policy, run_steps
 from hub.services import (
+    epic_plan_submission,
     accepted_delivery_retry,
     archive_guard,
     behavior_snapshot,
@@ -2691,6 +2692,9 @@ class SubmitContext:
     #: прочитана из базы (``ci_computed``), гейты читают её.
     dry_run: bool = False
     ci_computed: Any = None
+    submission_identity: config.TokenIdentity | None = None
+    signed_order: epic_plan_submission.BoundOrder | None = None
+    signed_ci_attempt: str = ""
 
     async def guard_transition(self, live: dict[str, Any]) -> None:
         await _require_ordinary_workflow(
@@ -3248,6 +3252,9 @@ async def _step_pin_submission_sha(state: SubmitContext) -> None:
     state.submission_sha, state.sha_reason = await resolve_branch_tip(
         state.db, state.task_id, state.task.get("branch") or ""
     )
+    if state.signed_order is not None:
+        await epic_plan_submission.prepare_ci(state)
+        return
     await expected_sha_gate.refuse_unless_head_is_expected(state)  # #1937
     # #1687: the CI report for this commit is checked against GitHub NOW, also a rerun nobody
     # reported, so the gates and the adoption inside the lock read a current standing. Never
@@ -3389,7 +3396,7 @@ async def _step_delivery_pr(state: SubmitContext) -> None:
         # on a branch. When THIS submission's diff (#583) shows changes, the hub opens the PR
         # itself, so CI runs in parallel with review. A refusal is a warning, never a failed
         # submission; the done gate is where a missing PR becomes a block.
-        if not state.discovered_pr and state.diff_paths:
+        if not state.discovered_pr and state.diff_paths and state.signed_order is None:
             state.discovered_pr, state.pr_ensure_note = await ensure_delivery_pr(
                 state.db, state.task, state.canonical, state.diff_paths
             )
@@ -3566,6 +3573,7 @@ async def submit_for_review(
     *,
     principal_id: int | None = None,
     before_submit_transition: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    submission_identity: config.TokenIdentity | None = None,
 ) -> TaskView:
     """Submit the current work of a pair task for client-driven review (#305).
 
@@ -3613,7 +3621,10 @@ async def submit_for_review(
         task=task,
         body=body,
         before_submit_transition=before_submit_transition,
+        submission_identity=submission_identity,
     )
+    if await epic_plan_submission.prepare(state):
+        return epic_plan_submission.replay(row_to_task(row), state.signed_order)
     await run_steps(state, SUBMIT_STEPS_BEFORE_SAME_SHA_CHECK)
 
     if state.same_sha_noop:
@@ -3688,6 +3699,8 @@ async def _same_sha_noop_response(state: SubmitContext) -> TaskView:
 
     async with write_transaction(db):
         await _require_ordinary_workflow(db, task_id, state.before_submit_transition)
+        if await epic_plan_submission.managed(db, task_id):
+            epic_plan_submission.refuse(epic_plan_submission.BINDING)
         await critic_orders.accept_in_transaction(
             db, state.task, observed=state.submission_sha, always=True
         )  # #1953
@@ -4054,6 +4067,27 @@ async def _store_submitted_prevention(state: SubmitContext) -> None:
     )
 
 
+async def _guard_submission_transition(state: SubmitContext) -> dict[str, Any]:
+    """Reread ownership and prior submission under the transition's write lock."""
+    db = state.db
+    live = dict(await repo.get_task(db, state.task_id) or state.task)
+    await ci_trust.recheck_in_transaction(
+        db, lambda: epic_plan_submission.recheck(state, live)
+    )
+    # #1953: приём облачной сдачи под тем же локом.
+    await critic_orders.accept_in_transaction(
+        db, state.task, observed=state.submission_sha, always=True
+    )
+    if (
+        state.submission_sha
+        and live.get("status") == "review"
+        and live.get("submission_sha") == state.submission_sha
+    ):
+        raise _SameShaRaced(live)  # #2057: тот же sha уже сдан под локом
+    await state.guard_transition(live)
+    return live
+
+
 async def _apply_submission(state: SubmitContext) -> TaskView:
     """Сам переход: запись статуса, пиннинг сдачи и всё, что за ними (#1067).
 
@@ -4086,20 +4120,7 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
     discovered_pr = state.discovered_pr
 
     async with write_transaction(db):
-        # #1953: приём облачной сдачи - единая функция, под локом
-        await critic_orders.accept_in_transaction(
-            db, task, observed=state.submission_sha, always=True
-        )
-        # #1783: «пустая ли пересдача» решали по снимку до лока; параллельная
-        # сдача и вердикт «на доработку» могли пройти между — решаем по базе.
-        live = dict(await repo.get_task(db, task_id) or task)
-        if (
-            submission_sha
-            and live.get("status") == "review"
-            and live.get("submission_sha") == submission_sha
-        ):
-            raise _SameShaRaced(live)  # #2057: тот же sha уже сдан под локом
-        await state.guard_transition(live)
+        live = await _guard_submission_transition(state)
         if (
             not body.finding_outcomes
             and resubmission_guard.empty_resubmission_of(live, submission_sha)
@@ -4151,6 +4172,8 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
         )
         await _store_submitted_prevention(state)
         generation = await repo.bump_submission_generation(db, task_id)
+        if state.signed_order is not None:
+            await epic_plan_submission.record(db, state.signed_order, submission_sha)
         # #758: the declared implementing model rides the submission the
         # same way the branch does — a report, not an observation, kept
         # auditable next to the pinned sha.
@@ -6496,7 +6519,10 @@ async def _task_with_current_ci(
     db: aiosqlite.Connection, task: dict[str, Any], kind: str
 ) -> dict[str, Any]:
     """A done report is gated on the CURRENT attempt's evidence (#1687)."""
-    return await prepare_ci_standing(db, task) if kind == "done" else task
+    if kind != "done":
+        return task
+    await epic_plan_submission.require_receipt_for_done(db, task)
+    return await prepare_ci_standing(db, task)
 
 
 async def add_update(

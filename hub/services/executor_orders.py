@@ -933,8 +933,8 @@ async def _issue(
     cursor = await db.execute(
         "INSERT INTO executor_orders (host, task_id, generation, executor_run_id, "
         "pair_code_id, code_ciphertext, order_text, expires_at, code_hash, "
-        "run_seconds, statement_generation, project_slug) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "run_seconds, statement_generation, project_slug, signed_subscription) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             host["name"],
             task_id,
@@ -951,6 +951,7 @@ async def _issue(
             int(task.get("statement_generation") or 0),
             # #2122: проект запуска фиксируется при выпуске и не пересчитывается.
             str(project["slug"]),
+            int(pilot_start is not None),
         ),
     )
     order_id = int(cursor.lastrowid or 0)

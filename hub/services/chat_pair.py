@@ -993,19 +993,13 @@ async def get_acting_agent(db: aiosqlite.Connection) -> dict[str, Any] | None:
 async def resolve_session(
     db: aiosqlite.Connection, token: str, *, dsn: str | None = None
 ) -> TokenIdentity | None:
-    """Identity behind a chat-pair bearer token, or ``None``.
-
-    Intake keeps ``role='human'`` as presentational naming of the issuer.
-    Implementer walks as ``role='agent'`` under the acting principal's name,
-    while ``principal_id`` stays the issuer so revoke and audit still land
-    on the human who issued the code (#980).
-    """
+    """Resolve the bearer. Implementers display the acting agent and audit the issuer (#980)."""
     if not token or not token.startswith(TOKEN_PREFIX):
         return None
     rows = await fetchall(
         db,
         "SELECT s.principal_id, s.acting_principal_id, s.kind, s.bound_task_id, "
-        "s.bound_generation, s.first_used_at, s.dispatch_id, s.code_id, "
+        "s.id AS session_id, s.bound_generation, s.first_used_at, s.dispatch_id, s.code_id, "
         "p.username AS issuer_username, p.status AS issuer_status "
         "FROM chat_pair_sessions s JOIN principals p ON p.id = s.principal_id "
         "WHERE s.token_hash = ? AND s.revoked_at IS NULL "
@@ -1047,6 +1041,9 @@ async def resolve_session(
             auth_source="chat_pair",
             chat_pair_kind="implementer",
             chat_pair_task_id=bound_id,
+            chat_pair_generation=row.get("bound_generation"),
+            chat_pair_code_id=row.get("code_id"),
+            chat_pair_session_id=row["session_id"],
         )
     if kind == "reviewer":
         # Walks as an agent under its issuer: no separate acting principal,

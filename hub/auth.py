@@ -647,6 +647,7 @@ def _with_auth_source(
         chat_pair_generation=identity.chat_pair_generation,
         chat_pair_dispatch_id=identity.chat_pair_dispatch_id,
         chat_pair_code_id=identity.chat_pair_code_id,
+        chat_pair_session_id=identity.chat_pair_session_id,
         scopes=identity.scopes,
         scopes_damaged=identity.scopes_damaged,
     )
@@ -771,6 +772,7 @@ def _stamped(identity: TokenIdentity, transport: str) -> TokenIdentity:
         chat_pair_generation=identity.chat_pair_generation,
         chat_pair_dispatch_id=identity.chat_pair_dispatch_id,
         chat_pair_code_id=identity.chat_pair_code_id,
+        chat_pair_session_id=identity.chat_pair_session_id,
         scopes=identity.scopes,
         scopes_damaged=identity.scopes_damaged,
         transport=transport,
