@@ -160,7 +160,7 @@ async def _current_grant(db, host, order_id):
         or order["generation"] != context.binding.generation
     ):
         raise _refused(409, "pilot_subscription_binding_changed")
-    return work, order, grant, context
+    return work, order, grant, context, current
 
 
 def _reply(
@@ -191,7 +191,7 @@ def _reply(
 async def check_phase(
     db: aiosqlite.Connection, host: str, order_id: int, phase: Phase
 ) -> dict:
-    work, order, grant, context = await _current_grant(db, host, order_id)
+    work, order, grant, context, _ = await _current_grant(db, host, order_id)
     if await quota.waiting(db, grant.binding):
         return _reply(context, grant, phase, ready=False, reason="quota_exhausted")
     if phase == "before_exec" and await _awaiting_effect_reconciliation(db, work["id"]):
@@ -319,7 +319,7 @@ async def authorize(
     db: aiosqlite.Connection, host: str, order_id: int, use: Use
 ) -> dict:
     async with write_transaction(db):
-        work, order, grant, context = await _current_grant(db, host, order_id)
+        work, order, grant, context, decision = await _current_grant(db, host, order_id)
         if (
             order["state"] != orders.STATE_REDEEMED
             or use.context != context
@@ -327,6 +327,8 @@ async def authorize(
             or use.terms_fingerprint != grant.subscription_terms_fingerprint
         ):
             raise _refused(409, "subscription_effect_binding_changed")
+        if decision.snapshot.canary_successor and use.action == "resume":
+            raise _refused(409, "subscription_effect_not_available")
         if use.action in ("exec", "resume") and await quota.waiting(db, grant.binding):
             raise _refused(409, quota.WAITING)
         recorded = await _record_effect(db, work["id"], use)

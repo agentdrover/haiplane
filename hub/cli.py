@@ -139,6 +139,13 @@ def _print_http_error(code: int, body_text: str) -> None:
         _print_ci_before_submit_refusal(code, detail)
         return
 
+    if isinstance(detail, dict) and detail.get("reason") == "active_canary_predecessor":
+        print(
+            f"HTTP {code}: {detail.get('message', body_text)} {detail.get('hint', '')}",
+            file=sys.stderr,
+        )
+        return
+
     print(f"HTTP {code}: {body_text}", file=sys.stderr)
 
 
@@ -2586,7 +2593,7 @@ def build_parser() -> argparse.ArgumentParser:
     epic_plan_cli.add_parser(
         sub,
         _api,
-        description="Inspect signed scope and k8 attestation terms, including a replacement control order.",
+        description="Inspect signed scope and k8 attestation for a control order or a separate signed verification.",
     )
     cli_projects.add_parser(
         sub,
