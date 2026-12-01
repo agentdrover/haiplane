@@ -130,22 +130,35 @@ def attest(args: argparse.Namespace) -> dict:
             raise ValueError("untrusted managed apply lock")
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         observed = mapping(args.generation, args.projects_sha256, uid)
+        expected_release = getattr(args, "k8_release_sha", None)
+        installed_release = None
+        if expected_release is not None:
+            manifest_sha = GENERATION.parent / "gen" / observed["generation"] / "sha"
+            installed_release = (
+                read_regular(manifest_sha, 128, uid).decode("ascii").strip()
+            )
+            if installed_release != expected_release:
+                raise ValueError("the managed k8 release SHA differs")
         if args.check_only:
-            return observed
+            return (
+                {**observed, "k8_release_sha": installed_release}
+                if installed_release is not None
+                else observed
+            )
         key = read_regular(KEY, 512, 0).decode("ascii").strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
             raise ValueError("invalid slot runner credential format")
         deadline = hub_time(key) + LEASE_SECONDS
         guard_until = time.monotonic() + LEASE_SECONDS + ERROR_HOLD_MARGIN_SECONDS
+        receipt = {
+            "plan_version": args.plan_version,
+            "mapping": observed,
+            "held_until": deadline,
+        }
+        if installed_release is not None:
+            receipt["k8_release_sha"] = installed_release
         try:
-            return post(
-                {
-                    "plan_version": args.plan_version,
-                    "mapping": observed,
-                    "held_until": deadline,
-                },
-                key,
-            )
+            return post(receipt, key)
         except (OSError, ValueError, http.client.HTTPException):
             # A lost response cannot tell whether the reservation still has a live request.
             time.sleep(max(0, guard_until - time.monotonic()))
@@ -158,6 +171,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--generation", required=True)
     parser.add_argument("--projects-sha256", required=True)
+    parser.add_argument("--k8-release-sha")
     parser.add_argument("--plan-version")
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
@@ -165,6 +179,10 @@ def main() -> int:
         parser.error("invalid managed generation")
     if not re.fullmatch(r"[0-9a-f]{64}", args.projects_sha256):
         parser.error("invalid projects.conf SHA-256")
+    if args.k8_release_sha is not None and not re.fullmatch(
+        r"[0-9a-f]{40}", args.k8_release_sha
+    ):
+        parser.error("invalid managed k8 release SHA")
     if not args.check_only and not re.fullmatch(
         r"[0-9a-f]{64}", args.plan_version or ""
     ):

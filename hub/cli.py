@@ -2583,7 +2583,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_answer.add_argument("--note", default="", help="Context or what to do next")
     p_answer.set_defaults(func=cmd_answer_outcome)
 
-    epic_plan_cli.add_parser(sub, _api)
+    epic_plan_cli.add_parser(
+        sub,
+        _api,
+        description="Inspect signed scope and k8 attestation terms, including a replacement control order.",
+    )
     cli_projects.add_parser(
         sub,
         list_projects=cmd_projects_list,

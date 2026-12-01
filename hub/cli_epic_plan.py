@@ -4,7 +4,7 @@ import json
 from typing import Any
 
 
-def add_parser(sub: Any, api: Any) -> None:
+def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
     def run(args: Any) -> int:
         path = f"/api/tasks/{args.epic_id}/epic-plan"
         match args.action:
@@ -24,6 +24,7 @@ def add_parser(sub: Any, api: Any) -> None:
     plan = sub.add_parser(
         "epic-plan",
         help="Read a pilot plan or verification run (#2462), or sign a pilot plan version",
+        description=description,
     )
     actions = plan.add_subparsers(dest="action", required=True)
     for name in ("show", "approve", "stopped", "revoked"):

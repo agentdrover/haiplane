@@ -79,6 +79,23 @@ class CanaryRetry(BaseModel):
     )
 
 
+class CanaryPredecessorOrder(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    order_id: int = Field(gt=0)
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CanaryReplacement(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    previous_task_id: int = Field(gt=0)
+    previous_starting_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    previous_orders: tuple[CanaryPredecessorOrder, CanaryPredecessorOrder]
+    project_mapping: CanaryProjectMapping
+    k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class PlanSnapshot(BaseModel):
     schema_version: Literal["1", "2", "3"] = "1"
     epic_id: int
@@ -93,6 +110,9 @@ class PlanSnapshot(BaseModel):
     exceptions: list[str]
     dispatch_authority: PlanDispatchAuthority | None = None
     canary_retry: CanaryRetry | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    canary_replacement: CanaryReplacement | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     nodes: list[PlanNode]
@@ -119,6 +139,9 @@ class CanaryTarget(BaseModel):
     branch: str = Field(pattern=r"^task-[0-9]+/[a-z0-9][a-z0-9-]{0,80}$")
     starting_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     hub_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    replacement: CanaryReplacement | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class PlanView(BaseModel):

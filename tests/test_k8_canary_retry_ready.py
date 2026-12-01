@@ -68,6 +68,17 @@ def test_probe_refuses_stale_or_ambiguous_binding(local, reason):
         local.attest(local.args)
 
 
+def test_replacement_receipt_reads_the_managed_release_under_the_lock(local):
+    local.args.k8_release_sha = "d" * 40
+    release = local.generation.parent / "gen" / GENERATION / "sha"
+    release.parent.mkdir(parents=True)
+    release.write_text("e" * 40 + "\n")
+    with pytest.raises(ValueError, match="managed k8 release SHA differs"):
+        local.attest(local.args)
+    release.write_text(local.args.k8_release_sha + "\n")
+    assert local.attest(local.args)["k8_release_sha"] == local.args.k8_release_sha
+
+
 def test_uncertain_receipt_holds_the_lock_through_its_deadline(local, monkeypatch):
     local.args.check_only = False
     read_regular = local.bindings["read_regular"]
