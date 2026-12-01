@@ -211,7 +211,8 @@ async def canary_predecessor_refusal(
 ) -> str:
     """Prove that the two signed orders cannot be spent before a replacement."""
     first, last = replacement.previous_orders
-    rows = await db.execute_fetchall(
+    rows = await fetchall(
+        db,
         """
         WITH expected(attempt, order_id, plan_version) AS (
             VALUES (1, :first_order_id, :first_version), (2, :last_order_id, :last_version)
