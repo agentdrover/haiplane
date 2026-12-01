@@ -109,12 +109,13 @@ async def _work(db: aiosqlite.Connection, order_id: int) -> Any:
 
 
 def _context(work: Any, snapshot: PlanSnapshot | None = None) -> Context:
-    retry = snapshot.canary_retry if snapshot else None
     return Context(
         order_id=work["executor_order_id"],
         binding=spend.binding_of(work),
         authority_ref=work["authority_ref"],
-        project_mapping=retry.project_mapping if retry else None,
+        project_mapping=epic_plan_canary.project_mapping(snapshot)
+        if snapshot
+        else None,
     )
 
 
@@ -126,13 +127,12 @@ async def delivery_fields(
         return {}
     if not subscription_v2:
         return None
-    snapshot = None
-    if work["attempt"] == 2:
-        decision = await epic_plan._decision_row(
-            db, epic_plan_canary.APPROVAL_TASK, work["plan_version"]
-        )
-        if decision is not None:
-            snapshot = PlanSnapshot.model_validate_json(decision["snapshot"])
+    decision = await epic_plan._decision_row(
+        db, epic_plan_canary.APPROVAL_TASK, work["plan_version"]
+    )
+    snapshot = (
+        PlanSnapshot.model_validate_json(decision["snapshot"]) if decision else None
+    )
     return {
         "quota_required": True,
         "quota_context": _context(work, snapshot).model_dump(),

@@ -8,7 +8,7 @@ from typing import Any
 import aiosqlite
 
 from hub.db import fetchall, write_transaction
-from hub.epic_plan_view import PlanDecision
+from hub.epic_plan_view import CanaryReplacement, PlanDecision
 from hub.services import epic_plan_authority as authority
 from hub.services import epic_plan_subscription as subscription
 
@@ -201,6 +201,98 @@ async def pre_redeem_project_refusal(db: aiosqlite.Connection, work: Any) -> boo
         (work["id"],),
     )
     return bool(rows) and await executor_failure_reconciled(db, work)
+
+
+async def canary_predecessor_refusal(
+    db: aiosqlite.Connection,
+    approval_task_id: int,
+    owner_id: int,
+    replacement: CanaryReplacement,
+) -> str:
+    """Prove that the two signed orders cannot be spent before a replacement."""
+    first, last = replacement.previous_orders
+    rows = await fetchall(
+        db,
+        """
+        WITH expected(attempt, order_id, plan_version) AS (
+            VALUES (1, :first_order_id, :first_version), (2, :last_order_id, :last_version)
+        ), unused_orders AS (
+            SELECT e.order_id
+            FROM expected AS e
+            JOIN epic_plan_work AS w ON w.executor_order_id = e.order_id
+            JOIN executor_orders AS o ON o.id = e.order_id
+            JOIN executor_runs AS r ON r.id = o.executor_run_id
+            JOIN epic_plan_decisions AS d ON d.epic_id = :approval_task_id AND d.version = e.plan_version
+            WHERE w.task_id = :task_id AND w.phase = 'executor' AND w.generation = 1
+              AND w.attempt = e.attempt AND w.plan_version = e.plan_version AND w.sha = :starting_sha
+              AND w.host = 'k8' AND w.ceiling_cents = 0 AND w.charged_cents IS NULL
+              AND w.authority_source LIKE 'included-v1:%'
+              AND o.host = w.host AND o.task_id = w.task_id AND o.generation = w.generation
+              AND r.task_id = o.task_id AND r.submission_generation = o.generation
+              AND r.slot = o.host AND r.channel = 'slot'
+              AND o.state = 'closed' AND o.closed_at IS NOT NULL AND o.pair_code_id IS NOT NULL
+              AND o.first_redeemed_at IS NULL AND o.redeemed_at IS NULL AND o.session_id IS NULL
+              AND o.retry_until IS NULL AND o.redeem_rotations = 0
+              AND COALESCE(o.report_sha, '') = '' AND COALESCE(o.report_branch, '') = ''
+              AND julianday(o.expires_at) <= julianday('now')
+              AND (
+                  (e.attempt = 1 AND o.close_reason = 'redeem_failed'
+                   AND o.ack_result = 'redeem_failed' AND r.outcome = 'aborted')
+                  OR
+                  (e.attempt = 2 AND o.close_reason = 'expired' AND r.outcome = 'expired'
+                   AND julianday(o.closed_at) >= julianday(o.expires_at))
+              )
+              AND d.approved_principal_id = :owner_id
+              AND json_type(d.snapshot, '$.canary_replacement') IS NULL
+              AND json_extract(d.snapshot, '$.terms.billing_mode') = 'included_only'
+              AND json_extract(d.snapshot, '$.terms.total_cents') = 0
+              AND json_array_length(d.snapshot, '$.nodes') = 1
+              AND json_extract(d.snapshot, '$.nodes[0].task_id') = :task_id
+              AND NOT EXISTS (SELECT 1 FROM epic_plan_k8_effects AS f WHERE f.work_id = w.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM chat_pair_sessions AS s
+                  WHERE s.code_id = o.pair_code_id OR s.executor_run_id = o.executor_run_id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM chat_pair_codes AS c
+                  WHERE (c.id = o.pair_code_id OR c.executor_run_id = o.executor_run_id)
+                    AND (c.redeemed_at IS NOT NULL OR julianday(c.expires_at) IS NULL
+                         OR julianday(c.expires_at) > julianday('now'))
+              )
+        ), latest AS (
+            SELECT version, terminal_state, expires_at
+            FROM epic_plan_decisions WHERE epic_id = :approval_task_id AND version = :last_version
+        )
+        SELECT
+            (SELECT COUNT(*) FROM unused_orders) = 2
+            AND (SELECT COUNT(*) FROM executor_orders WHERE task_id = :task_id) = 2
+            AND (SELECT COUNT(*) FROM executor_runs WHERE task_id = :task_id) = 2
+            AND (SELECT COUNT(*) FROM epic_plan_work WHERE task_id = :task_id) = 2
+            AND NOT EXISTS (SELECT 1 FROM review_dispatches WHERE task_id = :task_id)
+            AND EXISTS (
+                SELECT 1 FROM tasks WHERE id = :task_id AND status = 'open'
+                  AND COALESCE(submission_generation, 0) = 0
+            ) AS previous_orders_unused,
+            EXISTS (
+                SELECT 1 FROM latest WHERE version = :last_version
+                  AND (terminal_state IN ('revoked', 'stopped') OR julianday(expires_at) <= julianday('now'))
+            ) AS previous_authority_terminal;
+        """,
+        {
+            "approval_task_id": approval_task_id,
+            "task_id": replacement.previous_task_id,
+            "owner_id": owner_id,
+            "first_order_id": first.order_id,
+            "last_order_id": last.order_id,
+            "first_version": first.version,
+            "last_version": last.version,
+            "starting_sha": replacement.previous_starting_sha,
+        },
+    )
+    unused, terminal = rows[0]
+    if not unused:
+        return "canary_predecessor_effect_unverified"
+    return "" if terminal else "canary_predecessor_signature_active"
 
 
 async def settle(db: aiosqlite.Connection, row: Any) -> None:
