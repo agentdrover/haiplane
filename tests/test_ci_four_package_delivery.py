@@ -140,12 +140,17 @@ async def test_proves_split_four_package_pr():
 PACKAGE = "k8 full suite (slot 0/4)"
 
 
-@pytest.mark.parametrize("actually_reexecuted", [False, True])
+@pytest.mark.parametrize(
+    "later_execution, stale_copy",
+    [(False, False), (True, False), (True, True), (True, "inconsistent")],
+)
 def test_does_not_replace_an_intermediate_failure_with_an_older_success(
-    actually_reexecuted,
+    later_execution,
+    stale_copy,
 ):
     evidence = Evidence()
-    run = evidence.data["runs"]["workflow_runs"][0] | {"run_attempt": 3}
+    latest_number = 4 if stale_copy else 3
+    run = evidence.data["runs"]["workflow_runs"][0] | {"run_attempt": latest_number}
     original = evidence.job(1, PACKAGE)
     inherited = evidence.job(2, PACKAGE)
     failed = deepcopy(inherited)
@@ -159,29 +164,39 @@ def test_does_not_replace_an_intermediate_failure_with_an_older_success(
         "2026-12-01T19:10:30Z",
         "2026-12-01T19:11:00Z",
     )
-    latest = inherited | {"id": inherited["id"] + 100_000, "run_attempt": 3}
-    if actually_reexecuted:
+    rows = [original, failed]
+    if stale_copy:
+        stale = inherited | {"id": inherited["id"] + 1, "run_attempt": 3}
+        if stale_copy == "inconsistent":
+            stale["runner_id"] += 1
+        rows.append(stale)
+    latest = inherited | {"id": inherited["id"] + 100_000, "run_attempt": latest_number}
+    if later_execution:
         latest.update(
-            runner_id=993, runner_name=f"hi-ci-{evidence.run_id}-3-{latest['id']}"
+            runner_id=993,
+            runner_name=f"hi-ci-{evidence.run_id}-{latest_number}-{latest['id']}",
         )
-        latest["labels"] = [f"k8-home-infra-tests-{evidence.run_id}-3-launcher-0"]
+        latest["labels"] = [
+            f"k8-home-infra-tests-{evidence.run_id}-{latest_number}-launcher-0"
+        ]
         latest["started_at"], latest["completed_at"] = (
             "2026-12-01T19:20:30Z",
             "2026-12-01T19:21:00Z",
         )
+    rows.append(latest)
     checks = {
         row["id"]: evidence.check(original)
         | {
             field: row[field]
             for field in ("id", "status", "conclusion", "started_at", "completed_at")
         }
-        for row in (original, failed, latest)
+        for row in rows
     }
-    attempts = [{PACKAGE: row} for row in (original, failed, latest)]
-    if actually_reexecuted:
+    attempts = [{PACKAGE: row} for row in rows]
+    if later_execution and stale_copy != "inconsistent":
         assert (
             four_package._package_origin(run, attempts, checks, PACKAGE, "launcher-0")
-            == 3
+            == latest_number
         )
     else:
         with pytest.raises(selection.Unverified, match="execution"):

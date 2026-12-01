@@ -199,21 +199,20 @@ def _last_execution(
     name: str,
     suffix: str,
 ) -> tuple[int, ci.Facts]:
-    latest = None
+    executions = []
     for number, jobs in enumerate(attempts, start=1):
         job = jobs[name]
         if _ran_natively(run, job, number, suffix):
             _check_job(run, job, checks)
-            latest = number, job
+            executions.append((number, job))
         elif not _inactive(job, {"skipped", "cancelled"}):
-            if latest is None or not _same_execution(latest[1], job):
-                raise ci.Unverified(
-                    f"{name} contradicts its most recent physical execution"
-                )
+            # A stale copy can identify a previous execution, but cannot supersede one.
+            if not any(_same_execution(source, job) for _, source in executions):
+                raise ci.Unverified(f"{name} contradicts its known physical executions")
             _check_job(run, job, checks)
-    if latest is None or not _same_execution(latest[1], attempts[-1][name]):
+    if not executions or not _same_execution(executions[-1][1], attempts[-1][name]):
         raise ci.Unverified(f"most recent physical execution of {name} is not proved")
-    return latest
+    return executions[-1]
 
 
 def _package_origin(
