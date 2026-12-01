@@ -211,9 +211,6 @@ def _physical_jobs(
     for name, suffix in PACKAGES.items():
         number = _package_origin(run, attempts, checks, name, suffix)
         physical.setdefault(number, []).append(attempts[number - 1][name])
-    collector_start, _ = _job_window(collector)
-    if any(_job_window(job)[1] > collector_start for job in physical[latest][1:]):
-        raise ci.Unverified("native package did not finish before its collector")
     return physical
 
 
@@ -386,6 +383,7 @@ async def _prove_events(
     run: ci.Facts,
     artifacts: list[ci.Facts],
     job_history: list[dict[str, ci.Facts]],
+    physical: dict[int, list[ci.Facts]],
     windows: dict[int, tuple[datetime, datetime]],
     checks: list[ci.Facts],
     expected: ci.Facts,
@@ -396,9 +394,14 @@ async def _prove_events(
         collector = job_history[attempt - 1].get(ci.K8_COLLECTOR)
         if collector is None:
             raise ci.Unverified("the PR event artifact has no collector job")
-        _artifact_time(
-            artifact, _event_collector(collector, run, attempt, check_by_id), window
-        )
+        collector_window = _event_collector(collector, run, attempt, check_by_id)
+        if any(
+            _job_window(job)[1] > collector_window[0]
+            for job in physical[attempt]
+            if job["id"] != collector["id"]
+        ):
+            raise ci.Unverified("native package did not finish before its collector")
+        _artifact_time(artifact, collector_window, window)
         proof = _read_event(await get_archive(artifact["id"]), artifact)
         actual = {**proof}
         action = actual.pop("action", None)
@@ -476,6 +479,7 @@ async def prove(
         run,
         artifacts,
         history,
+        physical,
         _attempt_windows(run, numbers, rows, physical),
         checks,
         {

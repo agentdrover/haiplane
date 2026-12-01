@@ -187,6 +187,19 @@ async def test_first_attempt_requires_readable_merge_ref(merge):
 
 
 @pytest.mark.asyncio
+async def test_first_attempt_requires_valid_workflow_blob_from_merge():
+    evidence = Evidence()
+    evidence.first_attempt_only()
+    legacy = {"sha": next(iter(selection.WORKFLOW_BLOBS))}
+    evidence.data["head_workflow"] = evidence.data["base_workflow"] = legacy
+    evidence.data["merge_workflow"] = {"sha": "invalid"}
+    result = await evidence.probe()
+    assert result.outcome == CIProbeOutcome.unavailable
+    assert "PR workflow version is unreadable" in result.details
+    assert not evidence.archive_reads
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
     [
@@ -216,6 +229,7 @@ async def test_first_attempt_requires_readable_merge_ref(merge):
         "artifact_duplicate",
         "invalid_time",
         "late_source",
+        "source_overlaps_collector",
         "attempt_overlap",
         "missing_event_step",
         "script",
@@ -300,6 +314,11 @@ async def test_refuses_unproved_four_package_pr(change):
                 job["completed_at"] = evidence.check(job)["completed_at"] = (
                     "2026-12-01T19:13:59Z"
                 )
+        case "source_overlaps_collector":
+            for job in (original, current):
+                job["completed_at"] = evidence.check(job)["completed_at"] = (
+                    "2026-12-01T18:58:00Z"
+                )
         case "attempt_overlap":
             evidence.data["attempt1"]["updated_at"] = "2026-12-01T19:13:00Z"
         case "missing_event_step":
@@ -336,6 +355,7 @@ async def test_refuses_unproved_four_package_pr(change):
         "artifact_time": "not uploaded during",
         "invalid_time": "invalid GitHub execution timestamp",
         "late_source": "outside their workflow attempt",
+        "source_overlaps_collector": "did not finish before its collector",
         "attempt_overlap": "outside their workflow attempt",
         "missing_event_step": "not uploaded by",
         "artifact_duplicate": "exactly one GitHub PR event",

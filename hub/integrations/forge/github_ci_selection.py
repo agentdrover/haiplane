@@ -805,7 +805,10 @@ async def _first_four_package_pr(
         )
     )
     if not all(
-        isinstance(item, dict) and isinstance(item.get("sha"), str) for item in versions
+        isinstance(item, dict)
+        and isinstance(item.get("sha"), str)
+        and SHA.fullmatch(item["sha"])
+        for item in versions
     ):
         raise Unverified("PR workflow version is unreadable")
     if any(item["sha"] in FOUR_PACKAGE_SUITE_BLOBS for item in versions):
