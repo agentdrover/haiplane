@@ -29,18 +29,22 @@ from hub.services import (
     verdict_owner,
 )
 
-VERDICT_OUTSIDE_SCOPE = "pilot_verdict_outside_scope"
-VERDICT_OUTSIDE_SCOPE_REASON = (
-    "Задача вне четырёх листов пилота #2373. Вердикт остаётся за человеком."
-)
+VERDICT_NOT_DELEGATED = "pilot_verdict_not_delegated"
 
 
-async def verdict_outside_scope(
+async def verdict_scope_refusal(
     db: aiosqlite.Connection, task_id: int, project: Any
-) -> bool:
+) -> tuple[str, str] | None:
     if project is None or project["slug"] != epic_plan.PROJECT:
-        return False
-    return task_id not in epic_plan.LEAVES or not await managed(db, task_id)
+        return None
+    if task_id in epic_plan.LEAVES and await managed(db, task_id):
+        return None
+    if await epic_plan_canary.managed(db, task_id):
+        return VERDICT_NOT_DELEGATED, "Вердикт контрольного плана остаётся за владельцем."
+    return (
+        "pilot_verdict_outside_scope",
+        "Задача вне четырёх листов пилота #2373. Вердикт остаётся за человеком.",
+    )
 
 
 async def _one(db: aiosqlite.Connection, query: str, values: tuple) -> Any:
@@ -699,7 +703,7 @@ async def approval_refusal(
             not project_policy.verdict_is_delegated(policy)
             or "delegate_clean_r0_r2_verdict" not in decision.snapshot.allowed_actions
         ):
-            return "pilot_verdict_not_delegated"
+            return VERDICT_NOT_DELEGATED
     return ""
 
 

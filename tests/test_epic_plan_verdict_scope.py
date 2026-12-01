@@ -4,12 +4,14 @@ import pytest
 from fastapi import HTTPException
 
 from hub import config, repository as repo
+from hub.epic_plan_view import CanaryTarget
 from hub.models import TaskReviewVerdict
 from hub.services import epic_plan, epic_plan_gates, lifecycle, verdict_route
 from tests.test_auto_verdict import _events, _post_review, _submitted_task
 from tests.test_epic_plan_approval import PLAN, pilot as pilot
 from tests.test_epic_plan_dispatch import HEAD, _put_submission
 from tests.test_epic_plan_dispatch import keys as keys, prepared as prepared
+from tests.test_verdict_route import _steward_on
 
 
 async def test_outside_pilot_verdict_stays_human(client, db, monkeypatch):
@@ -54,6 +56,36 @@ async def test_device_acceptance_verdict_write_requires_human(db, pilot, steward
     state.human_caller = True
     state.applied_by_steward = False
     await lifecycle._vstep_pilot_approval(state)
+
+
+async def test_steward_preview_outside_scope_stays_human_when_autopilot_off(
+    client, db, monkeypatch
+):
+    _steward_on(monkeypatch, "act")
+    monkeypatch.setattr(config, "AUTO_APPROVE_MAX_CLASS", "off")
+    task_id = await _submitted_task(
+        client, db, epic_plan.PROJECT, {"verdict": "steward"}
+    )
+    route = await verdict_route.verdict_route(db, task_id)
+    assert route.decider == verdict_route.DECIDER_HUMAN
+    assert route.code == "pilot_verdict_outside_scope"
+
+
+async def test_control_plan_keeps_its_own_human_verdict(db, pilot, monkeypatch):
+    _, actors = pilot
+    principal_id, _ = actors["plan-owner"]
+    target = CanaryTarget(
+        task_id=2468,
+        owner_principal_id=principal_id,
+        repository="example/calculator",
+        branch="task-2468/control",
+        starting_sha=HEAD,
+        hub_release_sha="a" * 40,
+    )
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET", target.model_dump_json())
+    project = await repo.get_project_by_slug(db, epic_plan.PROJECT)
+    refusal = await epic_plan_gates.verdict_scope_refusal(db, 2468, project)
+    assert refusal and refusal[0] == "pilot_verdict_not_delegated"
 
 
 async def test_signed_pilot_verdict_keeps_existing_gates(

@@ -374,11 +374,8 @@ async def _scope_stage(
 
     if not verdict_is_delegated(policy):
         return _refuse_with(CODE_NOT_DELEGATED, "вердикт проекта не делегирован")
-    if await epic_plan_gates.verdict_outside_scope(db, task_id, project):
-        return _refuse_with(
-            epic_plan_gates.VERDICT_OUTSIDE_SCOPE,
-            epic_plan_gates.VERDICT_OUTSIDE_SCOPE_REASON,
-        )
+    if refusal := await epic_plan_gates.verdict_scope_refusal(db, task_id, project):
+        return _refuse_with(*refusal)
     # #1602: замок #743 пропускает на default verdict=steward, а steward стоит
     # в том же перечне делегатов, что и auto. Без этой проверки автопилот
     # одобрял бы чистые сдачи хаба без судьи и советника. Вердикт на default
