@@ -5,11 +5,13 @@ import hashlib
 import io
 import json
 import zipfile
+from copy import deepcopy
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from hub.integrations.forge import github_ci_four_packages as four_package
 from hub.integrations.forge import github_ci_selection as selection
 from hub.integrations.forge.github import GitHubForge
 from hub.integrations.protocols import CIProbeOutcome
@@ -138,6 +140,54 @@ async def test_proves_split_four_package_pr():
 PACKAGE = "k8 full suite (slot 0/4)"
 
 
+@pytest.mark.parametrize("actually_reexecuted", [False, True])
+def test_does_not_replace_an_intermediate_failure_with_an_older_success(
+    actually_reexecuted,
+):
+    evidence = Evidence()
+    run = evidence.data["runs"]["workflow_runs"][0] | {"run_attempt": 3}
+    original = evidence.job(1, PACKAGE)
+    inherited = evidence.job(2, PACKAGE)
+    failed = deepcopy(inherited)
+    failed.update(
+        conclusion="failure",
+        runner_id=991,
+        runner_name=f"hi-ci-{evidence.run_id}-2-{failed['id']}",
+    )
+    failed["labels"] = [f"k8-home-infra-tests-{evidence.run_id}-2-launcher-0"]
+    failed["started_at"], failed["completed_at"] = (
+        "2026-12-01T19:10:30Z",
+        "2026-12-01T19:11:00Z",
+    )
+    latest = inherited | {"id": inherited["id"] + 100_000, "run_attempt": 3}
+    if actually_reexecuted:
+        latest.update(
+            runner_id=993, runner_name=f"hi-ci-{evidence.run_id}-3-{latest['id']}"
+        )
+        latest["labels"] = [f"k8-home-infra-tests-{evidence.run_id}-3-launcher-0"]
+        latest["started_at"], latest["completed_at"] = (
+            "2026-12-01T19:20:30Z",
+            "2026-12-01T19:21:00Z",
+        )
+    checks = {
+        row["id"]: evidence.check(original)
+        | {
+            field: row[field]
+            for field in ("id", "status", "conclusion", "started_at", "completed_at")
+        }
+        for row in (original, failed, latest)
+    }
+    attempts = [{PACKAGE: row} for row in (original, failed, latest)]
+    if actually_reexecuted:
+        assert (
+            four_package._package_origin(run, attempts, checks, PACKAGE, "launcher-0")
+            == 3
+        )
+    else:
+        with pytest.raises(selection.Unverified, match="execution"):
+            four_package._package_origin(run, attempts, checks, PACKAGE, "launcher-0")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("event_present", [True, False])
 async def test_first_four_package_attempt_never_uses_legacy_fallback(event_present):
@@ -213,6 +263,8 @@ async def test_first_attempt_requires_valid_workflow_blob_from_merge():
         "step",
         "missing_slot",
         "duplicate_slot",
+        "older_hosted_job",
+        "older_unexpected_job",
         "collector",
         "archive_missing",
         "digest",
@@ -273,6 +325,23 @@ async def test_refuses_unproved_four_package_pr(change):
         case "duplicate_slot":
             jobs = evidence.data["jobs2"]["jobs"]
             jobs[-1]["name"] = jobs[0]["name"]
+        case "older_hosted_job":
+            old_hosted = evidence.job(1, selection.HOSTED_COLLECTOR)
+            old_hosted.update(
+                conclusion="success", runner_id=501, steps=original["steps"]
+            )
+            evidence.check(old_hosted)["conclusion"] = "success"
+        case "older_unexpected_job":
+            alien = deepcopy(original)
+            alien.update(id=alien["id"] + 100_000, name="Unrelated successful job")
+            check_run = evidence.check(original) | {
+                "id": alien["id"],
+                "name": alien["name"],
+            }
+            evidence.data["jobs1"]["jobs"].append(alien)
+            evidence.data["jobs1"]["total_count"] += 1
+            evidence.data["checks"]["check_runs"].append(check_run)
+            evidence.data["checks"]["total_count"] += 1
         case "collector":
             collector = evidence.job(2, selection.K8_COLLECTOR)
             collector["steps"] = [
@@ -308,7 +377,8 @@ async def test_refuses_unproved_four_package_pr(change):
             artifacts["artifacts"].append(artifacts["artifacts"][0] | {"id": 123})
             artifacts["total_count"] += 1
         case "invalid_time":
-            current["started_at"] = evidence.check(current)["started_at"] = "b"
+            for job in (original, current):
+                job["started_at"] = evidence.check(job)["started_at"] = "b"
         case "late_source":
             for job in (original, current):
                 job["completed_at"] = evidence.check(job)["completed_at"] = (

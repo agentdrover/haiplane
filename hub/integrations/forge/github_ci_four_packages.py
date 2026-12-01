@@ -39,7 +39,15 @@ EVENT_STEPS = {
     "Upload PR event observation",
 }
 JOB_TIMES = ("started_at", "completed_at")
-RETAINED_FIELDS = ("runner_id", "runner_name", "labels", "steps", *JOB_TIMES)
+RETAINED_FIELDS = (
+    "runner_id",
+    "runner_name",
+    "labels",
+    "status",
+    "conclusion",
+    "steps",
+    *JOB_TIMES,
+)
 UTC_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z"
 )
@@ -160,6 +168,54 @@ def _executed(
     )
 
 
+def _ran_natively(run: ci.Facts, job: ci.Facts, attempt: int, suffix: str) -> bool:
+    return (
+        job.get("status") == "completed"
+        and job.get("labels") == [f"k8-home-infra-tests-{run['id']}-{attempt}-{suffix}"]
+        and type(job.get("runner_id")) is int
+        and job["runner_id"] > 0
+        and job.get("runner_name") == f"hi-ci-{run['id']}-{attempt}-{job['id']}"
+    )
+
+
+def _inactive(job: ci.Facts, conclusions: set[str]) -> bool:
+    return (
+        job.get("status") == "completed"
+        and job.get("conclusion") in conclusions
+        and job.get("runner_id") in (None, 0)
+        and job.get("runner_name") in (None, "")
+        and job.get("steps") == []
+    )
+
+
+def _same_execution(first: ci.Facts, second: ci.Facts) -> bool:
+    return all(first.get(field) == second.get(field) for field in RETAINED_FIELDS)
+
+
+def _last_execution(
+    run: ci.Facts,
+    attempts: list[dict[str, ci.Facts]],
+    checks: dict[int, ci.Facts],
+    name: str,
+    suffix: str,
+) -> tuple[int, ci.Facts]:
+    latest = None
+    for number, jobs in enumerate(attempts, start=1):
+        job = jobs[name]
+        if _ran_natively(run, job, number, suffix):
+            _check_job(run, job, checks)
+            latest = number, job
+        elif not _inactive(job, {"skipped", "cancelled"}):
+            if latest is None or not _same_execution(latest[1], job):
+                raise ci.Unverified(
+                    f"{name} contradicts its most recent physical execution"
+                )
+            _check_job(run, job, checks)
+    if latest is None or not _same_execution(latest[1], attempts[-1][name]):
+        raise ci.Unverified(f"most recent physical execution of {name} is not proved")
+    return latest
+
+
 def _package_origin(
     run: ci.Facts,
     attempts: list[dict[str, ci.Facts]],
@@ -167,46 +223,35 @@ def _package_origin(
     name: str,
     suffix: str,
 ) -> int:
-    current = attempts[-1][name]
-    _check_job(run, current, checks)
-    latest = run["run_attempt"]
-    if _executed(run, current, latest, suffix, PACKAGE_STEPS):
-        return latest
-    for number, jobs in enumerate(attempts[:-1], start=1):
-        source = jobs.get(name)
-        if source is None or not _executed(run, source, number, suffix, PACKAGE_STEPS):
-            continue
-        if all(current.get(field) == source.get(field) for field in RETAINED_FIELDS):
-            if not ci._job_completed(current, "success"):
-                break
-            _check_job(run, source, checks)
-            return number
-    raise ci.Unverified(f"executed origin of {name} is not proved")
+    number, source = _last_execution(run, attempts, checks, name, suffix)
+    if not _executed(run, source, number, suffix, PACKAGE_STEPS):
+        raise ci.Unverified(f"most recent physical execution of {name} did not succeed")
+    return number
 
 
 def _physical_jobs(
     run: ci.Facts, attempts: list[dict[str, ci.Facts]], check_rows: list[ci.Facts]
 ) -> dict[int, list[ci.Facts]]:
-    jobs = attempts[-1]
-    if jobs.keys() != PACKAGES.keys() | SKIPPED | {ci.K8_COLLECTOR}:
+    expected_names = PACKAGES.keys() | SKIPPED | {ci.K8_COLLECTOR}
+    if any(jobs.keys() != expected_names for jobs in attempts):
         raise ci.Unverified(
             "four-package job coverage differs from the audited workflow"
         )
     if not all(
-        ci._job_completed(jobs[name], "skipped")
-        and jobs[name].get("runner_id") in (None, 0)
-        and jobs[name].get("steps") == []
-        for name in SKIPPED
+        _inactive(jobs[name], {"skipped"}) for jobs in attempts for name in SKIPPED
     ):
         raise ci.Unverified("mixed four-package, legacy, or hosted execution")
     checks = ci.index(check_rows, "id")
-    collector = jobs[ci.K8_COLLECTOR]
     latest = run["run_attempt"]
-    if not _executed(run, collector, latest, "evidence-0", COLLECTOR_STEPS):
+    collected_in, collector = _last_execution(
+        run, attempts, checks, ci.K8_COLLECTOR, "evidence-0"
+    )
+    if collected_in != latest or not _executed(
+        run, collector, latest, "evidence-0", COLLECTOR_STEPS
+    ):
         raise ci.Unverified(
             "collector did not execute its required steps in the latest attempt"
         )
-    _check_job(run, collector, checks)
     physical = {latest: [collector]}
     for name, suffix in PACKAGES.items():
         number = _package_origin(run, attempts, checks, name, suffix)
@@ -440,12 +485,12 @@ async def _recheck(
 ) -> None:
     attempts_now, jobs_now, artifacts_now = await asyncio.gather(
         _attempt_rows(get, api, run["id"], numbers),
-        _job_rows(get, api, run, numbers),
+        _job_rows(get, api, run, list(range(1, len(history) + 1))),
         ci.pages(get, f"{api}/actions/runs/{run['id']}/artifacts", "artifacts"),
     )
     if (
         attempts_now != rows
-        or jobs_now != [history[number - 1] for number in numbers]
+        or jobs_now != history
         or ci.index(artifacts_now, "id") != ci.index(artifacts, "id")
     ):
         raise ci.Unverified("PR job or artifact evidence changed during the probe")
