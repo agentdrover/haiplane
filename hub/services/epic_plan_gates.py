@@ -40,7 +40,10 @@ async def verdict_scope_refusal(
     if task_id in epic_plan.LEAVES and await managed(db, task_id):
         return None
     if await epic_plan_canary.managed(db, task_id):
-        return VERDICT_NOT_DELEGATED, "Вердикт контрольного плана остаётся за владельцем."
+        return (
+            VERDICT_NOT_DELEGATED,
+            "Вердикт контрольного плана остаётся за владельцем.",
+        )
     return (
         "pilot_verdict_outside_scope",
         "Задача вне четырёх листов пилота #2373. Вердикт остаётся за человеком.",
