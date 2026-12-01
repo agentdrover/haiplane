@@ -201,7 +201,10 @@ async def test_active_successor_preserves_predecessor_subtree(
     for task_id in (work["task_id"], parent):
         refused = await client.delete(f"/api/tasks/{task_id}", headers=headers)
         assert refused.status_code == 409, refused.text
-        assert refused.json()["detail"]["reason"] == "active_canary_predecessor"
+        detail = refused.json()["detail"]
+        assert detail["reason"] == "active_canary_predecessor"
+        assert detail["actor_hint"] == "human"
+        assert "revoke" in detail["next_action"]
     assert (
         await client.get(f"/api/tasks/{sibling}", headers=headers)
     ).status_code == 200

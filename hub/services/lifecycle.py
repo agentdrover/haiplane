@@ -7308,11 +7308,15 @@ async def delete_task_tree(db: aiosqlite.Connection, task_id: int) -> None:
             raise
         raise HTTPException(
             status_code=409,
-            detail={
-                "reason": "active_canary_predecessor",
-                "message": "A signed control plan still needs a task in this subtree.",
-                "hint": "Keep the subtree until the control plan expires or is revoked.",
-            },
+            detail=enrich_error_payload(
+                {
+                    "reason": "active_canary_predecessor",
+                    "actor_hint": "human",
+                    "next_action": "Wait for expiration or have the owner revoke the signed control plan.",
+                    "message": "A signed control plan still needs a task in this subtree.",
+                    "hint": "Keep the subtree until the control plan expires or is revoked.",
+                }
+            ),
         ) from exc
     await log_activity(
         db,

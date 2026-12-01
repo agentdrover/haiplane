@@ -16,9 +16,9 @@ MIGRATIONS = [
            BEFORE DELETE ON tasks
            WHEN EXISTS (
                SELECT 1 FROM epic_plan_canary_successors edge
-               JOIN executor_orders old_order ON old_order.id=edge.previous_order_id
+               JOIN epic_plan_decisions previous ON previous.id=edge.previous_decision_id
                JOIN epic_plan_decisions successor ON successor.id=edge.successor_decision_id
-               WHERE old_order.task_id=OLD.id
+               WHERE json_extract(previous.snapshot,'$.nodes[0].task_id')=OLD.id
                  AND successor.terminal_state IS NULL
                  AND julianday(successor.expires_at)>julianday('now')
            )
