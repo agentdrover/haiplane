@@ -139,6 +139,13 @@ def _print_http_error(code: int, body_text: str) -> None:
         _print_ci_before_submit_refusal(code, detail)
         return
 
+    if isinstance(detail, dict) and detail.get("reason") == "active_canary_predecessor":
+        print(
+            f"HTTP {code}: {detail.get('message', body_text)} {detail.get('hint', '')}",
+            file=sys.stderr,
+        )
+        return
+
     print(f"HTTP {code}: {body_text}", file=sys.stderr)
 
 

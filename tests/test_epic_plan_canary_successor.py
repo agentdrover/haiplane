@@ -169,6 +169,67 @@ async def test_successor_signature_is_once(client, db, db_dsn, monkeypatch, succ
         await epic_plan_canary.approve(db, draft.version, owner)
 
 
+@pytest.mark.parametrize("terminal", ["revoked", "expired"])
+async def test_active_successor_preserves_predecessor_subtree(
+    client, db, successor, terminal
+):
+    target, owner, headers, original, offer, work = successor
+    parent, sibling = 9910, 9911
+    await db.execute(
+        """INSERT INTO tasks(id,task_type,status,project_id,title)
+           SELECT ?,'epic','open',project_id,'Archive root' FROM tasks WHERE id=?""",
+        (parent, work["task_id"]),
+    )
+    await db.execute(
+        "UPDATE tasks SET parent_id=? WHERE id=?", (parent, work["task_id"])
+    )
+    await db.execute(
+        """INSERT INTO tasks(id,task_type,status,project_id,parent_id,title)
+           SELECT ?,'task','open',project_id,id,'Sibling' FROM tasks WHERE id=?""",
+        (sibling, parent),
+    )
+    # The predecessor's expired pairing code has already been collected.
+    await db.execute(
+        "DELETE FROM chat_pair_codes WHERE bound_task_id=?", (work["task_id"],)
+    )
+    await db.commit()
+    await _revoke(db, owner, original.version)
+    draft = await epic_plan_canary.read(db, owner)
+    signed = await epic_plan_canary.approve(db, draft.version, owner)
+    old = await _old_facts(db, original, offer, work)
+
+    for task_id in (work["task_id"], parent):
+        refused = await client.delete(f"/api/tasks/{task_id}", headers=headers)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["reason"] == "active_canary_predecessor"
+    assert (
+        await client.get(f"/api/tasks/{sibling}", headers=headers)
+    ).status_code == 200
+    assert await _old_facts(db, original, offer, work) == old
+    assert (
+        await epic_plan_canary.active(db, task_id=target["task_id"])
+    ).version == signed.version
+
+    if terminal == "revoked":
+        await _revoke(db, owner, signed.version)
+    else:
+        await db.execute(
+            "UPDATE epic_plan_decisions SET expires_at=datetime('now','-1 day') WHERE version=?",
+            (signed.version,),
+        )
+        await db.commit()
+    assert (
+        await client.delete(f"/api/tasks/{parent}", headers=headers)
+    ).status_code == 204
+    assert (
+        await client.get(f"/api/tasks/{sibling}", headers=headers)
+    ).status_code == 404
+    assert len(await fetchall(db, "SELECT 1 FROM epic_plan_canary_successors")) == 1
+    assert (
+        await client.get(f"/api/tasks/{target['task_id']}", headers=headers)
+    ).status_code == 200
+
+
 @pytest.mark.parametrize(
     "damage", ["new_sha", "bad_thread", "running", "wrong_rescue", "missing_effect"]
 )

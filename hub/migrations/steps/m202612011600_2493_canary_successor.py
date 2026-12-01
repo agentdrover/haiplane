@@ -10,4 +10,20 @@ MIGRATIONS = [
             CHECK (previous_decision_id != successor_decision_id)
         )""",
     ),
+    (
+        "epic_plan_canary_protect_predecessor_2493",
+        """CREATE TRIGGER IF NOT EXISTS epic_plan_canary_protect_predecessor
+           BEFORE DELETE ON tasks
+           WHEN EXISTS (
+               SELECT 1 FROM epic_plan_canary_successors edge
+               JOIN executor_orders old_order ON old_order.id=edge.previous_order_id
+               JOIN epic_plan_decisions successor ON successor.id=edge.successor_decision_id
+               WHERE old_order.task_id=OLD.id
+                 AND successor.terminal_state IS NULL
+                 AND julianday(successor.expires_at)>julianday('now')
+           )
+           BEGIN
+               SELECT RAISE(ABORT, 'active_canary_predecessor');
+           END""",
+    ),
 ]

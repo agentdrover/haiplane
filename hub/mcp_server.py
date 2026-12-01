@@ -3605,6 +3605,8 @@ async def hub_unarchive_task(task_id: int, cascade: bool = True) -> str:
 async def hub_delete_task(task_id: int) -> str:
     """Permanently delete a task and all descendants (irreversible).
 
+    Refused while an active signed control plan depends on the subtree.
+
     Args:
         task_id: Root of the subtree to remove from the database.
     """
