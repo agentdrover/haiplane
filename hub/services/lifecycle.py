@@ -7300,8 +7300,24 @@ async def delete_task_tree(db: aiosqlite.Connection, task_id: int) -> None:
     row = await repo.get_task(db, task_id)
     if not row:
         raise TaskNotFoundError(f"task {task_id} not found")
-    n = await repo.delete_task_subtree(db, task_id)
-    await db.commit()
+    try:
+        async with write_transaction(db):
+            n = await repo.delete_task_subtree(db, task_id)
+    except sqlite3.IntegrityError as exc:
+        if str(exc) != "active_canary_predecessor":
+            raise
+        raise HTTPException(
+            status_code=409,
+            detail=enrich_error_payload(
+                {
+                    "reason": "active_canary_predecessor",
+                    "actor_hint": "human",
+                    "next_action": "Wait for expiration or have the owner revoke the signed control plan.",
+                    "message": "A signed control plan still needs a task in this subtree.",
+                    "hint": "Keep the subtree until the control plan expires or is revoked.",
+                }
+            ),
+        ) from exc
     await log_activity(
         db,
         "task_deleted",
