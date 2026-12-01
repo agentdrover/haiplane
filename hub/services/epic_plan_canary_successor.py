@@ -84,7 +84,7 @@ async def _known_effects(db: aiosqlite.Connection, work_id: int) -> bool:
         "SELECT action,thread_fingerprint FROM epic_plan_k8_effects WHERE work_id=?",
         (work_id,),
     )
-    effects = dict(rows)
+    effects = {row["action"]: row["thread_fingerprint"] for row in rows}
     completed = effects.get("completed")
     return bool(
         completed

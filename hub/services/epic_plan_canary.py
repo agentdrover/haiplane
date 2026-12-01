@@ -377,6 +377,8 @@ async def _approval_snapshot(db, target: CanaryTarget, row) -> PlanSnapshot:
     if row is None or target.replacement or target.successor:
         return snapshot
     saved = PlanSnapshot.model_validate_json(row["snapshot"])
+    if saved.canary_successor is not None:
+        return snapshot
     if saved.canary_retry is not None:
         return _with_retry(snapshot, saved.canary_retry)
     version = epic_plan._version(snapshot)

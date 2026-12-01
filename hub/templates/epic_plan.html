@@ -30,7 +30,7 @@
     {% if plan.snapshot.canary_successor %}
     {% set successor = plan.snapshot.canary_successor %}
     {% set mapping = successor.project_mapping %}
-    <dt>Исход закрытого заказа</dt><dd><a href="/tasks/{{ successor.previous_task_id }}">#{{ successor.previous_task_id }}</a> · №{{ successor.previous_order.order_id }} · эффект уже учтён</dd>
+    <dt>Предшественник из конфигурации</dt><dd><a href="/tasks/{{ successor.previous_task_id }}">#{{ successor.previous_task_id }}</a> · заказ №{{ successor.previous_order.order_id }}</dd>
     <dt>Прежняя версия</dt><dd><code style="overflow-wrap:anywhere">{{ successor.previous_order.version }}</code></dd>
     <dt>Сохранённая ветка</dt><dd>{{ successor.previous_rescue_branch }} · <code>{{ successor.previous_starting_sha }}</code></dd>
     <dt>Привязка проекта на k8</dt><dd>{{ mapping.repository }} · {{ mapping.base_branch }} · поколение <code>{{ mapping.generation }}</code></dd>

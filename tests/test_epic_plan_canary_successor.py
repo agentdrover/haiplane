@@ -361,3 +361,66 @@ async def test_successor_review_reserves_once_after_trusted_ci(
         len(await fetchall(db, "SELECT 1 FROM epic_plan_work WHERE phase='review'"))
         == 1
     )
+
+
+async def test_successor_cannot_be_retried_after_config_change(
+    db, monkeypatch, successor
+):
+    target, owner, _, original, _, _ = successor
+    await _revoke(db, owner, original.version)
+    draft = await epic_plan_canary.read(db, owner)
+    signed = await epic_plan_canary.approve(db, draft.version, owner)
+    host = await executor_orders.get_host(db, "k8")
+    key = await admin.create_api_key(
+        db, host["principal_id"], name="fixture config drift"
+    )
+    mapping = target["successor"]["project_mapping"]
+    lease = epic_plan_mapping.MappingLease(
+        epic_plan_mapping.MappingReceipt(
+            plan_version=signed.version,
+            mapping=mapping,
+            held_until=int(time.time()) + 40,
+            k8_release_sha=K8_SHA,
+        ),
+        host["principal_id"],
+        key["id"],
+    )
+    order_id, reason = await epic_plan_dispatch.start_next(db, mapping_lease=lease)
+    assert order_id is not None, reason
+    await executor_orders.deliver_orders(db, "k8", subscription_v2=True)
+    await executor_orders.ack_order(db, "k8", order_id, "redeem_failed")
+    await executor_orders.report_outcome(
+        db,
+        "k8",
+        order_id,
+        outcome="failed",
+        reason_code="other",
+        note="order project not configured on k8; code not spent",
+    )
+    [work] = await fetchall(
+        db, "SELECT * FROM epic_plan_work WHERE executor_order_id=?", (order_id,)
+    )
+    assert await epic_plan_spend.pre_redeem_project_refusal(db, work)
+    await _revoke(db, owner, signed.version)
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_CANARY_TARGET",
+        json.dumps({key: value for key, value in target.items() if key != "successor"}),
+    )
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_CANARY_PRE_REDEEM_RETRY",
+        json.dumps(
+            {
+                "previous_version": signed.version,
+                "previous_order_id": order_id,
+                "project_mapping": mapping,
+            }
+        ),
+    )
+    changed = await epic_plan_canary.read(db, owner)
+    assert changed.snapshot.canary_retry is None
+    with pytest.raises(epic_plan.PlanRefusal, match="canary_previous_approval_exists"):
+        await epic_plan_canary.approve(db, changed.version, owner)
+    assert (
+        len(await fetchall(db, "SELECT 1 FROM executor_orders WHERE task_id=?", (ID,)))
+        == 1
+    )
