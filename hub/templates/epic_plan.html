@@ -19,6 +19,14 @@
     <dt>SHA-256 привязки</dt><dd><code style="overflow-wrap:anywhere">{{ mapping.file_sha256 }}</code></dd>
     {% endif %}
     {% endif %}
+    {% if plan.snapshot.canary_replacement %}
+    {% set replacement = plan.snapshot.canary_replacement %}
+    {% set mapping = replacement.project_mapping %}
+    <dt>Предыдущая проверка</dt><dd><a href="/tasks/{{ replacement.previous_task_id }}">#{{ replacement.previous_task_id }}</a> · закрытые заказы {% for order in replacement.previous_orders %}№{{ order.order_id }}{% if not loop.last %}, {% endif %}{% endfor %}</dd>
+    <dt>Привязка проекта на k8</dt><dd>{{ mapping.repository }} · {{ mapping.base_branch }} · поколение <code>{{ mapping.generation }}</code></dd>
+    <dt>SHA-256 привязки</dt><dd><code style="overflow-wrap:anywhere">{{ mapping.file_sha256 }}</code></dd>
+    <dt>Версия исходников на k8</dt><dd><code>{{ replacement.k8_release_sha }}</code></dd>
+    {% endif %}
     <dt>Допуск</dt><dd>Один заказ Codex на k8 и одно независимое Grok-ревью.</dd>
     {% endif %}
     <dt>Версия снимка</dt><dd><code style="overflow-wrap:anywhere">{{ plan.version }}</code></dd>
@@ -92,11 +100,12 @@
 {% endif %}
 {% if plan.can_decide %}
     {% set retry = plan.canary and plan.decision and plan.snapshot.canary_retry and plan.snapshot.canary_retry.previous_version == plan.decision.version %}
-    {% if (not plan.decision or retry or (not plan.canary and plan.decision.version != plan.version)) and (not plan.canary or not plan.dispatch_blocker) %}
+    {% set replacement = plan.canary and plan.decision and plan.snapshot.canary_replacement and plan.snapshot.canary_replacement.previous_orders[1].version == plan.decision.version %}
+    {% if (not plan.decision or retry or replacement or (not plan.canary and plan.decision.version != plan.version)) and (not plan.canary or not plan.dispatch_blocker) %}
     <form method="post">
         {{ csrf_field() }}
         <input type="hidden" name="version" value="{{ plan.version }}">
-        <button name="action" value="approve" type="submit">{{ "Разрешить повторную попытку" if retry else ("Разрешить проверочный запуск" if plan.canary else "Утвердить версию") }}</button>
+        <button name="action" value="approve" type="submit">{{ "Разрешить новый контрольный заказ" if replacement else ("Разрешить повторную попытку" if retry else ("Разрешить проверочный запуск" if plan.canary else "Утвердить версию")) }}</button>
     </form>
     {% endif %}
     {% if plan.decision and plan.decision.state != "revoked" %}
