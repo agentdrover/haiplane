@@ -2586,7 +2586,7 @@ def build_parser() -> argparse.ArgumentParser:
     epic_plan_cli.add_parser(
         sub,
         _api,
-        description="Inspect signed scope and k8 attestation terms, including a replacement control order.",
+        description="Inspect signed scope and k8 attestation for a control order or a separate signed verification.",
     )
     cli_projects.add_parser(
         sub,

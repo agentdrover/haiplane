@@ -27,6 +27,16 @@
     <dt>SHA-256 привязки</dt><dd><code style="overflow-wrap:anywhere">{{ mapping.file_sha256 }}</code></dd>
     <dt>Версия исходников на k8</dt><dd><code>{{ replacement.k8_release_sha }}</code></dd>
     {% endif %}
+    {% if plan.snapshot.canary_successor %}
+    {% set successor = plan.snapshot.canary_successor %}
+    {% set mapping = successor.project_mapping %}
+    <dt>Исход закрытого заказа</dt><dd><a href="/tasks/{{ successor.previous_task_id }}">#{{ successor.previous_task_id }}</a> · №{{ successor.previous_order.order_id }} · эффект уже учтён</dd>
+    <dt>Прежняя версия</dt><dd><code style="overflow-wrap:anywhere">{{ successor.previous_order.version }}</code></dd>
+    <dt>Сохранённая ветка</dt><dd>{{ successor.previous_rescue_branch }} · <code>{{ successor.previous_starting_sha }}</code></dd>
+    <dt>Привязка проекта на k8</dt><dd>{{ mapping.repository }} · {{ mapping.base_branch }} · поколение <code>{{ mapping.generation }}</code></dd>
+    <dt>SHA-256 привязки</dt><dd><code style="overflow-wrap:anywhere">{{ mapping.file_sha256 }}</code></dd>
+    <dt>Версия исходников на k8</dt><dd><code>{{ successor.k8_release_sha }}</code></dd>
+    {% endif %}
     <dt>Допуск</dt><dd>Один заказ Codex на k8 и одно независимое Grok-ревью.</dd>
     {% endif %}
     <dt>Версия снимка</dt><dd><code style="overflow-wrap:anywhere">{{ plan.version }}</code></dd>
@@ -101,11 +111,12 @@
 {% if plan.can_decide %}
     {% set retry = plan.canary and plan.decision and plan.snapshot.canary_retry and plan.snapshot.canary_retry.previous_version == plan.decision.version %}
     {% set replacement = plan.canary and plan.decision and plan.snapshot.canary_replacement and plan.snapshot.canary_replacement.previous_orders[1].version == plan.decision.version %}
-    {% if (not plan.decision or retry or replacement or (not plan.canary and plan.decision.version != plan.version)) and (not plan.canary or not plan.dispatch_blocker) %}
+    {% set new_probe = plan.canary and plan.decision and plan.snapshot.canary_successor and plan.snapshot.canary_successor.previous_order.version == plan.decision.version %}
+    {% if (not plan.decision or retry or replacement or new_probe or (not plan.canary and plan.decision.version != plan.version)) and (not plan.canary or not plan.dispatch_blocker) %}
     <form method="post">
         {{ csrf_field() }}
         <input type="hidden" name="version" value="{{ plan.version }}">
-        <button name="action" value="approve" type="submit">{{ "Разрешить новый контрольный заказ" if replacement else ("Разрешить повторную попытку" if retry else ("Разрешить проверочный запуск" if plan.canary else "Утвердить версию")) }}</button>
+        <button name="action" value="approve" type="submit">{{ "Подписать отдельную контрольную пробу" if new_probe else ("Разрешить новый контрольный заказ" if replacement else ("Разрешить повторную попытку" if retry else ("Разрешить проверочный запуск" if plan.canary else "Утвердить версию"))) }}</button>
     </form>
     {% endif %}
     {% if plan.decision and plan.decision.state != "revoked" %}

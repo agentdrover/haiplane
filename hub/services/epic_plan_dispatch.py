@@ -298,9 +298,8 @@ async def _locked_refusal(
     ):
         return "canary_executor_already_reserved"
     if (
-        decision.snapshot.canary_replacement
-        and await epic_plan_canary.replacement_target_started(db, binding.task_id)
-    ):
+        decision.snapshot.canary_replacement or decision.snapshot.canary_successor
+    ) and await epic_plan_canary.replacement_target_started(db, binding.task_id):
         return "canary_target_already_started"
     if blocker := await epic_plan.start_blocker(db, binding.task_id):
         return str(blocker["reason"])
@@ -495,9 +494,11 @@ async def _mapping_refusal(
     decision: PlanDecision,
     lease: epic_plan_mapping.MappingLease | None,
 ) -> str:
-    replacement = decision.snapshot.canary_replacement
+    transition = (
+        decision.snapshot.canary_replacement or decision.snapshot.canary_successor
+    )
     if lease is None:
-        return "canary_mapping_lease_required" if replacement else ""
+        return "canary_mapping_lease_required" if transition else ""
     expected = epic_plan_canary.project_mapping(decision.snapshot)
     if (
         decision.version != lease.receipt.plan_version
@@ -505,8 +506,8 @@ async def _mapping_refusal(
         or expected != lease.receipt.mapping
     ):
         return "canary_project_mapping_pin_changed"
-    if replacement:
-        if lease.receipt.k8_release_sha != replacement.k8_release_sha:
+    if transition:
+        if lease.receipt.k8_release_sha != transition.k8_release_sha:
             return "canary_k8_release_sha_changed"
         return await lease.blocker(db)
     retry = decision.snapshot.canary_retry
