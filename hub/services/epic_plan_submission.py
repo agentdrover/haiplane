@@ -1,5 +1,6 @@
 """Bind a pair submission to the authenticated, signed subscription order."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -8,9 +9,11 @@ import aiosqlite
 from fastapi import HTTPException
 
 from hub.actionable_errors import ci_before_submit_unproven_detail
+from hub import repository as repo
 from hub.config import TokenIdentity
 from hub.db import fetchall
-from hub.models import TaskSubmitReview, TaskView
+from hub.integrations.git_ops import canonical_task_branch
+from hub.models import PairGitMode, TaskPairStart, TaskSubmitReview, TaskView
 from hub.services import (
     ci_contract,
     ci_trust,
@@ -102,6 +105,7 @@ async def _work(db: aiosqlite.Connection, task_id: int, actor: TokenIdentity):
                   s.acting_principal_id AS acting_id, s.bound_task_id AS session_task,
                   s.bound_generation AS session_generation, s.executor_run_id AS session_run,
                   s.channel, s.slot, s.kind AS session_kind,
+                  s.claimed_session AS live_claim_nonce,
                   actor.status AS actor_status, actor.username AS actor_name,
                   (s.revoked_at IS NULL AND datetime(s.expires_at) > datetime('now')) AS live_session,
                   r.task_id AS run_task, r.submission_generation AS run_generation,
@@ -149,11 +153,9 @@ def _verify_session(work: aiosqlite.Row, caller: TokenIdentity) -> None:
         refuse(BINDING)
 
 
-def _verify_order(work: aiosqlite.Row, expected_sha: str | None) -> None:
+def _verify_order(work: aiosqlite.Row) -> None:
     if (
-        not expected_sha
-        or expected_sha == work["sha"]
-        or not epic_plan_subscription.is_subscription_source(work["authority_source"])
+        not epic_plan_subscription.is_subscription_source(work["authority_source"])
         or work["order_task"] != work["task_id"]
         or work["order_generation"] != work["generation"]
         or not work["signed_subscription"]
@@ -168,15 +170,12 @@ def _verify_order(work: aiosqlite.Row, expected_sha: str | None) -> None:
         refuse(BINDING)
 
 
-async def _active(db: aiosqlite.Connection, task: dict[str, Any], work) -> None:
+async def _check_active_order(
+    db: aiosqlite.Connection, task: dict[str, Any], work
+) -> None:
     if int(task["submission_generation"] or 0) + 1 != work["generation"]:
         refuse(GENERATION)
-    if (
-        work["order_state"] != "redeemed"
-        or work["run_outcome"] != "running"
-        or task["executor_run_id"] != work["run_id"]
-        or task["implementer_principal_id"] != work["actor_principal_id"]
-    ):
+    if work["order_state"] != "redeemed" or work["run_outcome"] != "running":
         refuse(BINDING)
     try:
         version = await epic_plan.active_decision(db, task_id=task["id"])
@@ -198,6 +197,112 @@ async def _active(db: aiosqlite.Connection, task: dict[str, Any], work) -> None:
         refuse(STALE)
 
 
+async def _active(db: aiosqlite.Connection, task: dict[str, Any], work) -> None:
+    await _check_active_order(db, task, work)
+    if (
+        task["executor_run_id"] != work["run_id"]
+        or task["implementer_principal_id"] != work["actor_principal_id"]
+    ):
+        refuse(BINDING)
+
+
+def _pair_claim_matches(
+    task: dict[str, Any], work: aiosqlite.Row, caller: TokenIdentity, session_id: str
+) -> bool:
+    if task["status"] == "open":
+        return task["executor_run_id"] is None
+    return (
+        task["status"] == "claimed"
+        and task["executor_run_id"] == work["run_id"]
+        and task["implementer_principal_id"] == caller.principal_id
+        and (task["claim_session_id"] or "").strip() == session_id
+        and bool(task["claim_nonce"])
+        and task["claim_nonce"] == work["live_claim_nonce"]
+    )
+
+
+async def _pair_order(
+    db: aiosqlite.Connection,
+    task: dict[str, Any],
+    body: TaskPairStart,
+    caller: TokenIdentity,
+    session_token: str,
+    branch: str,
+) -> tuple[int, int]:
+    from hub.services import chat_pair
+
+    task_id = task["id"]
+    work = await _work(db, task_id, caller)
+    if work is None or work["receipt_sha"] is not None:
+        refuse(BINDING)
+    _verify_session(work, caller)
+    _verify_order(work)
+    if not _pair_claim_matches(task, work, caller, body.session_id.strip()):
+        refuse(BINDING)
+    await _check_active_order(db, task, work)
+    if await chat_pair.run_of_session(db, session_token, task_id) != work["run_id"]:
+        refuse(BINDING)
+    # The registry address is for routing; the bearer and its claim nonce
+    # bind the actual implementer to the run independently of this label.
+    registered = await repo.get_agent_session(db, body.session_id.strip())
+    if (
+        registered is None
+        or registered["principal_id"] != caller.principal_id
+        or registered["current_task_id"] not in (None, task_id)
+    ):
+        refuse(IDENTITY)
+    _check_pair_branch(task, body.git_mode, branch)
+    return work["id"], work["run_id"]
+
+
+def _check_pair_branch(task: dict[str, Any], mode: PairGitMode, branch: str) -> None:
+    target = epic_plan_canary.configured_target()
+    agreed = task["branch"] or canonical_task_branch(task["id"], "", task["title"])
+    if target is not None and target.task_id == task["id"]:
+        agreed = target.branch
+    if mode != PairGitMode.remote or branch != agreed:
+        refuse("pilot_pair_start_branch_changed")
+
+
+async def pair_start_check(
+    db: aiosqlite.Connection,
+    task: dict[str, Any],
+    body: TaskPairStart | None,
+    session_token: str,
+    implementer_principal_id: int | None,
+) -> Callable[[dict[str, Any], str], Awaitable[None]] | None:
+    """Let a verified slot implementer capture its reserved task in pair mode."""
+    from hub.services import chat_pair
+
+    task_id = task["id"]
+    if not await epic_plan._under_pilot(db, task_id):
+        return None
+    if not session_token or body is None:
+        await epic_plan.refuse_legacy_start(db, task_id)
+        return None
+
+    caller = _identity(
+        await chat_pair.resolve_session(db, session_token),
+        task_id,
+        body.assigned_agent.strip(),
+    )
+    if caller.principal_id != implementer_principal_id:
+        refuse(IDENTITY)
+    branch = canonical_task_branch(task_id, body.branch_slug, task["title"])
+    expected = await _pair_order(db, task, body, caller, session_token, branch)
+
+    async def recheck(fresh: dict[str, Any], prepared_branch: str) -> None:
+        if prepared_branch != branch:
+            refuse("pilot_pair_start_branch_changed")
+        if (
+            await _pair_order(db, fresh, body, caller, session_token, prepared_branch)
+            != expected
+        ):
+            refuse(BINDING)
+
+    return recheck
+
+
 async def bind(
     db: aiosqlite.Connection,
     task: dict[str, Any],
@@ -217,7 +322,9 @@ async def bind(
     if work is None:
         refuse(BINDING)
     _verify_session(work, caller)
-    _verify_order(work, body.expected_sha)
+    if not body.expected_sha or body.expected_sha == work["sha"]:
+        refuse(BINDING)
+    _verify_order(work)
     binding = BoundOrder(
         work["id"],
         work["executor_order_id"],
