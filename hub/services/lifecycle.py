@@ -1995,6 +1995,7 @@ async def _pair_start_write(
     starting_status: str,
     project_guard: SessionProjectGuard,
     session_token: str = "",
+    recheck_signed: Callable[[dict[str, Any], str], Awaitable[None]] | None = None,
     before_pair_transition: Callable[[], Awaitable[None]] | None = None,
 ) -> PairGitMode:
     """Plan, branch and the transition to running, up to the commit (#1433).
@@ -2055,6 +2056,8 @@ async def _pair_start_write(
             f"Task #{task_id} left {starting_status!r} during pair-start; "
             "retry from its current status",
         )
+    if recheck_signed is not None:
+        await recheck_signed(dict(fresh), branch)
     # #1783: не поверх брони прогона хаба; свой прогон звонящего не мешает.
     from hub.services import chat_pair, run_claim
 
@@ -2165,9 +2168,13 @@ async def _pair_start_core(
     # The status the decision below is made from; the transition must start
     # from exactly this value, not from whatever the row holds later.
     starting_status = task["status"]
-    from hub.services.epic_plan import refuse_legacy_start
-
-    await refuse_legacy_start(db, task_id)
+    recheck_signed = await epic_plan_submission.pair_start_check(
+        db,
+        task,
+        body,
+        session_token if caller_is_agent else "",
+        implementer_principal_id,
+    )
     await _require_ordinary_workflow(db, task_id, before_pair_transition)
     assigned_agent = (body.assigned_agent or "").strip() if body else ""
     if not assigned_agent:
@@ -2260,6 +2267,7 @@ async def _pair_start_core(
             starting_status=starting_status,
             project_guard=project_guard,
             session_token=session_token if caller_is_agent else "",
+            recheck_signed=recheck_signed,
             before_pair_transition=before_pair_transition,
         )
     # #1683: навык, уже лежащий в заказе ВЫЗЫВАЮЩЕЙ сессии, второй раз не
