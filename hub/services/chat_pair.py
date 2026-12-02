@@ -993,19 +993,13 @@ async def get_acting_agent(db: aiosqlite.Connection) -> dict[str, Any] | None:
 async def resolve_session(
     db: aiosqlite.Connection, token: str, *, dsn: str | None = None
 ) -> TokenIdentity | None:
-    """Identity behind a chat-pair bearer token, or ``None``.
-
-    Intake keeps ``role='human'`` as presentational naming of the issuer.
-    Implementer walks as ``role='agent'`` under the acting principal's name,
-    while ``principal_id`` stays the issuer so revoke and audit still land
-    on the human who issued the code (#980).
-    """
+    """Resolve the bearer. Implementers display the acting agent and audit the issuer (#980)."""
     if not token or not token.startswith(TOKEN_PREFIX):
         return None
     rows = await fetchall(
         db,
         "SELECT s.principal_id, s.acting_principal_id, s.kind, s.bound_task_id, "
-        "s.bound_generation, s.first_used_at, s.dispatch_id, s.code_id, "
+        "s.id AS session_id, s.bound_generation, s.first_used_at, s.dispatch_id, s.code_id, "
         "p.username AS issuer_username, p.status AS issuer_status "
         "FROM chat_pair_sessions s JOIN principals p ON p.id = s.principal_id "
         "WHERE s.token_hash = ? AND s.revoked_at IS NULL "
@@ -1047,6 +1041,9 @@ async def resolve_session(
             auth_source="chat_pair",
             chat_pair_kind="implementer",
             chat_pair_task_id=bound_id,
+            chat_pair_generation=row.get("bound_generation"),
+            chat_pair_code_id=row.get("code_id"),
+            chat_pair_session_id=row["session_id"],
         )
     if kind == "reviewer":
         # Walks as an agent under its issuer: no separate acting principal,
@@ -1116,21 +1113,20 @@ async def revoke_sessions(
     the caller names a task.
     """
     kind = (kind or "intake").strip().lower() or "intake"
-    if kind == "implementer" and bound_task_id is not None:
-        cursor = await db.execute(
-            "UPDATE chat_pair_sessions SET revoked_at = datetime('now') "
-            "WHERE principal_id = ? AND kind = ? AND bound_task_id = ? "
-            "AND revoked_at IS NULL",
-            (principal_id, kind, bound_task_id),
-        )
-    else:
-        cursor = await db.execute(
-            "UPDATE chat_pair_sessions SET revoked_at = datetime('now') "
-            "WHERE principal_id = ? AND kind = ? AND revoked_at IS NULL",
-            (principal_id, kind),
-        )
+    task = bound_task_id if kind == "implementer" else None
+    cursor = await db.execute(
+        "UPDATE chat_pair_sessions SET revoked_at = datetime('now') "
+        "WHERE principal_id = ? AND kind = ? AND revoked_at IS NULL "
+        "AND (? IS NULL OR bound_task_id = ?)",
+        (principal_id, kind, task, task),
+    )
+    replay = 0
+    if kind == "implementer":
+        from hub.services.epic_plan_submission_receipt import revoke_actor_receipts
+
+        replay = await revoke_actor_receipts(db, principal_id, task)
     await db.commit()
-    return int(cursor.rowcount or 0)
+    return int(cursor.rowcount or 0) + replay
 
 
 async def return_task_to_open(

@@ -2866,6 +2866,11 @@ async def hub_submit_for_review(
             "and the earlier verdict stays current. Awaiting reviewer "
             "verdict via hub_submit_review."
         )
+    elif isinstance(prior_generation, int) and generation <= prior_generation:
+        message = (
+            f"Task #{task_id}: returning the receipt for accepted submission "
+            f"#{generation}. No new review was dispatched."
+        )
     else:
         message = (
             f"Task #{task_id} submitted for review (submission #{generation}, "
