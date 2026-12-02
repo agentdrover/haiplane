@@ -99,9 +99,29 @@ async def _holder(db, task_id):
     )
 
 
-async def test_redeemed_signed_order_starts_and_submits(client, db, signed_pair):
+async def _claim(client, pair):
+    return await client.post(
+        f"/api/tasks/{pair.task_id}/claim",
+        json={"agent": "cloud", "session_id": pair.args["session_id"]},
+        headers=pair.headers,
+    )
+
+
+@pytest.mark.parametrize("claim_first", [False, True])
+async def test_redeemed_signed_order_starts_and_submits(
+    client, db, signed_pair, claim_first
+):
     s = signed_pair
     assert (await _holder(db, s.task_id))[0:2] == ("open", None)
+    if claim_first:
+        claim = await _claim(client, s)
+        assert claim.status_code == 200, claim.json().get("detail")
+        assert (await _holder(db, s.task_id))[:4] == (
+            "claimed",
+            s.run,
+            s.actor,
+            s.args["session_id"],
+        )
     answer = await _start(client, s)
     assert answer.status_code == 200, answer.json().get("detail")
     assert await _holder(db, s.task_id) == (
@@ -122,6 +142,43 @@ async def test_redeemed_signed_order_starts_and_submits(client, db, signed_pair)
     )
     assert submission.status_code == 200, submission.json().get("detail")
     assert submission.json()["submission_sha"] == tip
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("claim_nonce", "other-claim"),
+        ("claim_nonce", None),
+        ("claim_session_id", "other-session"),
+        ("implementer_principal_id", None),
+        ("executor_run_id", None),
+    ],
+)
+async def test_claimed_order_rechecks_live_claim_binding(
+    client, db, db_dsn, signed_pair, monkeypatch, field, value
+):
+    s = signed_pair
+    assert (await _claim(client, s)).status_code == 200
+    original = lifecycle._pair_branch
+
+    async def replace_claim_binding(*args):
+        branch = await original(*args)
+        async with _new_connection(db_dsn) as other:
+            await repo.update_task(other, s.task_id, **{field: value})
+            await other.commit()
+        return branch
+
+    monkeypatch.setattr(lifecycle, "_pair_branch", replace_claim_binding)
+    answer = await _start(client, s)
+    assert answer.status_code == 409
+    detail = answer.json()["detail"]
+    if field == "claim_session_id":
+        assert "left 'claimed' during pair-start" in detail
+    else:
+        assert detail["reason"] == "pilot_submission_binding_changed"
+    task = await repo.get_task(db, s.task_id)
+    assert task["status"] == "claimed"
+    assert task[field] == value
 
 
 @pytest.mark.parametrize(

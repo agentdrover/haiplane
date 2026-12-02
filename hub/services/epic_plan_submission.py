@@ -105,6 +105,7 @@ async def _work(db: aiosqlite.Connection, task_id: int, actor: TokenIdentity):
                   s.acting_principal_id AS acting_id, s.bound_task_id AS session_task,
                   s.bound_generation AS session_generation, s.executor_run_id AS session_run,
                   s.channel, s.slot, s.kind AS session_kind,
+                  s.claimed_session AS live_claim_nonce,
                   actor.status AS actor_status, actor.username AS actor_name,
                   (s.revoked_at IS NULL AND datetime(s.expires_at) > datetime('now')) AS live_session,
                   r.task_id AS run_task, r.submission_generation AS run_generation,
@@ -205,6 +206,21 @@ async def _active(db: aiosqlite.Connection, task: dict[str, Any], work) -> None:
         refuse(BINDING)
 
 
+def _pair_claim_matches(
+    task: dict[str, Any], work: aiosqlite.Row, caller: TokenIdentity, session_id: str
+) -> bool:
+    if task["status"] == "open":
+        return task["executor_run_id"] is None
+    return (
+        task["status"] == "claimed"
+        and task["executor_run_id"] == work["run_id"]
+        and task["implementer_principal_id"] == caller.principal_id
+        and task["claim_session_id"] == session_id
+        and bool(task["claim_nonce"])
+        and task["claim_nonce"] == work["live_claim_nonce"]
+    )
+
+
 async def _pair_order(
     db: aiosqlite.Connection,
     task: dict[str, Any],
@@ -221,7 +237,7 @@ async def _pair_order(
         refuse(BINDING)
     _verify_session(work, caller)
     _verify_order(work)
-    if task["status"] != "open" or task["executor_run_id"] is not None:
+    if not _pair_claim_matches(task, work, caller, body.session_id.strip()):
         refuse(BINDING)
     await _check_active_order(db, task, work)
     if await chat_pair.run_of_session(db, session_token, task_id) != work["run_id"]:
