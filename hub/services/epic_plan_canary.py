@@ -63,12 +63,7 @@ def configured_target() -> CanaryTarget | None:
     transitions = (target.replacement, target.successor, target.control)
     if sum(item is not None for item in transitions) > 1:
         return None
-    if target.control and (
-        target.task_id == control.INCIDENT_TASK
-        or target.starting_sha == control.INCIDENT_STARTING_SHA
-        or target.control.k8_release_sha != control.K8_RELEASE
-        or target.control.project_mapping.repository != target.repository
-    ):
+    if target.control and not _control_target_valid(target):
         return None
     transition = target.replacement or target.successor
     if transition and (
@@ -89,6 +84,24 @@ def configured_target() -> CanaryTarget | None:
         if first.order_id >= last.order_id or first.version == last.version:
             return None
     return target
+
+
+def _control_target_valid(target: CanaryTarget) -> bool:
+    spec = target.control
+    if spec is None or spec.project_mapping.repository != target.repository:
+        return False
+    if spec.incident_order_id == control.FOLLOWUP_ORDER:
+        return (
+            target.task_id not in (control.INCIDENT_TASK, control.FOLLOWUP_TASK)
+            and target.starting_sha
+            not in (control.INCIDENT_STARTING_SHA, control.FOLLOWUP_STARTING_SHA)
+            and spec.k8_release_sha != control.K8_RELEASE
+        )
+    return (
+        target.task_id != control.INCIDENT_TASK
+        and target.starting_sha != control.INCIDENT_STARTING_SHA
+        and spec.k8_release_sha == control.K8_RELEASE
+    )
 
 
 class _DeliveryPin(BaseModel):
@@ -142,6 +155,25 @@ async def managed(db: aiosqlite.Connection, task_id: int) -> bool:
     return bool(rows)
 
 
+async def _check_followup_delivery(
+    db, target: CanaryTarget, node, pins: dict[int, str]
+) -> None:
+    spec = target.control
+    if spec is None or spec.incident_order_id != control.FOLLOWUP_ORDER:
+        return
+    project = await repo.resolve_project_for_task(db, control.FOLLOWUP_DEPENDENCY)
+    if (
+        control.FOLLOWUP_DEPENDENCY not in node.blocked_by
+        or project is None
+        or project["slug"] != "home-infra"
+        or pins.get(control.FOLLOWUP_DEPENDENCY)
+        != epic_plan._canary_delivery_fingerprint(
+            project["id"], "agentdrover/home-infra", "main", spec.k8_release_sha
+        )
+    ):
+        epic_plan._refuse("canary_followup_delivery_unverified")
+
+
 async def _snapshot(
     db: aiosqlite.Connection, target: CanaryTarget, *, first_approval: bool = False
 ) -> PlanSnapshot:
@@ -182,6 +214,7 @@ async def _snapshot(
     dispatch = epic_plan._dispatch_authority()
     pins = _configured_delivery_pins(target.task_id)
     node = await epic_plan._node(db, row, int(project["id"]), canary_delivery_pins=pins)
+    await _check_followup_delivery(db, target, node, pins)
     dependencies = {
         blocker: pins[blocker] for blocker in node.blocked_by if blocker in pins
     }
@@ -269,7 +302,14 @@ async def _approval_blocker(
         return blocker
     if reason := await _predecessor_refusal(db, target):
         return reason
-    if target.control and (reason := await control.approval_refusal(db, row, version)):
+    if target.control and (
+        reason := await control.approval_refusal(
+            db,
+            row,
+            version,
+            followup=target.control.incident_order_id == control.FOLLOWUP_ORDER,
+        )
+    ):
         return reason
     if target.successor and (
         reason := await successor.link_refusal(
@@ -285,7 +325,10 @@ async def _predecessor_refusal(db: aiosqlite.Connection, target: CanaryTarget) -
         if reason := await control.submission_guard_refusal(db):
             return reason
         return await control.incident_refusal(
-            db, APPROVAL_TASK, target.owner_principal_id
+            db,
+            APPROVAL_TASK,
+            target.owner_principal_id,
+            followup=target.control.incident_order_id == control.FOLLOWUP_ORDER,
         )
     if target.successor:
         return await successor.predecessor_refusal(
@@ -561,7 +604,12 @@ async def approve(db, version: str, identity: config.TokenIdentity):
             )
         ):
             epic_plan._refuse("canary_successor_link_mismatch")
-        if target.control and not await control.record(db, APPROVAL_TASK, version):
+        if target.control and not await control.record(
+            db,
+            APPROVAL_TASK,
+            version,
+            followup=target.control.incident_order_id == control.FOLLOWUP_ORDER,
+        ):
             epic_plan._refuse(control.ALREADY_APPROVED)
         await repo.insert_event(
             db,
@@ -573,7 +621,10 @@ async def approve(db, version: str, identity: config.TokenIdentity):
                 "task_id": target.task_id,
                 "principal_id": owner,
                 **(
-                    {"control_incident_order_id": control.INCIDENT_ORDER}
+                    {
+                        "control_incident_order_id": target.control.incident_order_id
+                        or control.INCIDENT_ORDER
+                    }
                     if target.control
                     else {}
                 ),
@@ -647,7 +698,14 @@ async def active(db: aiosqlite.Connection, *, task_id: int | None = None):
         epic_plan._refuse(blocker)
     if reason := await _predecessor_refusal(db, target):
         epic_plan._refuse(reason)
-    if target.control and (reason := await control.approval_refusal(db, row, version)):
+    if target.control and (
+        reason := await control.approval_refusal(
+            db,
+            row,
+            version,
+            followup=target.control.incident_order_id == control.FOLLOWUP_ORDER,
+        )
+    ):
         epic_plan._refuse(reason)
     if target.successor and (
         reason := await successor.link_refusal(

@@ -138,11 +138,11 @@ async def _incident_rows(db):
     return [tuple(row) for row in rows]
 
 
-async def _verified_ci(db, sha):
-    contract = await ci_contract.contract_for_task(db, NEW_TASK)
+async def _verified_ci(db, sha, *, task_id=NEW_TASK):
+    contract = await ci_contract.contract_for_task(db, task_id)
     await repo.upsert_ci_run_report(
         db,
-        task_id=NEW_TASK,
+        task_id=task_id,
         head_sha=sha,
         ac_results="[]",
         validation_status="pass",
@@ -155,7 +155,7 @@ async def _verified_ci(db, sha):
     )
     await db.execute(
         "UPDATE ci_run_reports SET contract_fp=? WHERE task_id=? AND head_sha=?",
-        (contract.fingerprint, NEW_TASK, sha),
+        (contract.fingerprint, task_id, sha),
     )
     await db.commit()
 
