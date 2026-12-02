@@ -324,6 +324,37 @@ async def _record_effect(
     return {"status": "recorded"} if use.action == "completed" else None
 
 
+async def has_live_capture(db: aiosqlite.Connection, host: str, order_id: int) -> bool:
+    """Prove that the running task belongs to the exact redeemed slot session."""
+    return bool(
+        await fetchall(
+            db,
+            """SELECT 1 FROM executor_orders o
+               JOIN epic_plan_work w ON w.executor_order_id=o.id
+               JOIN tasks t ON t.id=o.task_id
+               JOIN executor_runs r ON r.id=o.executor_run_id
+               JOIN chat_pair_sessions s ON s.id=o.session_id
+               JOIN agent_sessions a ON a.session_id=t.claim_session_id
+               WHERE o.id=? AND o.host=? AND o.state='redeemed'
+                 AND o.signed_subscription=1
+                 AND w.phase='executor' AND w.task_id=t.id AND w.generation=o.generation
+                 AND t.status='running' AND t.executor_run_id=r.id
+                 AND r.task_id=t.id AND r.submission_generation=o.generation
+                 AND r.slot=o.host AND r.outcome='running' AND r.finished_at IS NULL
+                 AND r.cost_wait_since IS NULL
+                 AND t.implementer_principal_id=w.actor_principal_id
+                 AND coalesce(t.claim_nonce,'') <> '' AND t.claim_nonce=s.claimed_session
+                 AND s.executor_run_id=r.id AND s.code_id=o.pair_code_id
+                 AND s.bound_task_id=t.id AND s.bound_generation=o.generation
+                 AND s.kind='implementer' AND s.channel='slot' AND s.slot=o.host
+                 AND s.acting_principal_id=w.actor_principal_id
+                 AND s.revoked_at IS NULL AND datetime(s.expires_at)>datetime('now')
+                 AND a.principal_id=w.actor_principal_id AND a.current_task_id=t.id""",
+            (order_id, host),
+        )
+    )
+
+
 async def authorize(
     db: aiosqlite.Connection, host: str, order_id: int, use: Use
 ) -> dict:
@@ -336,6 +367,14 @@ async def authorize(
             or use.terms_fingerprint != grant.subscription_terms_fingerprint
         ):
             raise _refused(409, "subscription_effect_binding_changed")
+        control = decision.snapshot.canary_control
+        if (
+            control
+            and control.incident_order_id == 46
+            and use.action == "exec"
+            and not await has_live_capture(db, host, order_id)
+        ):
+            raise _refused(409, "subscription_capture_not_verified")
         single_turn = bool(decision.snapshot.canary_control)
         if (
             single_turn or decision.snapshot.canary_successor

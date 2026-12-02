@@ -1,5 +1,6 @@
 """Separate owner approval for one configured verification leaf."""
 
+import hashlib
 import re
 from datetime import timedelta
 from pathlib import Path
@@ -10,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from hub import config, repository as repo
 from hub.db import fetchall, write_transaction
 from hub.epic_plan_view import (
+    CanaryControl,
     CanaryProjectMapping,
     CanaryRetry,
     CanaryTarget,
@@ -44,6 +46,21 @@ def _installed_release() -> str:
 
 # Pin the CI stamp for this process across any later live-tree update.
 INSTALLED_RELEASE = _installed_release()
+
+
+def _installed_pair_start_digest() -> str:
+    directory = Path(__file__).parent
+    try:
+        parts = [
+            hashlib.sha256((directory / source).read_bytes()).digest()
+            for source in ("epic_plan_submission.py", "lifecycle.py")
+        ]
+    except OSError:
+        return ""
+    return hashlib.sha256(b"".join(parts)).hexdigest()
+
+
+INSTALLED_PAIR_START_DIGEST = _installed_pair_start_digest()
 
 
 def configured_target() -> CanaryTarget | None:
@@ -89,6 +106,21 @@ def configured_target() -> CanaryTarget | None:
 def _control_target_valid(target: CanaryTarget) -> bool:
     spec = target.control
     if spec is None or spec.project_mapping.repository != target.repository:
+        return False
+    if spec.incident_order_id == control.REPAIR_ORDER:
+        return (
+            spec.hub_pair_start_sha256 is not None
+            and target.task_id
+            not in (control.INCIDENT_TASK, control.FOLLOWUP_TASK, control.REPAIR_TASK)
+            and target.starting_sha
+            not in (
+                control.INCIDENT_STARTING_SHA,
+                control.FOLLOWUP_STARTING_SHA,
+                control.REPAIR_STARTING_SHA,
+            )
+            and spec.k8_release_sha != control.K8_RELEASE
+        )
+    if spec.hub_pair_start_sha256 is not None:
         return False
     if spec.incident_order_id == control.FOLLOWUP_ORDER:
         return (
@@ -159,19 +191,40 @@ async def _check_followup_delivery(
     db, target: CanaryTarget, node, pins: dict[int, str]
 ) -> None:
     spec = target.control
-    if spec is None or spec.incident_order_id != control.FOLLOWUP_ORDER:
+    if spec is None or spec.incident_order_id is None:
         return
-    project = await repo.resolve_project_for_task(db, control.FOLLOWUP_DEPENDENCY)
+    repair = spec.incident_order_id == control.REPAIR_ORDER
+    infra_task = 2507 if repair else control.FOLLOWUP_DEPENDENCY
+    project = await repo.resolve_project_for_task(db, infra_task)
     if (
-        control.FOLLOWUP_DEPENDENCY not in node.blocked_by
+        infra_task not in node.blocked_by
         or project is None
         or project["slug"] != "home-infra"
-        or pins.get(control.FOLLOWUP_DEPENDENCY)
+        or pins.get(infra_task)
         != epic_plan._canary_delivery_fingerprint(
             project["id"], "agentdrover/home-infra", "main", spec.k8_release_sha
         )
     ):
         epic_plan._refuse("canary_followup_delivery_unverified")
+    if repair:
+        await _check_pair_start_delivery(db, node, pins)
+
+
+async def _check_pair_start_delivery(db, node, pins: dict[int, str]) -> None:
+    project = await repo.resolve_project_for_task(db, 2504)
+    if (
+        2504 not in node.blocked_by
+        or project is None
+        or project["slug"] != "default"
+        or project["repo"] != "agentdrover/haiplane"
+        or project_policy.base_branch_of(project) != "develop"
+    ):
+        epic_plan._refuse("canary_pair_start_delivery_unverified")
+    merge = await repo.merge_sha_for_task(db, 2504, project_id=project["id"])
+    if not merge or pins.get(2504) != epic_plan._canary_delivery_fingerprint(
+        project["id"], "agentdrover/haiplane", "develop", merge
+    ):
+        epic_plan._refuse("canary_pair_start_delivery_unverified")
 
 
 async def _snapshot(
@@ -275,6 +328,12 @@ def _is_owner(identity: config.TokenIdentity, owner: int) -> bool:
 def _runtime_blocker(target: CanaryTarget, snapshot: PlanSnapshot) -> str:
     if INSTALLED_RELEASE != target.hub_release_sha:
         return "canary_release_not_verified"
+    if (
+        target.control
+        and target.control.incident_order_id == control.REPAIR_ORDER
+        and target.control.hub_pair_start_sha256 != INSTALLED_PAIR_START_DIGEST
+    ):
+        return "canary_pair_start_source_not_verified"
     dispatch = snapshot.dispatch_authority
     if not dispatch or not epic_plan_subscription.is_subscription_source(
         dispatch.budget_source_fingerprint
@@ -303,12 +362,7 @@ async def _approval_blocker(
     if reason := await _predecessor_refusal(db, target):
         return reason
     if target.control and (
-        reason := await control.approval_refusal(
-            db,
-            row,
-            version,
-            followup=target.control.incident_order_id == control.FOLLOWUP_ORDER,
-        )
+        reason := await _control_approval_refusal(db, target.control, row, version)
     ):
         return reason
     if target.successor and (
@@ -320,10 +374,37 @@ async def _approval_blocker(
     return await subscription_review_blocker(db, snapshot, target.owner_principal_id)
 
 
+async def _control_approval_refusal(
+    db: aiosqlite.Connection, spec: CanaryControl, row, version: str
+) -> str:
+    if spec.incident_order_id == control.REPAIR_ORDER:
+        return await control.repair_link_refusal(db, row, version)
+    return await control.approval_refusal(
+        db, row, version, followup=spec.incident_order_id == control.FOLLOWUP_ORDER
+    )
+
+
+async def _record_control(
+    db: aiosqlite.Connection, spec: CanaryControl, version: str
+) -> bool:
+    if spec.incident_order_id == control.REPAIR_ORDER:
+        return await control.record_repair(db, APPROVAL_TASK, version)
+    return await control.record(
+        db,
+        APPROVAL_TASK,
+        version,
+        followup=spec.incident_order_id == control.FOLLOWUP_ORDER,
+    )
+
+
 async def _predecessor_refusal(db: aiosqlite.Connection, target: CanaryTarget) -> str:
     if target.control:
         if reason := await control.submission_guard_refusal(db):
             return reason
+        if target.control.incident_order_id == control.REPAIR_ORDER:
+            return await control.repair_incident_refusal(
+                db, APPROVAL_TASK, target.owner_principal_id
+            )
         return await control.incident_refusal(
             db,
             APPROVAL_TASK,
@@ -604,12 +685,7 @@ async def approve(db, version: str, identity: config.TokenIdentity):
             )
         ):
             epic_plan._refuse("canary_successor_link_mismatch")
-        if target.control and not await control.record(
-            db,
-            APPROVAL_TASK,
-            version,
-            followup=target.control.incident_order_id == control.FOLLOWUP_ORDER,
-        ):
+        if target.control and not await _record_control(db, target.control, version):
             epic_plan._refuse(control.ALREADY_APPROVED)
         await repo.insert_event(
             db,
@@ -699,12 +775,7 @@ async def active(db: aiosqlite.Connection, *, task_id: int | None = None):
     if reason := await _predecessor_refusal(db, target):
         epic_plan._refuse(reason)
     if target.control and (
-        reason := await control.approval_refusal(
-            db,
-            row,
-            version,
-            followup=target.control.incident_order_id == control.FOLLOWUP_ORDER,
-        )
+        reason := await _control_approval_refusal(db, target.control, row, version)
     ):
         epic_plan._refuse(reason)
     if target.successor and (

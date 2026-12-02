@@ -112,8 +112,11 @@ class CanaryControl(BaseModel):
 
     project_mapping: CanaryProjectMapping
     k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
-    incident_order_id: Literal[45] | None = Field(
+    incident_order_id: Literal[45, 46] | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    hub_pair_start_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
 
 
