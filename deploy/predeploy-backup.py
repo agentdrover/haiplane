@@ -25,7 +25,9 @@ import hashlib
 import os
 import re
 import sqlite3
+import stat
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -33,8 +35,19 @@ import urllib.parse
 PREFIX = "predeploy-"
 TMP_PREFIX = ".predeploy-"
 NAME_RE = re.compile(r"^predeploy-\d{8}T\d{6}Z-[0-9a-z]+(?:-\d+)?\.db\.gz$")
+WORK_PREFIX = ".predeploy-work-"
+WORK_NAME_RE = re.compile(r"^\.predeploy-work-[a-z0-9_]{8}(?:\.discard)?$")
+WORK_FILES = frozenset(
+    {
+        "snapshot.db",
+        "snapshot.db-journal",
+        "snapshot.db-wal",
+        "snapshot.db-shm",
+        "snapshot.db.gz",
+    }
+)
 
-_tmp_paths = []
+_work_path = None
 _lock = threading.Lock()
 _armed = True
 
@@ -43,28 +56,62 @@ def _one_line(text):
     return " ".join(str(text).split())[:300]
 
 
+def _remove_workspace(path):
+    descriptor = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.geteuid():
+            return
+        names = os.listdir(descriptor)
+        for name in names:
+            if name not in WORK_FILES:
+                return
+            child = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            if not stat.S_ISREG(child.st_mode):
+                return
+        for name in names:
+            os.unlink(name, dir_fd=descriptor)
+        if os.path.samestat(info, os.lstat(path)):
+            os.rmdir(path)
+    finally:
+        os.close(descriptor)
+
+
 def _cleanup():
-    for path in list(_tmp_paths):
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            try:
-                os.unlink(path + suffix)
-            except OSError:
-                pass
+    global _work_path
+    if _work_path is None:
+        return
+    detached = _work_path + ".discard"
+    try:
+        # Late opens by SQLite or gzip can no longer recreate the old path.
+        os.rename(_work_path, detached)
+        _work_path = None
+        _remove_workspace(detached)
+    except OSError:
+        # Keep a remaining workspace eligible for the regular retention pass.
+        pass
+
+
+def _finish_locked(code, line):
+    _cleanup()
+    try:
+        sys.stdout.write(_one_line(line) + "\n")
+        sys.stdout.flush()
+    finally:
+        os._exit(code)
 
 
 def finish(code, line):
     """Print the single result line, remove partial files, leave at once."""
     with _lock:
-        _cleanup()
-        sys.stdout.write(_one_line(line) + "\n")
-        sys.stdout.flush()
-        os._exit(code)
+        _finish_locked(code, line)
 
 
 def abort(code, line):
     """Called from helper threads: once the file is published it is a no-op."""
-    if _armed:
-        finish(code, line)
+    with _lock:
+        if _armed:
+            _finish_locked(code, line)
 
 
 def fail(reason):
@@ -94,8 +141,6 @@ def _ensure_dir(path):
         info = os.lstat(path)
     except OSError as exc:
         fail("каталог бэкапов %s недоступен: %s" % (path, exc.strerror))
-    import stat
-
     if not stat.S_ISDIR(info.st_mode):
         fail("%s не каталог" % path)
     if info.st_uid != os.geteuid():
@@ -107,13 +152,11 @@ def _ensure_dir(path):
             fail("не удалось выставить 0700 на %s: %s" % (path, exc.strerror))
 
 
-def _new_tmp(directory, suffix):
-    import tempfile
-
-    fd, path = tempfile.mkstemp(prefix=TMP_PREFIX, suffix=suffix, dir=directory)
-    os.close(fd)  # mkstemp creates the file 0600
-    _tmp_paths.append(path)
-    return path
+def _new_workspace(directory):
+    global _work_path
+    with _lock:
+        _work_path = tempfile.mkdtemp(prefix=WORK_PREFIX, dir=directory)
+        return _work_path
 
 
 def _copy_database(db, raw):
@@ -168,7 +211,15 @@ def _publish(gz, directory, stem):
         except FileExistsError:
             continue
         return final
-    fail("не удалось подобрать уникальное имя файла")
+    raise OSError("не удалось подобрать уникальное имя файла")
+
+
+def _commit_archive(gz, directory, stem):
+    global _armed
+    with _lock:
+        final = _publish(gz, directory, stem)
+        _armed = False
+        return final
 
 
 def _retention(directory, keep):
@@ -181,17 +232,22 @@ def _retention(directory, keep):
             pass
     cutoff = time.time() - 3600
     for name in os.listdir(directory):
+        if not name.startswith(TMP_PREFIX):
+            continue
         path = os.path.join(directory, name)
-        if name.startswith(TMP_PREFIX) and path not in _tmp_paths:
-            try:
-                if os.lstat(path).st_mtime < cutoff:
-                    os.unlink(path)
-            except OSError:
-                pass
+        try:
+            info = os.lstat(path)
+            if info.st_uid != os.geteuid() or info.st_mtime >= cutoff:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                os.unlink(path)
+            elif WORK_NAME_RE.fullmatch(name) and stat.S_ISDIR(info.st_mode):
+                _remove_workspace(path)
+        except OSError:
+            pass
 
 
 def main():
-    global _armed
     started = time.time()
     db = os.environ.get("BACKUP_DB", "")
     if not db:
@@ -216,8 +272,6 @@ def main():
         finish(0, "skipped (базы нет по пути %s: первая установка)" % db)
     except OSError as exc:
         fail("путь базы %s не читается: %s" % (db, exc.strerror))
-    import stat
-
     if not stat.S_ISREG(info.st_mode):
         fail("%s не обычный файл" % db)
 
@@ -227,8 +281,9 @@ def main():
     os.umask(0o077)
     _ensure_dir(directory)
 
-    raw = _new_tmp(directory, ".db.tmp")
-    gz = _new_tmp(directory, ".gz.tmp")
+    workspace = _new_workspace(directory)
+    raw = os.path.join(workspace, "snapshot.db")
+    gz = os.path.join(workspace, "snapshot.db.gz")
     try:
         _copy_database(db, raw)
     except sqlite3.Error as exc:
@@ -239,20 +294,19 @@ def main():
         fail("сжатие: %s" % exc)
 
     stem = "%s%s-%s" % (PREFIX, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), sha)
-    final = _publish(gz, directory, stem)
-    _armed = False
+    final = _commit_archive(gz, directory, stem)
     timer.cancel()
     _cleanup()
-    _tmp_paths[:] = []
     _retention(directory, keep)
     size = os.path.getsize(final)
     seconds = int(time.time() - started)
     finish(0, "ok %s size=%d integrity=ok seconds=%d" % (final, size, seconds))
 
 
-try:
-    main()
-except SystemExit:
-    raise
-except BaseException as exc:  # noqa: BLE001 - any surprise is a failed backup, not a silent pass
-    fail("%s: %s" % (type(exc).__name__, exc))
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - any surprise is a failed backup, not a silent pass
+        fail("%s: %s" % (type(exc).__name__, exc))
