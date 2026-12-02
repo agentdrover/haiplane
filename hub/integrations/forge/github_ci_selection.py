@@ -6,7 +6,7 @@ import asyncio
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote
 
 from hub.integrations.protocols import CIProbeOutcome, CIProbeResult
@@ -20,6 +20,21 @@ WORKFLOW_BLOBS = {
     "bec1443cb1890775c3e11d1d2858eafe3c5fcb55": False,  # pragma: allowlist secret
     "f602fcbfef42ed6b93cd703ca0d48517f0b33a2e": True,  # pragma: allowlist secret
 }
+FOUR_PACKAGE_WORKFLOW_A = (
+    "4984628110288c008b8e1627c19fe8853aee8694"  # pragma: allowlist secret
+)
+FOUR_PACKAGE_WORKFLOW_B = (
+    "094995f5cfe881fc32af28a2b59e5a976bd6ed11"  # pragma: allowlist secret
+)
+FOUR_PACKAGE_SUITE_BLOBS = {
+    FOUR_PACKAGE_WORKFLOW_A: "2d29f3591d5003efdf92b2f80ce12bee8ddb90b8",  # pragma: allowlist secret
+    FOUR_PACKAGE_WORKFLOW_B: "825037740a2ff0dce646c9f3c8edb62ce786f8bb",  # pragma: allowlist secret
+}
+FOUR_PACKAGE_TRANSITIONS = {
+    (FOUR_PACKAGE_WORKFLOW_A, FOUR_PACKAGE_WORKFLOW_A),
+    (FOUR_PACKAGE_WORKFLOW_B, FOUR_PACKAGE_WORKFLOW_A),
+    (FOUR_PACKAGE_WORKFLOW_B, FOUR_PACKAGE_WORKFLOW_B),
+}  # (head workflow, base workflow)
 WORKFLOW_ID = 397248744
 HOSTED_COLLECTOR = "Collect Hub evidence"
 K8_COLLECTOR = "Collect Hub evidence on k8"
@@ -62,7 +77,9 @@ MAX_JOB_ATTEMPTS = 40
 MAX_CONCURRENT_READS = 8
 PROBE_TIMEOUT = 45
 Get = Callable[[str], Awaitable[tuple[Any, bool]]]
+GetArchive = Callable[[int], Awaitable[bytes | None]]
 Facts = dict[str, Any]
+ReadValue = TypeVar("ReadValue")
 
 
 class Unverified(Exception):
@@ -340,12 +357,18 @@ async def policy_proof(
         read(get, f"{workflow}?ref={base}"),
         branch_proof(get, api, base, base_ref),
     )
-    if not all(
-        isinstance(blob, dict) and blob.get("sha") in WORKFLOW_BLOBS
-        for blob in (head_blob, base_blob)
+    head_id = head_blob.get("sha") if isinstance(head_blob, dict) else None
+    base_id = base_blob.get("sha") if isinstance(base_blob, dict) else None
+    if (
+        not isinstance(head_id, str)
+        or not isinstance(base_id, str)
+        or (
+            (head_id, base_id) not in FOUR_PACKAGE_TRANSITIONS
+            and not (head_id in WORKFLOW_BLOBS and base_id in WORKFLOW_BLOBS)
+        )
     ):
         raise Unverified("workflow version is outside the audited CI profile")
-    return head_blob["sha"], base_blob["sha"]
+    return head_id, base_id
 
 
 def _validate_history_run(run: Facts, sha: str) -> None:
@@ -605,20 +628,26 @@ async def _profile_result(
 
 
 async def equivalent_probe(
-    get: Get, pr: int, contract_fingerprint: str
+    get: Get,
+    pr: int,
+    contract_fingerprint: str,
+    *,
+    get_archive: GetArchive | None = None,
 ) -> CIProbeResult | None:
     """Return None when ordinary PR checks should decide."""
     api = f"repos/{PILOT_REPO}"
     interrupted: set[str] = set()
     capacity = asyncio.Semaphore(MAX_CONCURRENT_READS)
-    active: set[asyncio.Future[tuple[Any, bool]]] = set()
+    active: set[asyncio.Future[Any]] = set()
     finished = False
 
-    async def track_evidence_read(endpoint: str) -> tuple[Any, bool]:
+    async def track_evidence(
+        endpoint: str, fetch: Callable[[], Awaitable[ReadValue]]
+    ) -> ReadValue:
         async with capacity:
             if finished:
                 raise asyncio.CancelledError
-            request = asyncio.ensure_future(get(endpoint))
+            request = asyncio.ensure_future(fetch())
             active.add(request)
             try:
                 return await request
@@ -628,9 +657,27 @@ async def equivalent_probe(
             finally:
                 active.discard(request)
 
+    async def track_evidence_read(endpoint: str) -> tuple[Any, bool]:
+        return await track_evidence(endpoint, lambda: get(endpoint))
+
+    async def track_archive(artifact_id: int) -> bytes | None:
+        fetch = get_archive
+        if fetch is None:
+            raise Unverified("GitHub PR event download is unavailable")
+        try:
+            return await track_evidence(
+                f"artifact {artifact_id}", lambda: fetch(artifact_id)
+            )
+        except Exception as exc:
+            raise Unverified(
+                f"could not download GitHub PR event artifact {artifact_id}"
+            ) from exc
+
     try:
         async with asyncio.timeout(PROBE_TIMEOUT):
-            return await _equivalent(track_evidence_read, api, pr, contract_fingerprint)
+            return await _equivalent(
+                track_evidence_read, api, pr, contract_fingerprint, track_archive
+            )
     except TimeoutError:
         endpoints = ", ".join(sorted(interrupted))
         return CIProbeResult(
@@ -653,13 +700,23 @@ async def equivalent_probe(
 
 
 async def _equivalent(
-    get: Get, api: str, pr: int, contract_fingerprint: str
+    get: Get,
+    api: str,
+    pr: int,
+    contract_fingerprint: str,
+    get_archive: GetArchive | None,
 ) -> CIProbeResult | None:
+    from hub.integrations.forge import github_ci_four_packages
+
     pull_path = f"{api}/pulls/{pr}"
-    ref, sha, base_ref, base = refs = pr_refs(await read(get, pull_path))
+    pull = await read(get, pull_path)
+    ref, sha, base_ref, base = refs = pr_refs(pull)
     run_path = f"{api}/actions/runs?head_sha={sha}"
     runs = await pages(get, run_path, "workflow_runs")
     selection = _select(runs, ref, sha, pr)
+    strict_first = selection is None
+    if selection is None:
+        selection = await _first_four_package_pr(get, api, runs, refs, pull, pr)
     if selection is None or isinstance(selection, CIProbeResult):
         return selection
     if contract_fingerprint != PILOT_CONTRACT:
@@ -678,9 +735,18 @@ async def _equivalent(
         optional = ordinary and run.get("event") == "workflow_dispatch"
         if blocked := bound.normalize(run, histories[run["id"]], optional=optional):
             return blocked
-    result = await _profile_result(
-        get, api, selection, histories, bound, collector=WORKFLOW_BLOBS[policy[0]]
-    )
+    if policy[0] in FOUR_PACKAGE_SUITE_BLOBS:
+        result = await github_ci_four_packages.prove(
+            get, get_archive, api, pr, pull, policy, selection, histories, checks
+        )
+    else:
+        if strict_first:
+            raise Unverified(
+                "four-package PR requires audited head and base workflow pins"
+            )
+        result = await _profile_result(
+            get, api, selection, histories, bound, collector=WORKFLOW_BLOBS[policy[0]]
+        )
     if blocked := _independent(list(bound.by_id.values()), statuses):
         return blocked
     await _recheck(get, pull_path, run_path, refs, runs)
@@ -691,6 +757,8 @@ async def _equivalent(
         raise Unverified("workflow version changed during the probe")
     if snapshot != fresh_snapshot:
         raise Unverified("independent checks or statuses changed during the probe")
+    if policy[0] in FOUR_PACKAGE_SUITE_BLOBS:
+        github_ci_four_packages.require_unchanged_pull(pull, await read(get, pull_path))
     return result
 
 
@@ -714,9 +782,44 @@ def _ordinary_pr(
         return blocked
     if not dispatches and all(_first_attempt(run) for run in runs):
         return None
+    return _successful_pr(relevant, ref, sha, pr)
+
+
+async def _first_four_package_pr(
+    get: Get,
+    api: str,
+    runs: list[Facts],
+    refs: tuple[str, str, str, str],
+    pull: Facts,
+    pr: int,
+) -> Facts | None:
+    # GitHub executes the merge ref, which can inherit a newer workflow from base.
+    ref, sha, _, base = refs
+    merge = pull.get("merge_commit_sha")
+    if not isinstance(merge, str) or not SHA.fullmatch(merge):
+        raise Unverified("PR merge commit is missing")
+    versions = await asyncio.gather(
+        *(
+            read(get, f"{api}/contents/{WORKFLOW}?ref={pin}")
+            for pin in sorted({sha, base, merge})
+        )
+    )
+    if not all(
+        isinstance(item, dict)
+        and isinstance(item.get("sha"), str)
+        and SHA.fullmatch(item["sha"])
+        for item in versions
+    ):
+        raise Unverified("PR workflow version is unreadable")
+    if any(item["sha"] in FOUR_PACKAGE_SUITE_BLOBS for item in versions):
+        return _successful_pr(runs, ref, sha, pr)
+    return None
+
+
+def _successful_pr(runs: list[Facts], ref: str, sha: str, pr: int) -> Facts:
     eligible = [
         run
-        for run in relevant
+        for run in runs
         if canonical(run, ref, sha)
         and run.get("event") == "pull_request"
         and run.get("conclusion") == "success"
