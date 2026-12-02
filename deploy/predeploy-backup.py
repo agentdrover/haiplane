@@ -222,16 +222,22 @@ def _commit_archive(gz, directory, stem):
         return final
 
 
-def _retention(directory, keep):
-    """Only after a successful publish; only predeploy-* names (nightly files are not ours)."""
-    names = sorted(n for n in os.listdir(directory) if NAME_RE.match(n))
-    for name in names[:-keep] if len(names) > keep else []:
+def _retention(directory, keep, published):
+    """Best-effort cleanup; the archive just published always occupies one slot."""
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return
+    published_name = os.path.basename(published)
+    names = sorted(n for n in entries if n != published_name and NAME_RE.match(n))
+    expired = max(0, len(names) - (keep - 1))
+    for name in names[:expired]:
         try:
             os.unlink(os.path.join(directory, name))
         except OSError:
             pass
     cutoff = time.time() - 3600
-    for name in os.listdir(directory):
+    for name in entries:
         if not name.startswith(TMP_PREFIX):
             continue
         path = os.path.join(directory, name)
@@ -297,8 +303,8 @@ def main():
     final = _commit_archive(gz, directory, stem)
     timer.cancel()
     _cleanup()
-    _retention(directory, keep)
     size = os.path.getsize(final)
+    _retention(directory, keep, final)
     seconds = int(time.time() - started)
     finish(0, "ok %s size=%d integrity=ok seconds=%d" % (final, size, seconds))
 

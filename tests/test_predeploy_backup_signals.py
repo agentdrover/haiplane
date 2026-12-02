@@ -2,12 +2,14 @@
 
 import importlib.util
 import os
+import select
 import sqlite3
+import subprocess
+import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,44 +56,75 @@ def test_abort_detaches_workspace_before_late_open(backup, monkeypatch, tmp_path
     assert list(tmp_path.iterdir()) == []
 
 
-def test_abort_waits_until_new_workspace_is_registered(backup, monkeypatch, tmp_path):
-    created = Event()
-    release_creation = Event()
-    cancellation_started = Event()
-    temporary_directory = backup.tempfile.mkdtemp
-    observed = []
+def test_liveness_eof_between_workspace_creation_and_registration(tmp_path):
+    database = tmp_path / "hub.db"
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("CREATE TABLE fixture(id INTEGER)")
+    directory = tmp_path / "backups"
+    script = """
+import runpy
+import sys
+import threading
+from pathlib import Path
 
-    def create_and_pause(*args, **kwargs):
-        workspace = temporary_directory(*args, **kwargs)
-        created.set()
-        assert release_creation.wait(timeout=10)
-        return workspace
+backup = runpy.run_path(sys.argv[1])
+state = backup["main"].__globals__
+original_mkdtemp = state["tempfile"].mkdtemp
+waiting = threading.Event()
 
-    def interrupt():
-        cancellation_started.set()
-        backup.abort(143, "fixture EOF")
+class ObservedLock:
+    def __init__(self):
+        self.lock = threading.Lock()
 
-    def stop_after_cleanup(code, _line):
-        observed.append((code, backup._work_path))
-        backup._cleanup()
+    def __enter__(self):
+        if self.lock.locked():
+            waiting.set()
+        self.lock.acquire()
 
-    monkeypatch.setattr(backup.tempfile, "mkdtemp", create_and_pause)
-    monkeypatch.setattr(backup, "_finish_locked", stop_after_cleanup)
-    with ThreadPoolExecutor(max_workers=2) as threads:
-        create = threads.submit(backup._new_workspace, tmp_path)
+    def __exit__(self, *_args):
+        self.lock.release()
+
+def create(*args, **kwargs):
+    path = original_mkdtemp(*args, **kwargs)
+    (Path(path) / "snapshot.db").touch()
+    print("workspace created", file=sys.stderr, flush=True)
+    if not waiting.wait(15):
+        raise RuntimeError("EOF watcher never reached the registration lock")
+    return path
+
+state["_lock"] = ObservedLock()
+state["tempfile"].mkdtemp = create
+backup["main"]()
+"""
+    env = {
+        **os.environ,
+        "BACKUP_DB": str(database),
+        "BACKUP_DIR": str(directory),
+        "BACKUP_LIVENESS": "1",
+        "BACKUP_TIMEOUT": "45",
+    }
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(SCRIPT)],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as process:
+        assert process.stdin is not None and process.stderr is not None
         try:
-            assert created.wait(timeout=10)
-            cancel = threads.submit(interrupt)
-            assert cancellation_started.wait(timeout=10)
-            assert backup._lock.locked()
-            assert backup._work_path is None
+            readable, _, _ = select.select([process.stderr], [], [], 15)
+            assert readable and process.stderr.readline() == b"workspace created\n"
+            process.stdin.close()
+            process.stdin = None
+            stdout, stderr = process.communicate(timeout=20)
         finally:
-            release_creation.set()
-        workspace = create.result(timeout=10)
-        cancel.result(timeout=10)
-
-    assert observed == [(143, workspace)]
-    assert list(tmp_path.iterdir()) == []
+            if process.poll() is None:
+                process.kill()
+    assert process.returncode == 143, stderr
+    assert stdout.decode().splitlines() == [
+        "failed (деплой оборван: сигнал или обрыв канала, снимок прерван)"
+    ]
+    assert list(directory.iterdir()) == []
 
 
 def test_early_eof_removes_the_source_before_publication(backup, monkeypatch, tmp_path):
@@ -130,6 +163,58 @@ def test_late_eof_preserves_the_published_snapshot(backup, monkeypatch, tmp_path
     assert list(tmp_path.iterdir()) == [final]
 
 
+@pytest.mark.parametrize("fail_listing", [False, True])
+def test_retention_preserves_the_archive_just_published(
+    backup, monkeypatch, tmp_path, fail_listing
+):
+    database = tmp_path / "hub.db"
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("CREATE TABLE fixture(id INTEGER)")
+    directory = tmp_path / "backups"
+    directory.mkdir()
+    collision = directory / "predeploy-20261202T000000Z-fixture.db.gz"
+    collision.write_bytes(b"earlier archive")
+    result = []
+
+    def finish_locked(code, line):
+        result.append((code, line))
+
+    monkeypatch.setenv("BACKUP_DB", str(database))
+    monkeypatch.setenv("BACKUP_DIR", str(directory))
+    monkeypatch.setenv("BACKUP_KEEP", "1")
+    monkeypatch.setenv("BACKUP_SHA", "fixture")
+    monkeypatch.setenv("BACKUP_LIVENESS", "0")
+    monkeypatch.setattr(
+        backup,
+        "time",
+        SimpleNamespace(
+            time=time.time,
+            gmtime=time.gmtime,
+            strftime=lambda *_args: "20261202T000000Z",
+        ),
+    )
+    monkeypatch.setattr(backup, "_finish_locked", finish_locked)
+    normal_listdir = os.listdir
+
+    def listdir(path):
+        if fail_listing and path == str(directory):
+            raise PermissionError("fixture cannot list archives")
+        return normal_listdir(path)
+
+    previous_umask = os.umask(0o077)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(backup.os, "listdir", listdir)
+            backup.main()
+    finally:
+        os.umask(previous_umask)
+
+    final = directory / "predeploy-20261202T000000Z-fixture-2.db.gz"
+    expected = {collision, final} if fail_listing else {final}
+    assert set(directory.iterdir()) == expected
+    assert result[0][0] == 0
+
+
 def test_retention_removes_only_eligible_workspaces(backup, tmp_path):
     def workspace(name, child, *, age):
         path = tmp_path / name
@@ -156,7 +241,7 @@ def test_retention_removes_only_eligible_workspaces(backup, tmp_path):
     for path in (old, latest, nightly):
         path.write_bytes(b"fixture")
 
-    backup._retention(tmp_path, keep=1)
+    backup._retention(tmp_path, keep=1, published=latest)
 
     assert not orphan.exists() and not discard.exists() and not legacy_temp.exists()
     assert not old.exists()
