@@ -1,0 +1,412 @@
+"""Exercise the signed Hub handoff on a migrated, isolated database."""
+
+import json
+import re
+import socket
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from hub import config, repository as repo
+from hub import db as hub_db
+from hub.db import fetchall
+from hub.integrations import local_reviewer, review_snapshot
+from hub.integrations.protocols import SnapshotArchive
+from hub.services import (
+    admin,
+    ci_trust,
+    epic_plan_canary,
+    epic_plan_cursor,
+    epic_plan_dispatch,
+    epic_plan_k8,
+    epic_plan_subscription,
+    epic_plan_transport,
+    executor_orders,
+    review_dispatch,
+)
+from tests import submit_dry_run_support as support
+from tests.test_auto_verdict import _CLEAN_REVIEW
+from tests.test_epic_plan_dispatch import _new_connection
+from tests.test_epic_plan_production_transport import keys as keys, pilot as pilot
+from tests.test_epic_plan_production_transport import (
+    prepared as prepared,
+    production_canary as production_canary,
+)
+from tests.test_executor_orders import _code_of
+
+
+@pytest.fixture
+async def flow(client, db, keys, production_canary, prepared, tmp_path, monkeypatch):
+    def no_network(*args, **kwargs):
+        raise AssertionError("The isolated scenario attempted external networking")
+
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", no_network)
+    monkeypatch.setattr(socket, "getaddrinfo", no_network)
+    monkeypatch.setattr(config, "AUTO_APPROVE_MAX_CLASS", "off")
+
+    target, owner, _ = production_canary
+    task_id = target["task_id"]
+    project = await repo.resolve_project_for_task(db, task_id)
+    policy = json.loads(project["gate_policy"])
+    policy.update(ci_before_submit="off", verdict="human")
+    await repo.update_project(
+        db, project["id"], workspace_path=str(tmp_path), gate_policy=json.dumps(policy)
+    )
+    await db.commit()
+    forge = support.world()
+    tip = support.tip_of(target["branch"])
+
+    reviewer = prepared[2]
+    profile = epic_plan_subscription.configured_profiles().review
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", str(tmp_path))
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", str(reviewer))
+    monkeypatch.setattr(review_snapshot, "wanted", lambda: True)
+    (tmp_path / local_reviewer.SPOOL_HEARTBEAT).write_text(
+        json.dumps(
+            {
+                "capabilities": {
+                    "job_versions": [local_reviewer.JOB_VERSION_SUBSCRIPTION],
+                    "subscription_terms_fingerprint": profile.evidence().terms_fingerprint,
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(
+        epic_plan_transport, "review_transport", epic_plan_cursor.configured_route
+    )
+
+    async def snapshot_order(
+        connection, row, *, force_model, defer_access_code, principal_id, **_
+    ):
+        assert defer_access_code and principal_id == reviewer
+        code = "test-deferred-review-code"
+        return review_dispatch.ReviewOrder(
+            force_model,
+            "lite",
+            [],
+            review_dispatch._delivery_block(
+                row["id"], code, review_dispatch.instance_base_url().rstrip("/")
+            ),
+            "",
+            "",
+            SimpleNamespace(state="fixture", passed=()),
+            access_code=code,
+            snapshot=SnapshotArchive(tip, b"synthetic-checkout"),
+        )
+
+    async def synthetic_review(prompt, timeout, archive, **kwargs):
+        code = re.search(r'"code":"([^"]+)"', prompt).group(1)
+        redeemed = await client.post("/api/auth/chat-pair/redeem", json={"code": code})
+        assert redeemed.status_code == 200
+        report = await client.post(
+            f"/api/tasks/{task_id}/machine-review",
+            headers={"Authorization": f"Bearer {redeemed.json()['token']}"},
+            json={
+                **_CLEAN_REVIEW,
+                "agent": "pilot-independent-reviewer",
+                "model": profile.model,
+                "expected_generation": 1,
+                "reviewed_sha": tip,
+            },
+        )
+        assert report.status_code == 200
+        return local_reviewer.LocalRun(0, "", 0, False, 1)
+
+    # Synthetic forge/snapshot and provider boundary. The gates, dispatch,
+    # credentials and report intake are exercised through their real paths.
+    monkeypatch.setattr(review_dispatch, "prepare_review_order", snapshot_order)
+    grok = AsyncMock(side_effect=synthetic_review)
+    monkeypatch.setattr(local_reviewer, "_run_via_runner", grok)
+    codex = AsyncMock(return_value=tip)
+    draft = await epic_plan_canary.read(db, owner)
+    decision = await epic_plan_canary.approve(db, draft.version, owner)
+    order_id, reason = await epic_plan_dispatch.start_next(db)
+    assert order_id is not None, reason
+    host = await executor_orders.get_host(db, "k8")
+    host_key = await admin.create_api_key(db, host["principal_id"], name="synthetic-k8")
+    host_headers = {"Authorization": f"Bearer {host_key['plaintext_key']}"}
+    return SimpleNamespace(
+        task_id=task_id,
+        target=target,
+        tip=tip,
+        order_id=order_id,
+        decision=decision,
+        codex=codex,
+        grok=grok,
+        forge=forge,
+        reviewer=reviewer,
+        keys=keys,
+        host_headers=host_headers,
+    )
+
+
+async def test_lost_ack_reconciles_without_a_second_effect(
+    client, db, db_dsn, flow, monkeypatch
+):
+    from hub import app as hub_app
+
+    @asynccontextmanager
+    async def idle_mcp(_app):
+        yield
+
+    monkeypatch.setattr(config, "HUB_DB_PATH", Path(db_dsn))
+    monkeypatch.setattr(hub_db, "HUB_DB_PATH", Path(db_dsn))
+    monkeypatch.setattr(hub_app, "_register_plugins", lambda: None)
+    monkeypatch.setattr(
+        hub_app, "start_poller", lambda _: SimpleNamespace(cancel=lambda: None)
+    )
+    monkeypatch.setattr(
+        hub_app,
+        "_mcp_streamable_app",
+        SimpleNamespace(router=SimpleNamespace(lifespan_context=idle_mcp)),
+    )
+    app = hub_app.app
+    orders = "/api/executor-hosts/k8/orders"
+    async with hub_app.lifespan(app):
+        first_connection = app.state.db
+        # Drop the response to the first delivery before restarting the app.
+        first = await client.get(
+            orders, params={"admission_version": "2"}, headers=flow.host_headers
+        )
+        assert first.status_code == 200
+    async with hub_app.lifespan(app):
+        assert app.state.db is not first_connection
+        replacement, reason = await epic_plan_dispatch.start_next(app.state.db)
+        assert replacement is None and reason == "canary_executor_already_reserved"
+        second = await client.get(
+            orders, params={"admission_version": "2"}, headers=flow.host_headers
+        )
+        assert second.status_code == 200
+    assert (
+        [offer["id"] for offer in first.json()["orders"]]
+        == [offer["id"] for offer in second.json()["orders"]]
+        == [flow.order_id]
+    )
+    assert (
+        len(
+            await fetchall(
+                db, "SELECT id FROM executor_orders WHERE task_id=?", (flow.task_id,)
+            )
+        )
+        == 1
+    )
+    assert not await fetchall(db, "SELECT action FROM epic_plan_k8_effects")
+    flow.codex.assert_not_awaited()
+    flow.grok.assert_not_awaited()
+
+
+async def _run_to_submit(client, db, flow):
+    orders = "/api/executor-hosts/k8/orders"
+    offer_reply = await client.get(
+        orders, params={"admission_version": "2"}, headers=flow.host_headers
+    )
+    assert offer_reply.status_code == 200
+    [offer] = offer_reply.json()["orders"]
+    assert offer["id"] == flow.order_id
+    code = _code_of(SimpleNamespace(client=client, keys=flow.keys), offer)
+    session = await client.post(
+        f"{orders}/{flow.order_id}/redeem",
+        json={"code": code},
+        headers=flow.host_headers,
+    )
+    assert session.status_code == 200
+    headers = {"Authorization": f"Bearer {session.json()['token']}"}
+    assert (await client.get("/api/whoami", headers=headers)).status_code == 200
+    session_id = "isolated-signed-run"
+    registered = await client.post(
+        "/api/sessions/register", json={"session_id": session_id}, headers=headers
+    )
+    assert registered.status_code == 200
+    task = await repo.get_task(db, flow.task_id)
+    assert (task["status"], task["executor_run_id"]) == ("open", None)
+    response = await client.post(
+        f"/api/tasks/{flow.task_id}/pair-start",
+        headers=headers,
+        json={
+            "session_id": session_id,
+            "git_mode": "remote",
+            "branch_slug": "verification",
+            "plan": "Execute the signed fixture and submit its exact result",
+        },
+    )
+    if response.status_code != 200:
+        flow.codex.assert_not_awaited()
+        flow.grok.assert_not_awaited()
+        assert not await fetchall(db, "SELECT action FROM epic_plan_k8_effects")
+        assert not await fetchall(
+            db, "SELECT sha FROM submissions WHERE task_id=?", (flow.task_id,)
+        )
+    assert response.status_code == 200, (
+        f"pair-start gate: HTTP {response.status_code}, {response.json().get('detail')}"
+    )
+    assert (response.json()["status"], response.json()["branch"]) == (
+        "running",
+        flow.target["branch"],
+    )
+    phase = await epic_plan_k8.check_phase(db, "k8", flow.order_id, "before_exec")
+    use = epic_plan_k8.Use(
+        version=2,
+        action="exec",
+        context=offer["quota_context"],
+        account_fingerprint=phase["subscription_account_fingerprint"],
+        terms_fingerprint=phase["subscription_terms_fingerprint"],
+    )
+    assert (await epic_plan_k8.authorize(db, "k8", flow.order_id, use))[
+        "status"
+    ] == "ready"
+    result = await flow.codex(flow.target["starting_sha"])
+    completed = use.model_copy(
+        update={"action": "completed", "thread_fingerprint": "c" * 64}
+    )
+    assert (await epic_plan_k8.authorize(db, "k8", flow.order_id, completed))[
+        "status"
+    ] == "recorded"
+
+    payload = {
+        "branch": flow.target["branch"],
+        "expected_sha": result,
+        "summary": "Synthetic signed result",
+        "model": "gpt-6.2-sol",
+    }
+    return headers, payload
+
+
+async def _submit_once(client, db, flow, headers, payload):
+    first = await support.submit(
+        client, flow.task_id, payload, headers=headers, dry=False
+    )
+    assert first.status_code == 200, first.json().get("detail")
+    second = await support.submit(
+        client, flow.task_id, payload, headers=headers, dry=False
+    )
+    assert second.status_code == 200, second.json().get("detail")
+    assert (
+        second.json()["submission_generation"],
+        second.json()["submission_sha"],
+    ) == (1, flow.tip)
+    [receipt] = await fetchall(db, "SELECT sha FROM epic_plan_submission_receipts")
+    assert receipt["sha"] == flow.tip
+    flow.codex.assert_awaited_once()
+
+
+@pytest.mark.parametrize("bad_proof", ["red", "wrong-sha", "unverified"])
+async def test_review_requires_verified_ci_on_the_submission(
+    client, db, flow, bad_proof
+):
+    headers, payload = await _run_to_submit(client, db, flow)
+    flow.forge.fake.zip_down = bad_proof == "unverified"
+    await support.post_ci(
+        client,
+        flow.forge,
+        flow.task_id,
+        "f" * 40 if bad_proof == "wrong-sha" else flow.tip,
+        conclusion="failure" if bad_proof == "red" else "success",
+    )
+    refusal = await support.submit(
+        client, flow.task_id, payload, headers=headers, dry=False
+    )
+    assert (refusal.status_code, refusal.json()["detail"]["reason"]) == (
+        422,
+        "ci_before_submit_unproven",
+    )
+    await epic_plan_dispatch.sweep(db)
+    await review_dispatch.wait_for_local_runs()
+    assert not await fetchall(
+        db, "SELECT sha FROM submissions WHERE task_id=?", (flow.task_id,)
+    )
+    assert not await fetchall(
+        db, "SELECT id FROM review_dispatches WHERE task_id=?", (flow.task_id,)
+    )
+    flow.grok.assert_not_awaited()
+
+
+async def test_subscription_order_delivers_one_review(client, db, db_dsn, flow):
+    headers, payload = await _run_to_submit(client, db, flow)
+    await support.post_ci(client, flow.forge, flow.task_id, flow.tip)
+    assert await ci_trust.pass_gap(db, flow.task_id, flow.tip) is None
+    [receipt] = await fetchall(
+        db,
+        "SELECT head_sha, trust, trust_final, validation_status "
+        "FROM ci_report_attempts WHERE task_id=?",
+        (flow.task_id,),
+    )
+    assert tuple(receipt) == (flow.tip, "verified", 1, "pass")
+    await _submit_once(client, db, flow, headers, payload)
+    delivered = await client.post(
+        f"/api/executor-hosts/k8/orders/{flow.order_id}/report",
+        json={"outcome": "submitted", "sha": flow.tip, "branch": flow.target["branch"]},
+        headers=flow.host_headers,
+    )
+    assert delivered.status_code == 200, delivered.json().get("detail")
+    async with _new_connection(db_dsn) as restarted:
+        assert await executor_orders.sweep_executor_orders(restarted) == 1
+        await epic_plan_dispatch.sweep(restarted)
+    replay = await support.submit(
+        client, flow.task_id, payload, headers=headers, dry=False
+    )
+    assert replay.status_code == 200 and replay.json()["submission_sha"] == flow.tip
+    await review_dispatch.wait_for_local_runs()
+    flow.codex.assert_awaited_once()
+    flow.grok.assert_awaited_once()
+    [report] = await fetchall(
+        db,
+        "SELECT principal_id,reviewed_sha,submission_generation,pin_verified,incomplete "
+        "FROM machine_reviews WHERE task_id=?",
+        (flow.task_id,),
+    )
+    assert tuple(report) == (flow.reviewer, flow.tip, 1, 1, 0)
+    [dispatch] = await fetchall(
+        db,
+        "SELECT status FROM review_dispatches WHERE task_id=?",
+        (flow.task_id,),
+    )
+    assert dispatch["status"] == "done"
+    [order] = await fetchall(
+        db,
+        "SELECT id, state, close_reason FROM executor_orders WHERE task_id=?",
+        (flow.task_id,),
+    )
+    assert tuple(order) == (flow.order_id, "closed", "submitted")
+    [submission] = await fetchall(
+        db, "SELECT sha, generation FROM submissions WHERE task_id=?", (flow.task_id,)
+    )
+    assert tuple(submission) == (flow.tip, 1)
+    [worker] = await fetchall(
+        db,
+        "SELECT id, actor_principal_id, send_count, ceiling_cents "
+        "FROM epic_plan_work WHERE executor_order_id=?",
+        (flow.order_id,),
+    )
+    assert worker["actor_principal_id"] != flow.reviewer
+    assert (worker["send_count"], worker["ceiling_cents"]) == (1, 0)
+    effects = await fetchall(
+        db,
+        "SELECT action FROM epic_plan_k8_effects WHERE work_id=? ORDER BY action",
+        (worker["id"],),
+    )
+    assert [effect["action"] for effect in effects] == ["completed", "exec"]
+    print(
+        "ISOLATED_E2E",
+        json.dumps(
+            {
+                "order": order["id"],
+                "close_reason": order["close_reason"],
+                "submission_sha": submission["sha"],
+                "generation": submission["generation"],
+                "ci_trust": receipt["trust"],
+                "ci_final": receipt["trust_final"],
+                "validation": receipt["validation_status"],
+                "review_status": dispatch["status"],
+                "executor_principal": worker["actor_principal_id"],
+                "reviewer_principal": flow.reviewer,
+                "codex_calls": flow.codex.await_count,
+                "grok_calls": flow.grok.await_count,
+                "effects": [effect["action"] for effect in effects],
+            },
+            sort_keys=True,
+        ),
+    )
