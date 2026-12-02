@@ -1074,7 +1074,7 @@ class GitHubForge:
             from hub.integrations.forge.github_ci_four_packages import ARCHIVE_LIMIT
 
             async def fetch_ci_evidence(endpoint: str) -> tuple[Any, bool]:
-                return await self._api_json(endpoint, repo=repo)
+                return await self._api_json(endpoint, repo=repo, retry_transient=True)
 
             async def fetch_pr_event(artifact_id: int) -> bytes | None:
                 return await self.ci_artifact_zip(
@@ -1242,8 +1242,19 @@ class GitHubForge:
             "head_repository": str(head_repo.get("full_name") or ""),
         }
 
-    async def _api_json(self, endpoint: str, *, repo: str | None) -> tuple[Any, bool]:
+    async def _api_json(
+        self, endpoint: str, *, repo: str | None, retry_transient: bool = False
+    ) -> tuple[Any, bool]:
         """``(json, absent)``: ``(None, False)`` — не смогли; ``(None, True)`` — нет."""
+        if retry_transient:
+            from hub.integrations.forge.github_ci_transport import read_json
+
+            return await read_json(
+                lambda: _gh(
+                    "api", endpoint, repo=repo, check=False, timeout=_CI_READ_TIMEOUT
+                ),
+                self._api_missing,
+            )
         rc, out, err = await _gh(
             "api", endpoint, repo=repo, check=False, timeout=_CI_READ_TIMEOUT
         )
