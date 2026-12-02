@@ -40,7 +40,7 @@
     {% if plan.snapshot.canary_control %}
     {% set control = plan.snapshot.canary_control %}
     {% set mapping = control.project_mapping %}
-    <dt>Контроль после инцидента</dt><dd>{% if control.incident_order_id %}Закрытый заказ №45 · <a href="/tasks/2499">#2499</a>{% else %}Закрытый заказ №44 · <a href="/tasks/2492">#2492</a>{% endif %}. Один новый заказ без повторных вызовов.</dd>
+    <dt>Контроль после инцидента</dt><dd>{% if control.incident_order_id == 46 %}Закрытый заказ №46 · <a href="/tasks/2503">#2503</a>{% elif control.incident_order_id == 45 %}Закрытый заказ №45 · <a href="/tasks/2499">#2499</a>{% else %}Закрытый заказ №44 · <a href="/tasks/2492">#2492</a>{% endif %}. Один новый заказ без повторных вызовов.</dd>
     <dt>Привязка проекта на k8</dt><dd>{{ mapping.repository }} · {{ mapping.base_branch }} · поколение <code>{{ mapping.generation }}</code></dd>
     <dt>SHA-256 привязки</dt><dd><code style="overflow-wrap:anywhere">{{ mapping.file_sha256 }}</code></dd>
     <dt>Версия исходников на k8</dt><dd><code>{{ control.k8_release_sha }}</code></dd>
