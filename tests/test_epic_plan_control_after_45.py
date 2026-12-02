@@ -244,6 +244,10 @@ async def test_followup_refuses_env_pins_without_database_delivery(
         epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
     ):
         await canary.approve(db, draft.version, owner)
+    assert not await fetchall(db, "SELECT 1 FROM epic_plan_canary_control_followup")
+    assert not await fetchall(
+        db, "SELECT 1 FROM epic_plan_decisions WHERE version=?", (draft.version,)
+    )
     assert not await fetchall(db, "SELECT 1 FROM executor_orders WHERE id>45")
 
 
@@ -283,6 +287,14 @@ async def test_concurrent_approval_and_crash_cannot_duplicate_effect(
             FIX_RELEASE,
             key_name="fixture follow-up",
         )
+        await db.execute("UPDATE tasks SET status='running' WHERE id=2501")
+        await db.commit()
+        assert await dispatch.start_next(db, mapping_lease=lease) == (
+            None,
+            "plan_dependency_delivery_unverified",
+        )
+        await db.execute("UPDATE tasks SET status='completed' WHERE id=2501")
+        await db.commit()
         result = await asyncio.gather(
             dispatch.start_next(db, mapping_lease=lease),
             dispatch.start_next(second, mapping_lease=lease),
@@ -294,6 +306,22 @@ async def test_concurrent_approval_and_crash_cannot_duplicate_effect(
     restarted = await connect(db_dsn)
     try:
         assert (await dispatch.start_next(restarted, mapping_lease=lease))[0] is None
+        await restarted.execute(
+            """UPDATE executor_orders SET state='closed',close_reason='session_gone',
+                 code_ciphertext='',closed_at=datetime('now') WHERE id=46"""
+        )
+        await restarted.execute(
+            """UPDATE executor_runs SET outcome='aborted',finished_at=datetime('now')
+               WHERE id=(SELECT executor_run_id FROM executor_orders WHERE id=46)"""
+        )
+        await repo.update_task(
+            restarted, OTHER_TASK, status="open", executor_run_id=None
+        )
+        await restarted.commit()
+        assert await dispatch.start_next(restarted, mapping_lease=lease) == (
+            None,
+            "canary_executor_already_reserved",
+        )
         await _revoke(restarted, owner, draft.version)
         assert (await dispatch.start_next(restarted, mapping_lease=lease))[0] is None
     finally:

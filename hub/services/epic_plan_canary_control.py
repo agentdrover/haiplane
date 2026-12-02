@@ -161,9 +161,8 @@ async def record(
            SELECT 45,id FROM epic_plan_decisions WHERE epic_id=? AND version=?
            ON CONFLICT(incident_order_id) DO NOTHING"""
         if followup
-        else """INSERT INTO epic_plan_canary_control(incident_order_id,decision_id)
-           SELECT 44,id FROM epic_plan_decisions WHERE epic_id=? AND version=?
-           ON CONFLICT(incident_order_id) DO NOTHING""",
+        else """INSERT OR IGNORE INTO epic_plan_canary_control(incident_order_id,decision_id)
+           SELECT 44,id FROM epic_plan_decisions WHERE epic_id=? AND version=?""",
         (approval_task, version),
     ) as cursor:
         return cursor.rowcount == 1
