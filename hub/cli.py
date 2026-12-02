@@ -903,6 +903,7 @@ def _add_state_submit_args(parser: argparse.ArgumentParser) -> None:
 
 
 def cmd_submit_review(args: argparse.Namespace) -> int:
+    """Pass the expected SHA and the caller's token to the same API as k8."""
     body: dict[str, Any] = {}
     if args.agent:
         body["agent"] = args.agent

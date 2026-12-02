@@ -29,7 +29,13 @@ from hub import repository as repo
 from hub.mcp_envelope import enrich_error_payload
 from hub.models import TaskSubmitReview
 from hub.outcome_hint import OutcomeHintView
-from hub.services import finding_outcome, gate_pipeline, lifecycle, path_notices
+from hub.services import (
+    epic_plan_submission,
+    finding_outcome,
+    gate_pipeline,
+    lifecycle,
+    path_notices,
+)
 from hub.services import project_policy as policy
 from hub.services.result_kind import is_state
 
@@ -163,11 +169,18 @@ async def _notices(state: lifecycle.SubmitContext, generation: int) -> list[str]
 
 
 async def dry_run_submit(
-    db, task_id: int, body: TaskSubmitReview | None = None
+    db,
+    task_id: int,
+    body: TaskSubmitReview | None = None,
+    *,
+    submission_identity: config.TokenIdentity | None = None,
 ) -> SubmitDryRunView:
     """Пробная сдача pair-задачи: тот же отказ, что у настоящей, и ни одной записи."""
+    from hub.services.epic_plan_submission_receipt import reply
     from hub.services.network_receipt_submission import refuse_ordinary_submission
 
+    if await reply(db, task_id, body, submission_identity):
+        return SubmitDryRunView(same_sha_noop=True)
     await refuse_ordinary_submission(db, task_id)
     row = await repo.get_task(db, task_id)
     if not row:
@@ -176,14 +189,22 @@ async def dry_run_submit(
     if is_state(task):
         raise state_task_refusal(task_id)
     state = lifecycle.SubmitContext(
-        db=db, task_id=task_id, task=task, body=body or TaskSubmitReview(), dry_run=True
+        db=db,
+        task_id=task_id,
+        task=task,
+        body=body or TaskSubmitReview(),
+        dry_run=True,
+        submission_identity=submission_identity,
     )
+    if await epic_plan_submission.prepare(state):
+        return SubmitDryRunView(same_sha_noop=True, passed_steps=[])
     passed: list[str] = []
     await _run(state, lifecycle.SUBMIT_STEPS_BEFORE_SAME_SHA_CHECK, passed)
     if state.same_sha_noop:
         await _same_sha(state, passed)
     else:
         await _run(state, lifecycle.SUBMIT_STEPS_AFTER_SAME_SHA_CHECK, passed)
+        await epic_plan_submission.prepare_ci(state)
     generation = int(task.get("submission_generation") or 0)
     return SubmitDryRunView(
         same_sha_noop=state.same_sha_noop,
