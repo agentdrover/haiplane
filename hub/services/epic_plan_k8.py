@@ -224,7 +224,9 @@ async def _awaiting_effect_reconciliation(db, work_id: int) -> bool:
     )
 
 
-async def _quota_receipt(db, work_id: int, use: Use, previous: dict) -> dict:
+async def _quota_receipt(
+    db, work_id: int, use: Use, previous: dict, *, allow_retry: bool
+) -> dict:
     thread = use.thread_fingerprint
     effect = "exec" if thread is None else "resume"
     rows = await fetchall(
@@ -252,7 +254,12 @@ async def _quota_receipt(db, work_id: int, use: Use, previous: dict) -> dict:
     await db.execute(
         """INSERT INTO epic_plan_k8_quota_receipts
            (work_id,effect,thread_fingerprint,may_retry) VALUES (?,?,?,?)""",
-        (work_id, effect, thread, use.action == "quota_rejected_before_effect"),
+        (
+            work_id,
+            effect,
+            thread,
+            allow_retry and use.action == "quota_rejected_before_effect",
+        ),
     )
     await quota.record_wait(db, use.context.binding)
     return {"status": "recorded"}
@@ -273,7 +280,9 @@ async def _retry_effect(db, work_id: int, use: Use) -> bool:
         return change.rowcount == 1
 
 
-async def _record_effect(db, work_id: int, use: Use) -> dict | None:
+async def _record_effect(
+    db, work_id: int, use: Use, *, allow_retry: bool
+) -> dict | None:
     observed = await fetchall(
         db,
         "SELECT action,thread_fingerprint FROM epic_plan_k8_effects WHERE work_id=?",
@@ -286,7 +295,7 @@ async def _record_effect(db, work_id: int, use: Use) -> dict | None:
         "quota_rejected_before_effect",
         "quota_recovered",
     ):
-        return await _quota_receipt(db, work_id, use, previous)
+        return await _quota_receipt(db, work_id, use, previous, allow_retry=allow_retry)
     if use.action == "exec":
         allowed = thread is None and not ({"completed", "resume"} & previous.keys())
     elif use.action == "completed":
@@ -303,7 +312,7 @@ async def _record_effect(db, work_id: int, use: Use) -> dict | None:
     else:
         allowed = thread is not None and previous.get("completed") == thread
     if allowed and use.action in ("exec", "resume") and use.action in previous:
-        if await _retry_effect(db, work_id, use):
+        if allow_retry and await _retry_effect(db, work_id, use):
             return None
         allowed = False
     if not allowed or use.action in previous:
@@ -327,9 +336,14 @@ async def authorize(
             or use.terms_fingerprint != grant.subscription_terms_fingerprint
         ):
             raise _refused(409, "subscription_effect_binding_changed")
-        if decision.snapshot.canary_successor and use.action == "resume":
+        single_turn = bool(decision.snapshot.canary_control)
+        if (
+            single_turn or decision.snapshot.canary_successor
+        ) and use.action == "resume":
             raise _refused(409, "subscription_effect_not_available")
         if use.action in ("exec", "resume") and await quota.waiting(db, grant.binding):
             raise _refused(409, quota.WAITING)
-        recorded = await _record_effect(db, work["id"], use)
+        recorded = await _record_effect(
+            db, work["id"], use, allow_retry=not single_turn
+        )
         return recorded or _reply(context, grant, "before_exec", ready=True)

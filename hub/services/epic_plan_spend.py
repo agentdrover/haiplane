@@ -244,6 +244,7 @@ async def canary_predecessor_refusal(
               )
               AND d.approved_principal_id = :owner_id
               AND json_type(d.snapshot, '$.canary_replacement') IS NULL
+              AND json_type(d.snapshot, '$.canary_control') IS NULL
               AND json_extract(d.snapshot, '$.terms.billing_mode') = 'included_only'
               AND json_extract(d.snapshot, '$.terms.total_cents') = 0
               AND json_array_length(d.snapshot, '$.nodes') = 1

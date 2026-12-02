@@ -298,8 +298,12 @@ async def _locked_refusal(
     ):
         return "canary_executor_already_reserved"
     if (
-        decision.snapshot.canary_replacement or decision.snapshot.canary_successor
-    ) and await epic_plan_canary.replacement_target_started(db, binding.task_id):
+        decision.snapshot.canary_replacement
+        or decision.snapshot.canary_successor
+        or decision.snapshot.canary_control
+    ) and await epic_plan_canary.new_target_started(
+        db, binding.task_id, independent=decision.snapshot.canary_control is not None
+    ):
         return "canary_target_already_started"
     if blocker := await epic_plan.start_blocker(db, binding.task_id):
         return str(blocker["reason"])
@@ -495,7 +499,9 @@ async def _mapping_refusal(
     lease: epic_plan_mapping.MappingLease | None,
 ) -> str:
     transition = (
-        decision.snapshot.canary_replacement or decision.snapshot.canary_successor
+        decision.snapshot.canary_replacement
+        or decision.snapshot.canary_successor
+        or decision.snapshot.canary_control
     )
     if lease is None:
         return "canary_mapping_lease_required" if transition else ""
