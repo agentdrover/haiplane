@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 from collections import Counter, deque
+from unittest.mock import Mock
 
 import pytest
 
@@ -96,10 +97,15 @@ async def test_fails_closed_without_retrying_authoritative_errors(
 
 
 @pytest.mark.asyncio
-async def test_preserves_limits_and_cancels_pending_reads(monkeypatch):
+@pytest.mark.parametrize("cancel_with_deadline", [False, True])
+async def test_preserves_limits_and_cancels_pending_reads(
+    monkeypatch, cancel_with_deadline
+):
     assert (proof.PROBE_TIMEOUT, proof.MAX_CONCURRENT_READS) == (140, 8)
     children = []
     saturated = asyncio.Event()
+    deadline = asyncio.timeout(None)
+    cancel_counts = Counter()
     real_spawn = asyncio.create_subprocess_exec
 
     async def capture(*args, **kwargs):
@@ -109,33 +115,52 @@ async def test_preserves_limits_and_cancels_pending_reads(monkeypatch):
             saturated.set()
         return child
 
-    async def pending_read(_path):
-        return await transport.read_json(
-            lambda: proc.run(
-                sys.executable,
-                "-c",
-                "import time; time.sleep(30)",
-                check=False,
-                timeout=20,
-            ),
-            github.GitHubForge._api_missing,
-        )
+    async def pending_read(path):
+        try:
+            return await transport.read_json(
+                lambda: proc.run(
+                    sys.executable,
+                    "-c",
+                    "import time; time.sleep(30)",
+                    check=False,
+                    timeout=20,
+                ),
+                github.GitHubForge._api_missing,
+            )
+        except asyncio.CancelledError:
+            cancel_counts[path] = asyncio.current_task().cancelling()
+            raise
 
     async def parallel_reads(get, api, pr, contract, get_archive):
         return await asyncio.gather(*(get(str(i)) for i in range(20)))
 
     monkeypatch.setattr(proc.asyncio, "create_subprocess_exec", capture)
     monkeypatch.setattr(proof, "_equivalent", parallel_reads)
+    probe_asyncio = Mock(wraps=asyncio)
+    probe_asyncio.CancelledError = asyncio.CancelledError
+    probe_asyncio.timeout.return_value = deadline
+    monkeypatch.setattr(proof, "asyncio", probe_asyncio)
     parent = asyncio.create_task(
         proof.equivalent_probe(pending_read, 268, proof.PILOT_CONTRACT)
     )
     try:
         await asyncio.wait_for(saturated.wait(), timeout=10)
-        parent.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await parent
+        if cancel_with_deadline:
+            deadline.reschedule(asyncio.get_running_loop().time())
+            result = await parent
+            assert (result.outcome, result.reason) == (
+                CIProbeOutcome.unavailable,
+                "ci_equivalence_timeout",
+            )
+        else:
+            parent.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await parent
+        probe_asyncio.timeout.assert_called_once_with(140)
         assert len(children) == proof.MAX_CONCURRENT_READS
         assert all(child.returncode is not None for child in children)
+        assert len(cancel_counts) == proof.MAX_CONCURRENT_READS
+        assert set(cancel_counts.values()) == {1}
     finally:
         if not parent.done():
             parent.cancel()
@@ -143,3 +168,46 @@ async def test_preserves_limits_and_cancels_pending_reads(monkeypatch):
         for child in children:
             if child.returncode is None:
                 await proc.kill_process_group(child)
+
+
+@pytest.mark.asyncio
+async def test_probe_deadline_closes_the_retry_delay(monkeypatch):
+    deadline = asyncio.timeout(None)
+    pauses = []
+    requests = []
+    resumed = []
+
+    async def request():
+        requests.append("GET")
+        return proc.TIMEOUT_RC, "", "deadline exceeded"
+
+    async def delay(seconds):
+        pauses.append(seconds)
+        deadline.reschedule(asyncio.get_running_loop().time())
+        try:
+            await asyncio.Future()
+        finally:
+            resumed.append(asyncio.current_task().cancelling())
+
+    async def equivalent(get, api, pr, contract, get_archive):
+        return await get("actions/evidence")
+
+    probe_asyncio = Mock(wraps=asyncio)
+    probe_asyncio.CancelledError = asyncio.CancelledError
+    probe_asyncio.timeout.return_value = deadline
+    transport_asyncio = Mock(wraps=asyncio)
+    transport_asyncio.sleep.side_effect = delay
+    monkeypatch.setattr(proof, "asyncio", probe_asyncio)
+    monkeypatch.setattr(proof, "_equivalent", equivalent)
+    monkeypatch.setattr(transport, "asyncio", transport_asyncio)
+
+    result = await proof.equivalent_probe(
+        lambda _path: transport.read_json(request, github.GitHubForge._api_missing),
+        268,
+        proof.PILOT_CONTRACT,
+    )
+    assert (result.outcome, result.reason) == (
+        CIProbeOutcome.unavailable,
+        "ci_equivalence_timeout",
+    )
+    assert (requests, pauses, resumed) == (["GET"], [0.2], [1])
