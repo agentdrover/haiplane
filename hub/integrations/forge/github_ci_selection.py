@@ -75,7 +75,7 @@ MAX_PAGES = 10
 MAX_ATTEMPTS = 10
 MAX_JOB_ATTEMPTS = 40
 MAX_CONCURRENT_READS = 8
-PROBE_TIMEOUT = 45
+PROBE_TIMEOUT = 140
 Get = Callable[[str], Awaitable[tuple[Any, bool]]]
 GetArchive = Callable[[int], Awaitable[bytes | None]]
 Facts = dict[str, Any]
@@ -650,12 +650,15 @@ async def equivalent_probe(
             request = asyncio.ensure_future(fetch())
             active.add(request)
             try:
-                return await request
+                # The probe owns cancellation. Cancelling again while a child
+                # reaps its process group could interrupt that cleanup.
+                return await asyncio.shield(request)
             except asyncio.CancelledError:
                 interrupted.add(endpoint)
                 raise
             finally:
-                active.discard(request)
+                if request.done():
+                    active.discard(request)
 
     async def track_evidence_read(endpoint: str) -> tuple[Any, bool]:
         return await track_evidence(endpoint, lambda: get(endpoint))
