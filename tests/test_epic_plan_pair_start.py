@@ -107,13 +107,16 @@ async def _claim(client, pair):
     )
 
 
-@pytest.mark.parametrize("claim_first", [False, True])
+@pytest.mark.parametrize("start_mode", ["direct", "claim", "claim_with_whitespace"])
 async def test_redeemed_signed_order_starts_and_submits(
-    client, db, signed_pair, claim_first
+    client, db, signed_pair, start_mode
 ):
     s = signed_pair
+    session_id = s.args["session_id"]
     assert (await _holder(db, s.task_id))[0:2] == ("open", None)
-    if claim_first:
+    if start_mode == "claim_with_whitespace":
+        s.args["session_id"] = session_id + " \n"
+    if start_mode != "direct":
         claim = await _claim(client, s)
         assert claim.status_code == 200, claim.json().get("detail")
         assert (await _holder(db, s.task_id))[:4] == (
@@ -128,7 +131,7 @@ async def test_redeemed_signed_order_starts_and_submits(
         "running",
         s.run,
         s.actor,
-        s.args["session_id"],
+        session_id,
         s.branch,
     )
     tip = support.tip_of(s.branch)

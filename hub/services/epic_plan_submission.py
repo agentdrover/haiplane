@@ -215,7 +215,7 @@ def _pair_claim_matches(
         task["status"] == "claimed"
         and task["executor_run_id"] == work["run_id"]
         and task["implementer_principal_id"] == caller.principal_id
-        and task["claim_session_id"] == session_id
+        and (task["claim_session_id"] or "").strip() == session_id
         and bool(task["claim_nonce"])
         and task["claim_nonce"] == work["live_claim_nonce"]
     )
