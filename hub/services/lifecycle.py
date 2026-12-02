@@ -59,6 +59,7 @@ from hub.integrations.registry import plugins
 from hub.services.gate_pipeline import Step, capped_at_warn, policy, run_steps
 from hub.services import (
     epic_plan_submission,
+    epic_plan_submission_receipt,
     accepted_delivery_retry,
     archive_guard,
     behavior_snapshot,
@@ -3252,8 +3253,8 @@ async def _step_pin_submission_sha(state: SubmitContext) -> None:
     state.submission_sha, state.sha_reason = await resolve_branch_tip(
         state.db, state.task_id, state.task.get("branch") or ""
     )
-    if state.signed_order is not None:
-        await epic_plan_submission.prepare_ci(state)
+    if getattr(state, "signed_order", None) is not None:
+        epic_plan_submission.require_expected_tip(state)
         return
     await expected_sha_gate.refuse_unless_head_is_expected(state)  # #1937
     # #1687: the CI report for this commit is checked against GitHub NOW, also a rerun nobody
@@ -3322,6 +3323,8 @@ async def _step_same_sha_from_review_is_current(state: SubmitContext) -> None:
     ``resubmitted_from_review``, было бы другим, более широким правилом —
     его здесь нет.
     """
+    if getattr(state, "signed_order", None) is not None:
+        return  # The signed-order CAS owns concurrent replay.
     if (
         state.resubmitted_from_review
         and state.submission_sha
@@ -3599,6 +3602,10 @@ async def submit_for_review(
     generation counts, so the bump here retires the previous verdict rather
     than smuggling work past it.
     """
+    if receipt := await epic_plan_submission_receipt.reply(
+        db, task_id, body, submission_identity
+    ):
+        return receipt
     row = await repo.get_task(db, task_id)
     if not row:
         raise HTTPException(404, "task not found")
@@ -3636,6 +3643,7 @@ async def submit_for_review(
         return await _same_sha_noop_response(state)
 
     await run_steps(state, SUBMIT_STEPS_AFTER_SAME_SHA_CHECK)
+    await epic_plan_submission.prepare_ci(state)
     try:
         return await _apply_submission(state)
     except _SameShaRaced as raced:

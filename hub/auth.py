@@ -321,6 +321,12 @@ def chat_pair_route_allowed(
     )
     allow = _ALLOW_BY_KIND.get(kind, _CHAT_PAIR_ALLOWED)
     bound = getattr(identity, "chat_pair_task_id", None) if identity else None
+    if kind == config.SIGNED_SUBMISSION_RECEIPT_KIND:
+        return (
+            bound is not None
+            and method == "POST"
+            and path == f"/api/tasks/{bound}/submit-review"
+        )
     probe = "GET" if method == "HEAD" else method
     for allowed_method, pattern in allow:
         if probe != allowed_method:
@@ -747,9 +753,18 @@ async def _resolve_chat_pair(request: Request, token: str) -> TokenIdentity | No
     try:
         from hub.services.chat_pair import resolve_session
 
-        return await resolve_session(
+        identity = await resolve_session(
             db_conn, token, dsn=getattr(request.app.state, "dsn", None)
         )
+        if identity or request.method != "POST":
+            return identity
+        if match := re.fullmatch(
+            r"/api/tasks/([1-9][0-9]{0,17})/submit-review", request.url.path
+        ):
+            from hub.services.epic_plan_submission_receipt import resolve
+
+            return await resolve(db_conn, int(match[1]), token)
+        return None
     except Exception:
         return None
 

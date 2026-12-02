@@ -211,6 +211,8 @@ async def bind(
             refuse(BINDING)
         return None
     caller = _identity(identity, task["id"], body.agent)
+    if body.accept_areas:
+        refuse(BINDING)
     work = await _work(db, task["id"], caller)
     if work is None:
         refuse(BINDING)
@@ -265,10 +267,15 @@ async def require_ci(
         raise _unproven(sha, "нет финальной квитанции о текущей попытке прогона")
 
 
-async def prepare_ci(state: "SubmitContext") -> None:
-    db, task_id, sha = state.db, state.task_id, state.submission_sha
-    if sha != state.body.expected_sha:
+def require_expected_tip(state: "SubmitContext") -> None:
+    if state.submission_sha != state.body.expected_sha:
         refuse(BINDING)
+
+
+async def prepare_ci(state: "SubmitContext") -> None:
+    if state.signed_order is None:
+        return
+    db, task_id, sha = state.db, state.task_id, state.submission_sha
     visible = await ci_trust.preview_report(db, task_id, sha, require_fresh=True)
     fp = await ci_contract.fingerprint_for_task(db, task_id)
     row = visible.row or {}
@@ -299,8 +306,8 @@ async def require_receipt_for_done(
 
 async def record(db: aiosqlite.Connection, bound: BoundOrder, sha: str) -> None:
     await db.execute(
-        "INSERT INTO epic_plan_submission_receipts(work_id,sha) VALUES (?,?)",
-        (bound.work_id, sha),
+        "INSERT INTO epic_plan_submission_receipts(work_id,sha,session_id) VALUES (?,?,?)",
+        (bound.work_id, sha, bound.session_id),
     )
 
 

@@ -17,6 +17,9 @@ MIGRATIONS = [
         """CREATE TABLE IF NOT EXISTS epic_plan_submission_receipts (
             work_id INTEGER PRIMARY KEY REFERENCES epic_plan_work(id) ON DELETE CASCADE,
             sha TEXT NOT NULL CHECK(length(sha)=40),
+            session_id INTEGER NOT NULL,
+            replay_token_hash TEXT,
+            replay_expires_at TEXT,
             accepted_at TEXT NOT NULL DEFAULT (datetime('now'))
         )""",
     ),

@@ -798,6 +798,7 @@ CHAT_PAIR_PERMS: frozenset[str] = frozenset(
 
 # Acting principal for kind=implementer (#980). HAIPLANE_CHAT_PAIR_AGENT.
 CHAT_PAIR_AGENT = env_get("CHAT_PAIR_AGENT", "cloud")
+SIGNED_SUBMISSION_RECEIPT_KIND = "signed_submission_receipt"
 
 # Deliberately not _AGENT_DEFAULT_PERMS: that set includes tasks.create, which
 # would let a leaked implementer code post new work. No tasks.human_gate —

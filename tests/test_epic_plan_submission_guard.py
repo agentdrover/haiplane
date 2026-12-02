@@ -19,6 +19,7 @@ from hub.services import (
     chat_pair,
     epic_plan_canary,
     epic_plan_dispatch,
+    epic_plan_gates,
     epic_plan_submission as guard,
     executor_orders,
     host_redeem,
@@ -259,9 +260,16 @@ async def test_submits_once_and_replays_accepted_receipt(
 
     async def revoke_before_dispatch(conn, task_id):
         assert not conn.in_transaction
+        task = dict(await repo.get_task(conn, task_id))
+        signed_review = s.decision.snapshot.dispatch_authority.review_subscription
+        assert (
+            await epic_plan_gates.select_review_model(conn, task, "")
+            == signed_review.model
+        )
         dispatched.append(task_id)
         async with _worker(db_dsn) as other:
             await _revoke(other, s)
+        assert await epic_plan_gates.select_review_model(conn, task, "") is None
         await dispatch(conn, task_id)
 
     monkeypatch.setattr(lifecycle, "_apply_submission", simultaneous)
@@ -337,6 +345,9 @@ async def test_preserves_ordinary_submission_and_existing_launcher_contract(
     payload = result.json()
     assert (payload["submission_generation"], payload["submission_sha"]) == (1, s.tip)
     assert payload["updates"][-1]
+    assert (
+        await epic_plan_canary.active(db, task_id=s.task_id)
+    ).version == s.decision.version
 
 
 async def test_rejects_another_live_session_minted_for_the_same_code(
@@ -435,4 +446,77 @@ async def test_done_update_cannot_create_a_subscription_submission(
         headers=s.headers,
     )
     assert _refusal(answer) == (409, guard.BINDING), answer.text
+    assert support.changed(before, await support.snapshot(db)) == []
+
+
+async def test_receipt_replays_after_native_order_cleanup(client, db, signed_order):
+    s = signed_order
+    await _green(client, db, s)
+    assert (await _submit(client, s)).status_code == 200
+    assert await executor_orders.sweep_executor_orders(db) == 1
+    [order] = await fetchall(
+        db, "SELECT state,close_reason FROM executor_orders WHERE id=?", (s.order_id,)
+    )
+    assert (order["state"], order["close_reason"]) == ("closed", "submitted")
+    [session] = await fetchall(
+        db,
+        "SELECT revoked_at FROM chat_pair_sessions WHERE id=?",
+        (s.identity.chat_pair_session_id,),
+    )
+    assert session["revoked_at"]
+
+    before = await support.snapshot(db)
+    answer = await _submit(client, s)
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["submission_sha"] == s.tip
+    assert (await _submit(client, s, dry=True)).json()["same_sha_noop"] is True
+    assert (
+        await client.post(
+            f"/api/tasks/{s.task_id + 1}/submit-review", headers=s.headers, json=s.body
+        )
+    ).status_code == 401
+    assert _refusal(await _submit(client, s, updates={"expected_sha": "b" * 40})) == (
+        409,
+        guard.BINDING,
+    )
+    assert (await client.get("/api/whoami", headers=s.headers)).status_code == 401
+    assert (
+        await client.post(
+            f"/api/tasks/{s.task_id}/updates",
+            headers=s.headers,
+            json={"kind": "done", "content": "Another write"},
+        )
+    ).status_code == 401
+    assert support.changed(before, await support.snapshot(db)) == []
+
+
+async def test_cleanup_never_reopens_a_previously_revoked_bearer(
+    client, db, signed_order
+):
+    s = signed_order
+    await _green(client, db, s)
+    assert (await _submit(client, s)).status_code == 200
+    await db.execute(
+        "UPDATE chat_pair_sessions SET revoked_at=datetime('now') WHERE id=?",
+        (s.identity.chat_pair_session_id,),
+    )
+    await db.commit()
+    assert await executor_orders.sweep_executor_orders(db) == 1
+    [receipt] = await fetchall(
+        db, "SELECT replay_token_hash FROM epic_plan_submission_receipts"
+    )
+    assert receipt["replay_token_hash"] is None
+    assert (await _submit(client, s)).status_code == 401
+
+
+async def test_signed_submission_cannot_rewrite_the_approved_areas(
+    client, db, signed_order
+):
+    s = signed_order
+    await _green(client, db, s)
+    before = await support.snapshot(db)
+    assert _refusal(await _submit(client, s, updates={"accept_areas": True})) == (
+        409,
+        guard.BINDING,
+    )
     assert support.changed(before, await support.snapshot(db)) == []

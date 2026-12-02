@@ -480,8 +480,10 @@ async def close_order(
     if reason == CLOSE_SUBMITTED:
         # #1783: принятая сдача слота снимает захват её прогона в этой же
         # транзакции — сессии отозваны, слот закрыт, статус review не тронут.
-        from hub.services import run_claim
+        from hub.services import epic_plan_submission_receipt, run_claim
 
+        if order.get("signed_subscription"):
+            await epic_plan_submission_receipt.retain_on_close(db, int(order["id"]))
         await run_claim.release_after_run_closed(
             db, int(order["executor_run_id"]), why=reason
         )
