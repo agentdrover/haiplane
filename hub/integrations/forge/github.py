@@ -1071,12 +1071,24 @@ class GitHubForge:
         contract_fingerprint: str = "",
     ) -> CIProbeResult:
         if (gh_repo or REPO_NAME).lower() == github_ci_selection.PILOT_REPO:
+            from hub.integrations.forge.github_ci_four_packages import ARCHIVE_LIMIT
 
             async def fetch_ci_evidence(endpoint: str) -> tuple[Any, bool]:
                 return await self._api_json(endpoint, repo=repo)
 
+            async def fetch_pr_event(artifact_id: int) -> bytes | None:
+                return await self.ci_artifact_zip(
+                    str(artifact_id),
+                    max_bytes=ARCHIVE_LIMIT,
+                    repo=repo,
+                    gh_repo=gh_repo,
+                )
+
             result = await github_ci_selection.equivalent_probe(
-                fetch_ci_evidence, pr_number, contract_fingerprint
+                fetch_ci_evidence,
+                pr_number,
+                contract_fingerprint,
+                get_archive=fetch_pr_event,
             )
             if result is not None:
                 return result
