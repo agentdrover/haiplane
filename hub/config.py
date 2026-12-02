@@ -798,6 +798,7 @@ CHAT_PAIR_PERMS: frozenset[str] = frozenset(
 
 # Acting principal for kind=implementer (#980). HAIPLANE_CHAT_PAIR_AGENT.
 CHAT_PAIR_AGENT = env_get("CHAT_PAIR_AGENT", "cloud")
+SIGNED_SUBMISSION_RECEIPT_KIND = "signed_submission_receipt"
 
 # Deliberately not _AGENT_DEFAULT_PERMS: that set includes tasks.create, which
 # would let a leaked implementer code post new work. No tasks.human_gate —
@@ -879,6 +880,7 @@ class TokenIdentity:
         "chat_pair_generation",
         "chat_pair_dispatch_id",
         "chat_pair_code_id",
+        "chat_pair_session_id",
         "scopes",
         "scopes_damaged",
         "transport",
@@ -900,6 +902,7 @@ class TokenIdentity:
         scopes: tuple[str, ...] | None = None,
         scopes_damaged: bool = False,
         transport: str = "",
+        chat_pair_session_id: int | None = None,
     ) -> None:
         self.username = username
         self.role = role
@@ -913,6 +916,7 @@ class TokenIdentity:
         # #1946: заказ ревью, под который выдан код этой сессии (None - не знаем).
         self.chat_pair_dispatch_id = chat_pair_dispatch_id
         self.chat_pair_code_id = chat_pair_code_id  # #1946: код выкупа сессии
+        self.chat_pair_session_id = chat_pair_session_id
         # #1644: project slugs an API key is bound to. ``None`` = the key
         # carries no scope (legacy, unrestricted); a damaged ``api_keys.scopes``
         # sets ``scopes_damaged`` so the CI entrances can refuse (fail closed).

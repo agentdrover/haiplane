@@ -1348,7 +1348,9 @@ async def _stored_row(db: Any, task_id: int, head_sha: str) -> dict[str, Any] | 
     return dict(found) if found is not None else None
 
 
-async def preview_report(db: Any, task_id: int, head_sha: str) -> Computed:
+async def preview_report(
+    db: Any, task_id: int, head_sha: str, *, require_fresh: bool = False
+) -> Computed:
     """The projection ``refresh_quietly`` would leave, computed and never saved (#1975).
 
     A dry run reads GitHub like the refresh does, and the gates then read this
@@ -1384,8 +1386,9 @@ async def preview_report(db: Any, task_id: int, head_sha: str) -> Computed:
             # the database holds NOW (``_offline_after_timeout`` with
             # ``reserved=None`` rereads it).
             if waiting_for_lock:
-                stored = await _stored_row(db, task_id, head_sha)
-                row = stored
+                row = (
+                    None if require_fresh else await _stored_row(db, task_id, head_sha)
+                )
             else:
                 row = await _preview_round(db, task_id, head_sha, stored, offline=True)
     except Exception:  # noqa: BLE001 - mirrors refresh_quietly: fail closed
