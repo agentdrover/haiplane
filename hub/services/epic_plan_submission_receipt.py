@@ -26,7 +26,7 @@ WHERE w.task_id=? AND o.state='closed' AND o.close_reason='submitted'
 
 
 async def close_sessions(db: aiosqlite.Connection, order_id: int) -> None:
-    """Keep the live bearer hash for receipt-only replay before claim teardown."""
+    """Revoke write credentials on close. A submitted receipt may keep its live hash."""
     rows = await fetchall(
         db,
         """SELECT receipt.work_id,session.token_hash,session.expires_at
@@ -60,7 +60,7 @@ async def close_sessions(db: aiosqlite.Connection, order_id: int) -> None:
         """UPDATE chat_pair_sessions SET revoked_at=datetime('now')
            WHERE revoked_at IS NULL AND EXISTS (
              SELECT 1 FROM executor_orders o WHERE o.id=? AND o.signed_subscription=1
-               AND o.state='closed' AND o.close_reason='submitted'
+               AND o.state='closed'
                AND o.executor_run_id=chat_pair_sessions.executor_run_id
                AND o.task_id=chat_pair_sessions.bound_task_id
            )""",
@@ -92,6 +92,20 @@ async def revoke_principal(db: aiosqlite.Connection, principal_id: int) -> None:
         + "))",
         bindings,
     )
+
+
+async def revoke_actor_receipts(
+    db: aiosqlite.Connection, principal_id: int, task_id: int | None
+) -> int:
+    result = await db.execute(
+        """UPDATE epic_plan_submission_receipts SET replay_token_hash=NULL,replay_expires_at=NULL
+           WHERE replay_token_hash IS NOT NULL AND work_id IN (
+             SELECT id FROM epic_plan_work WHERE phase='executor' AND actor_principal_id=?
+               AND (? IS NULL OR task_id=?)
+           )""",
+        (principal_id, task_id, task_id),
+    )
+    return int(result.rowcount or 0)
 
 
 async def resolve(

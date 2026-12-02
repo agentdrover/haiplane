@@ -1113,21 +1113,20 @@ async def revoke_sessions(
     the caller names a task.
     """
     kind = (kind or "intake").strip().lower() or "intake"
-    if kind == "implementer" and bound_task_id is not None:
-        cursor = await db.execute(
-            "UPDATE chat_pair_sessions SET revoked_at = datetime('now') "
-            "WHERE principal_id = ? AND kind = ? AND bound_task_id = ? "
-            "AND revoked_at IS NULL",
-            (principal_id, kind, bound_task_id),
-        )
-    else:
-        cursor = await db.execute(
-            "UPDATE chat_pair_sessions SET revoked_at = datetime('now') "
-            "WHERE principal_id = ? AND kind = ? AND revoked_at IS NULL",
-            (principal_id, kind),
-        )
+    task = bound_task_id if kind == "implementer" else None
+    cursor = await db.execute(
+        "UPDATE chat_pair_sessions SET revoked_at = datetime('now') "
+        "WHERE principal_id = ? AND kind = ? AND revoked_at IS NULL "
+        "AND (? IS NULL OR bound_task_id = ?)",
+        (principal_id, kind, task, task),
+    )
+    replay = 0
+    if kind == "implementer":
+        from hub.services.epic_plan_submission_receipt import revoke_actor_receipts
+
+        replay = await revoke_actor_receipts(db, principal_id, task)
     await db.commit()
-    return int(cursor.rowcount or 0)
+    return int(cursor.rowcount or 0) + replay
 
 
 async def return_task_to_open(

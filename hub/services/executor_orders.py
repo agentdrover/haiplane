@@ -477,13 +477,14 @@ async def close_order(
         "WHERE id = ? AND outcome = 'running'",
         (run_outcome, f"заказ хосту закрыт: {reason}", int(order["executor_run_id"])),
     )
-    if reason == CLOSE_SUBMITTED:
-        # #1783: принятая сдача слота снимает захват её прогона в этой же
-        # транзакции — сессии отозваны, слот закрыт, статус review не тронут.
-        from hub.services import epic_plan_submission_receipt, run_claim
+    if order.get("signed_subscription"):
+        from hub.services.epic_plan_submission_receipt import close_sessions
 
-        if order.get("signed_subscription"):
-            await epic_plan_submission_receipt.close_sessions(db, int(order["id"]))
+        await close_sessions(db, int(order["id"]))
+    if reason == CLOSE_SUBMITTED:
+        # #1783: освобождение захвата не меняет статус review.
+        from hub.services import run_claim
+
         await run_claim.release_after_run_closed(
             db, int(order["executor_run_id"]), why=reason
         )

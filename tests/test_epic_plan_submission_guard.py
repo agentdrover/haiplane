@@ -597,3 +597,39 @@ async def test_admin_disable_permanently_revokes_receipt_credential(
     )
     assert receipt["replay_token_hash"] is None
     assert (await _submit(client, s)).status_code == 401
+
+
+async def test_failed_order_close_revokes_write_session_without_a_receipt(
+    client, db, signed_order
+):
+    s = signed_order
+    [order] = await fetchall(
+        db, "SELECT * FROM executor_orders WHERE id=?", (s.order_id,)
+    )
+    assert await executor_orders.close_order(
+        db,
+        dict(order),
+        executor_orders.CLOSE_SESSION_GONE,
+        executor_orders.RUN_OUTCOME_ABORTED,
+    )
+    await db.commit()
+    assert (await client.get("/api/whoami", headers=s.headers)).status_code == 401
+    assert (await _submit(client, s)).status_code == 401
+    assert not await fetchall(db, "SELECT 1 FROM epic_plan_submission_receipts")
+
+
+async def test_official_chat_pair_revoke_removes_a_settled_receipt_credential(
+    client, db, signed_order
+):
+    s = signed_order
+    await _green(client, db, s)
+    assert (await _submit(client, s)).status_code == 200
+    assert await executor_orders.sweep_executor_orders(db) == 1
+    assert (await _submit(client, s)).status_code == 200
+    assert (
+        await chat_pair.revoke_sessions(
+            db, s.identity.principal_id, kind="implementer", bound_task_id=s.task_id
+        )
+        == 1
+    )
+    assert (await _submit(client, s)).status_code == 401

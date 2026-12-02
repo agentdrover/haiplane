@@ -795,6 +795,9 @@ async def authenticate_password(
                 "UPDATE principals SET status = 'locked', updated_at = datetime('now') WHERE id = ?",
                 (row["id"],),
             )
+            from hub.services.epic_plan_submission_receipt import revoke_principal
+
+            await revoke_principal(db, row["id"])
         await db.commit()
         return None
 
