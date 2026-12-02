@@ -36,6 +36,7 @@ async def predecessor_refusal(
              AND json_array_length(d.snapshot,'$.nodes')=1
              AND json_extract(d.snapshot,'$.nodes[0].task_id')=:task
              AND json_type(d.snapshot,'$.canary_successor') IS NULL
+             AND json_type(d.snapshot,'$.canary_control') IS NULL
              AND NOT EXISTS (
                  SELECT 1 FROM epic_plan_canary_successors WHERE successor_decision_id=d.id
              )

@@ -107,6 +107,13 @@ class CanarySuccessor(BaseModel):
     k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
+class CanaryControl(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    project_mapping: CanaryProjectMapping
+    k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class PlanSnapshot(BaseModel):
     schema_version: Literal["1", "2", "3"] = "1"
     epic_id: int
@@ -127,6 +134,9 @@ class PlanSnapshot(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     canary_successor: CanarySuccessor | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    canary_control: CanaryControl | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     nodes: list[PlanNode]
@@ -157,6 +167,9 @@ class CanaryTarget(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     successor: CanarySuccessor | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    control: CanaryControl | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
