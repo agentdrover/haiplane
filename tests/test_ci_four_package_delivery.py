@@ -523,7 +523,7 @@ async def test_forge_downloads_only_exact_archives_with_bounded_size(monkeypatch
     forge = GitHubForge()
     downloaded = []
 
-    async def fake_json(endpoint, *, repo):
+    async def fake_json(endpoint, *, repo, retry_transient=False):
         assert repo == "managed-checkout"
         return await evidence.get(endpoint)
 

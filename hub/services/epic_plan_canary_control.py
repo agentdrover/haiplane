@@ -1,0 +1,130 @@
+"""One independent verification after the closed #2492 incident."""
+
+import re
+from importlib.util import find_spec
+
+import aiosqlite
+
+from hub.db import fetchall
+
+INCIDENT_ORDER = 44
+INCIDENT_TASK = 2492
+# The version is the plan's published document digest. The other pins are Git object IDs.
+INCIDENT_VERSION = "2130fc77af3ae0dd2c0b1a3f387a6fe1018082bd14a961ac131a74885b52d239"  # pragma: allowlist secret
+INCIDENT_STARTING_SHA = (
+    "22bd1e5c015cbe2f718b8532d633a6280f3b082d"  # pragma: allowlist secret
+)
+CONTROL_PARENT = 2488
+K8_RELEASE = "e21db8adfbedb3ae251b9a99cf8b1652291ee0e2"  # pragma: allowlist secret
+UNVERIFIED = "canary_control_incident_unverified"
+ALREADY_APPROVED = "canary_control_already_approved"
+SUBMISSION_GUARD_MISSING = "canary_control_submission_guard_not_installed"
+SUBMISSION_GUARD_PRESENT = find_spec("hub.services.epic_plan_submission") is not None
+
+
+async def submission_guard_refusal(db: aiosqlite.Connection) -> str:
+    if not SUBMISSION_GUARD_PRESENT:
+        return SUBMISSION_GUARD_MISSING
+    installed = await fetchall(
+        db, "SELECT 1 FROM _migrations WHERE name='epic_plan_submission_receipts_2496'"
+    )
+    return "" if installed else SUBMISSION_GUARD_MISSING
+
+
+async def active_session(db: aiosqlite.Connection, task_id: int) -> bool:
+    return bool(
+        await fetchall(
+            db,
+            """SELECT 1 FROM chat_pair_sessions WHERE bound_task_id=?
+           AND revoked_at IS NULL AND julianday(expires_at)>julianday('now') LIMIT 1""",
+            (task_id,),
+        )
+    )
+
+
+async def incident_refusal(
+    db: aiosqlite.Connection, approval_task: int, owner: int
+) -> str:
+    rows = await fetchall(
+        db,
+        """SELECT w.id FROM epic_plan_decisions d
+           JOIN epic_plan_canary_successors prior ON prior.successor_decision_id=d.id
+           JOIN epic_plan_work w ON w.plan_version=d.version
+           JOIN executor_orders o ON o.id=w.executor_order_id
+           JOIN executor_runs r ON r.id=o.executor_run_id
+           JOIN tasks t ON t.id=w.task_id
+           WHERE d.epic_id=:epic AND d.version=:version AND d.approved_principal_id=:owner
+             AND json_type(d.snapshot,'$.canary_successor') IS NOT NULL
+             AND json_extract(d.snapshot,'$.terms.billing_mode')='included_only'
+             AND json_extract(d.snapshot,'$.terms.total_cents')=0
+             AND json_extract(d.snapshot,'$.nodes[0].task_id')=:task
+             AND w.task_id=:task AND w.phase='executor' AND w.generation=1 AND w.attempt=1
+             AND w.host='k8' AND w.sha=:starting_sha
+             AND w.authority_source LIKE 'included-v1:%' AND w.ceiling_cents=0
+             AND w.send_count=1
+             AND o.id=:order_id AND o.task_id=w.task_id AND o.generation=w.generation
+             AND o.host=w.host AND o.state='closed' AND o.close_reason='session_gone'
+             AND o.code_ciphertext='' AND o.session_id IS NOT NULL AND o.pair_code_id IS NOT NULL
+             AND julianday(o.first_redeemed_at)<=julianday(o.closed_at)
+             AND r.task_id=o.task_id AND r.submission_generation=o.generation
+             AND r.slot=o.host AND r.outcome='aborted' AND r.finished_at IS NOT NULL
+             AND t.status='open' AND t.submission_generation=0
+             AND NOT EXISTS (SELECT 1 FROM chat_pair_sessions s
+                 WHERE (s.executor_run_id=r.id OR s.id=o.session_id OR s.code_id=o.pair_code_id)
+                   AND s.revoked_at IS NULL AND julianday(s.expires_at)>julianday('now'))
+             AND NOT EXISTS (SELECT 1 FROM submissions WHERE task_id=t.id)
+             AND NOT EXISTS (SELECT 1 FROM review_dispatches WHERE task_id=t.id)
+             AND NOT EXISTS (SELECT 1 FROM machine_reviews WHERE task_id=t.id)
+             AND NOT EXISTS (SELECT 1 FROM epic_plan_k8_quota_receipts WHERE work_id=w.id)
+             AND (SELECT count(*) FROM epic_plan_work WHERE task_id=t.id)=1
+             AND (SELECT count(*) FROM executor_orders WHERE task_id=t.id)=1
+             AND (SELECT count(*) FROM executor_runs WHERE task_id=t.id)=1""",
+        {
+            "epic": approval_task,
+            "owner": owner,
+            "version": INCIDENT_VERSION,
+            "starting_sha": INCIDENT_STARTING_SHA,
+            "task": INCIDENT_TASK,
+            "order_id": INCIDENT_ORDER,
+        },
+    )
+    if len(rows) != 1:
+        return UNVERIFIED
+    observed = await fetchall(
+        db,
+        "SELECT action,thread_fingerprint FROM epic_plan_k8_effects WHERE work_id=?",
+        (rows[0]["id"],),
+    )
+    effects = {row["action"]: row["thread_fingerprint"] for row in observed}
+    completed = effects.get("completed")
+    if not completed or not re.fullmatch(r"[0-9a-f]{64}", completed):
+        return UNVERIFIED
+    return "" if effects == {"exec": None, "completed": completed} else UNVERIFIED
+
+
+async def approval_refusal(db: aiosqlite.Connection, current, version: str) -> str:
+    rows = await fetchall(
+        db,
+        "SELECT decision_id FROM epic_plan_canary_control WHERE incident_order_id=?",
+        (INCIDENT_ORDER,),
+    )
+    if not rows:
+        # A closed order already used its only executor effect. The latest
+        # decision changes on approval, leaving that historical row intact.
+        return "" if current and current["version"] == INCIDENT_VERSION else UNVERIFIED
+    if (
+        current
+        and current["id"] == rows[0]["decision_id"]
+        and current["version"] == version
+    ):
+        return ""
+    return ALREADY_APPROVED
+
+
+async def record(db: aiosqlite.Connection, approval_task: int, version: str) -> bool:
+    async with db.execute(
+        """INSERT OR IGNORE INTO epic_plan_canary_control(incident_order_id,decision_id)
+           SELECT ?,id FROM epic_plan_decisions WHERE epic_id=? AND version=?""",
+        (INCIDENT_ORDER, approval_task, version),
+    ) as cursor:
+        return cursor.rowcount == 1
