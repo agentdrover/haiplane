@@ -6,23 +6,26 @@ import aiosqlite
 
 from hub.config import SIGNED_SUBMISSION_RECEIPT_KIND, TokenIdentity
 from hub.db import fetchall
-from hub.models import TaskStatus, TaskSubmitReview, TaskView
+from hub.models import TaskSubmitReview, TaskView
 from hub.services.epic_plan_submission import BINDING, IDENTITY, refuse
 
 _CLOSED_RECEIPT: Final = """
 SELECT w.task_id,w.generation,w.actor_principal_id,actor.username,
-       receipt.sha,receipt.session_id,receipt.accepted_at
+       receipt.sha,receipt.session_id,receipt.accepted_at,t.status,t.runtime
 FROM epic_plan_submission_receipts receipt
 JOIN epic_plan_work w ON w.id=receipt.work_id AND w.phase='executor'
+JOIN tasks t ON t.id=w.task_id
 JOIN executor_orders o ON o.id=w.executor_order_id AND o.task_id=w.task_id
   AND o.generation=w.generation AND o.signed_subscription=1
 JOIN principals actor ON actor.id=w.actor_principal_id AND actor.status='active'
+JOIN executor_hosts host ON host.name=o.host AND host.enabled=1
+JOIN principals host_actor ON host_actor.id=host.principal_id AND host_actor.status='active'
 WHERE w.task_id=? AND o.state='closed' AND o.close_reason='submitted'
   AND datetime(receipt.replay_expires_at)>datetime('now')
 """
 
 
-async def retain_on_close(db: aiosqlite.Connection, order_id: int) -> None:
+async def close_sessions(db: aiosqlite.Connection, order_id: int) -> None:
     """Keep the live bearer hash for receipt-only replay before claim teardown."""
     rows = await fetchall(
         db,
@@ -31,6 +34,10 @@ async def retain_on_close(db: aiosqlite.Connection, order_id: int) -> None:
            JOIN epic_plan_work w ON w.id=receipt.work_id AND w.phase='executor'
            JOIN executor_orders o ON o.id=w.executor_order_id AND o.task_id=w.task_id
              AND o.generation=w.generation AND o.signed_subscription=1
+           JOIN principals actor ON actor.id=w.actor_principal_id AND actor.status='active'
+           JOIN executor_hosts host ON host.name=o.host AND host.enabled=1
+           JOIN principals host_actor ON host_actor.id=host.principal_id
+             AND host_actor.status='active'
            JOIN chat_pair_sessions session ON session.id=receipt.session_id
              AND session.id=o.session_id AND session.code_id=o.pair_code_id
              AND session.bound_task_id=w.task_id AND session.bound_generation=w.generation
@@ -49,6 +56,42 @@ async def retain_on_close(db: aiosqlite.Connection, order_id: int) -> None:
                WHERE work_id=? AND replay_token_hash IS NULL""",
             (row["token_hash"], row["expires_at"], row["work_id"]),
         )
+    await db.execute(
+        """UPDATE chat_pair_sessions SET revoked_at=datetime('now')
+           WHERE revoked_at IS NULL AND EXISTS (
+             SELECT 1 FROM executor_orders o WHERE o.id=? AND o.signed_subscription=1
+               AND o.state='closed' AND o.close_reason='submitted'
+               AND o.executor_run_id=chat_pair_sessions.executor_run_id
+               AND o.task_id=chat_pair_sessions.bound_task_id
+           )""",
+        (order_id,),
+    )
+
+
+async def revoke_principal(db: aiosqlite.Connection, principal_id: int) -> None:
+    """Remove receipt and live-session credentials belonging to a disabled actor or host."""
+    affected = """SELECT o.id
+        FROM epic_plan_work w
+        JOIN executor_orders o ON o.id=w.executor_order_id AND o.signed_subscription=1
+        LEFT JOIN executor_hosts host ON host.name=o.host
+        WHERE w.phase='executor' AND (w.actor_principal_id=? OR host.principal_id=?)"""
+    bindings = (principal_id, principal_id)
+    await db.execute(
+        """UPDATE epic_plan_submission_receipts SET replay_token_hash=NULL,replay_expires_at=NULL
+           WHERE replay_token_hash IS NOT NULL AND work_id IN (
+             SELECT id FROM epic_plan_work WHERE executor_order_id IN ("""  # nosec B608 - constant SQL
+        + affected
+        + "))",
+        bindings,
+    )
+    await db.execute(
+        """UPDATE chat_pair_sessions SET revoked_at=datetime('now')
+           WHERE revoked_at IS NULL AND executor_run_id IN (
+             SELECT executor_run_id FROM executor_orders WHERE id IN ("""  # nosec B608 - constant SQL
+        + affected
+        + "))",
+        bindings,
+    )
 
 
 async def resolve(
@@ -115,8 +158,8 @@ async def reply(
         id=task_id,
         title="",
         description="",
-        runtime="auto",
-        status=TaskStatus.review,
+        runtime=rows[0]["runtime"],
+        status=rows[0]["status"],
         created_at=rows[0]["accepted_at"],
         updated_at=rows[0]["accepted_at"],
         lifecycle_hint="Возвращена квитанция ранее принятой сдачи.",

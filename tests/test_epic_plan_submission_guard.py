@@ -5,6 +5,7 @@ import json
 import socket
 import sqlite3
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from hub.db import connect, fetchall
 from hub.epic_plan_view import PlanTerminate
 from hub.models import TaskSubmitReview
 from hub.services import (
+    admin,
     chat_pair,
     epic_plan_canary,
     epic_plan_dispatch,
@@ -195,8 +197,18 @@ async def test_rejects_missing_or_moved_signed_binding(
     assert support.changed(before, await support.snapshot(db)) == []
 
 
+_CI_DOWNGRADE = {
+    "ci_nonfinal": "UPDATE ci_report_attempts SET trust_final=0 WHERE task_id=?",
+    "ci_unverified": "UPDATE ci_report_attempts SET trust='unverified' WHERE task_id=?",
+    "ci_failed_validation": "UPDATE ci_report_attempts SET validation_status='fail' WHERE task_id=?",
+    "ci_wrong_attempt_contract": "UPDATE ci_report_attempts SET contract_fp='wrong' WHERE task_id=?",
+    "ci_wrong_projection_contract": "UPDATE ci_run_reports SET contract_fp='wrong' WHERE task_id=?",
+    "ci_wrong_attempt": "UPDATE ci_run_reports SET attempt_key='ci:400:99' WHERE task_id=?",
+}
+
+
 @pytest.mark.parametrize("signed_order", ["require"], indirect=True)
-@pytest.mark.parametrize("changed_during_submit", ["policy", "revoked", "ci"])
+@pytest.mark.parametrize("changed_during_submit", ["policy", "revoked", *_CI_DOWNGRADE])
 async def test_rechecks_signed_plan_and_ci_under_the_write_lock(
     client, db, db_dsn, signed_order, monkeypatch, changed_during_submit
 ):
@@ -221,17 +233,19 @@ async def test_rechecks_signed_plan_and_ci_under_the_write_lock(
                 )
             elif changed_during_submit == "revoked":
                 await _revoke(other, s)
-            if changed_during_submit in {"ci", "revoked"}:
-                await other.execute(
-                    "UPDATE ci_report_attempts SET trust_final=0 WHERE task_id=?",
-                    (s.task_id,),
-                )
+            key = (
+                "ci_nonfinal"
+                if changed_during_submit == "revoked"
+                else changed_during_submit
+            )
+            if command := _CI_DOWNGRADE.get(key):
+                await other.execute(command, (s.task_id,))
             captured = await support.snapshot(other)
         return await apply(state)
 
     monkeypatch.setattr(lifecycle, "_apply_submission", concurrent_change)
     result = await _submit(client, s)
-    if changed_during_submit == "ci":
+    if changed_during_submit in _CI_DOWNGRADE:
         assert _refusal(result) == (422, "ci_before_submit_unproven"), result.text
     else:
         assert _refusal(result) == (409, guard.STALE), result.text
@@ -376,8 +390,9 @@ async def test_rejects_another_live_session_minted_for_the_same_code(
     assert support.changed(before, await support.snapshot(db)) == []
 
 
+@pytest.mark.parametrize("status", ["in_progress", "completed"])
 async def test_new_github_attempt_invalidates_older_local_green(
-    client, db, signed_order
+    client, db, signed_order, status
 ):
     s = signed_order
     await _green(client, db, s)
@@ -387,7 +402,7 @@ async def test_new_github_attempt_invalidates_older_local_green(
         s.tip,
         run_id=key[0],
         attempt="2",
-        status="in_progress",
+        status=status,
         artifact=False,
     )
     before = await support.snapshot(db)
@@ -464,10 +479,11 @@ async def test_receipt_replays_after_native_order_cleanup(client, db, signed_ord
         (s.identity.chat_pair_session_id,),
     )
     assert session["revoked_at"]
-
+    await repo.update_task(db, s.task_id, status="completed")
     before = await support.snapshot(db)
     answer = await _submit(client, s)
     assert answer.status_code == 200, answer.text
+    assert answer.json()["status"] == "completed"
     assert answer.json()["submission_sha"] == s.tip
     assert (await _submit(client, s, dry=True)).json()["same_sha_noop"] is True
     assert (
@@ -509,6 +525,20 @@ async def test_cleanup_never_reopens_a_previously_revoked_bearer(
     assert (await _submit(client, s)).status_code == 401
 
 
+async def test_receipt_authentication_ends_with_the_original_session_ttl(
+    client, db, signed_order
+):
+    s = signed_order
+    await _green(client, db, s)
+    assert (await _submit(client, s)).status_code == 200
+    assert await executor_orders.sweep_executor_orders(db) == 1
+    await db.execute(
+        "UPDATE epic_plan_submission_receipts SET replay_expires_at=datetime('now')"
+    )
+    await db.commit()
+    assert (await _submit(client, s)).status_code == 401
+
+
 async def test_signed_submission_cannot_rewrite_the_approved_areas(
     client, db, signed_order
 ):
@@ -520,3 +550,50 @@ async def test_signed_submission_cannot_rewrite_the_approved_areas(
         guard.BINDING,
     )
     assert support.changed(before, await support.snapshot(db)) == []
+
+
+async def test_order_close_revokes_write_session_even_if_claim_release_waits(
+    client, db, signed_order
+):
+    s = signed_order
+    await _green(client, db, s)
+    assert (await _submit(client, s)).status_code == 200
+    wait_path = f"/api/tasks/{s.task_id}/declare-wait"
+    wait = {
+        "waiting_for": "Fixture dependency",
+        "waiting_until": (datetime.now(UTC) + timedelta(minutes=10)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        ),
+    }
+    assert (
+        await client.post(wait_path, headers=s.headers, json=wait)
+    ).status_code == 200
+    assert await executor_orders.sweep_executor_orders(db) == 1
+    assert (await repo.get_task(db, s.task_id))["waiting_for"] == wait["waiting_for"]
+    assert (await client.get("/api/whoami", headers=s.headers)).status_code == 401
+    assert (await client.post(wait_path, headers=s.headers, json={})).status_code == 401
+    assert (await _submit(client, s)).status_code == 200
+
+
+@pytest.mark.parametrize("disabled", ["actor", "host"])
+async def test_admin_disable_permanently_revokes_receipt_credential(
+    client, db, signed_order, disabled
+):
+    s = signed_order
+    await _green(client, db, s)
+    assert (await _submit(client, s)).status_code == 200
+    assert await executor_orders.sweep_executor_orders(db) == 1
+    assert (await _submit(client, s)).status_code == 200
+    if disabled == "actor":
+        await admin.disable_principal(db, s.identity.principal_id)
+        await admin.enable_principal(db, s.identity.principal_id)
+    else:
+        host = await executor_orders.get_host(db, "k8")
+        await executor_orders.disable_host(db, "k8", by=s.owner.principal_id)
+        await db.execute("UPDATE executor_hosts SET enabled=1 WHERE name='k8'")
+        await admin.enable_principal(db, host["principal_id"])
+    [receipt] = await fetchall(
+        db, "SELECT replay_token_hash FROM epic_plan_submission_receipts"
+    )
+    assert receipt["replay_token_hash"] is None
+    assert (await _submit(client, s)).status_code == 401

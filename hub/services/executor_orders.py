@@ -483,7 +483,7 @@ async def close_order(
         from hub.services import epic_plan_submission_receipt, run_claim
 
         if order.get("signed_subscription"):
-            await epic_plan_submission_receipt.retain_on_close(db, int(order["id"]))
+            await epic_plan_submission_receipt.close_sessions(db, int(order["id"]))
         await run_claim.release_after_run_closed(
             db, int(order["executor_run_id"]), why=reason
         )

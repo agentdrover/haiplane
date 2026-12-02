@@ -240,6 +240,9 @@ async def disable_principal(
     )
     await _revoke_all_sessions(db, principal_id)
     await _revoke_all_keys(db, principal_id)
+    from hub.services.epic_plan_submission_receipt import revoke_principal
+
+    await revoke_principal(db, principal_id)
     if commit:
         await db.commit()
     return await get_principal(db, principal_id)
