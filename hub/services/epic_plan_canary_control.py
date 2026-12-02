@@ -9,10 +9,11 @@ from hub.db import fetchall
 
 INCIDENT_ORDER = 44
 INCIDENT_TASK = 2492
-INCIDENT_VERSION = "2130fc77af3ae0dd2c0b1a3f387a6fe1018082bd14a961ac131a74885b52d239"
-INCIDENT_STARTING_SHA = "22bd1e5c015cbe2f718b8532d633a6280f3b082d"
+# The version is the plan's published document digest. The other pins are Git object IDs.
+INCIDENT_VERSION = "2130fc77af3ae0dd2c0b1a3f387a6fe1018082bd14a961ac131a74885b52d239"  # pragma: allowlist secret
+INCIDENT_STARTING_SHA = "22bd1e5c015cbe2f718b8532d633a6280f3b082d"  # pragma: allowlist secret
 CONTROL_PARENT = 2488
-K8_RELEASE = "e21db8adfbedb3ae251b9a99cf8b1652291ee0e2"
+K8_RELEASE = "e21db8adfbedb3ae251b9a99cf8b1652291ee0e2"  # pragma: allowlist secret
 UNVERIFIED = "canary_control_incident_unverified"
 ALREADY_APPROVED = "canary_control_already_approved"
 SUBMISSION_GUARD_MISSING = "canary_control_submission_guard_not_installed"
