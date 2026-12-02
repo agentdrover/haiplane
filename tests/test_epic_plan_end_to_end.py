@@ -37,9 +37,13 @@ from tests.test_epic_plan_production_transport import (
 )
 from tests.test_executor_orders import _code_of
 
+_STARTING_SHA = epic_plan_dispatch._starting_sha
+
 
 @pytest.fixture
-async def flow(client, db, keys, production_canary, prepared, tmp_path, monkeypatch):
+async def approved_flow(
+    client, db, keys, production_canary, prepared, tmp_path, monkeypatch
+):
     def no_network(*args, **kwargs):
         raise AssertionError("The isolated scenario attempted external networking")
 
@@ -59,6 +63,21 @@ async def flow(client, db, keys, production_canary, prepared, tmp_path, monkeypa
     await db.commit()
     forge = support.world()
     tip = support.tip_of(target["branch"])
+    forge.git.tips[target["branch"]] = target["starting_sha"]
+
+    async def remote_heads(branches, repo=None):
+        assert repo == str(tmp_path)
+        assert branches == [target["branch"]]
+        return {
+            branch: forge.git.tips[branch]
+            for branch in branches
+            if branch in forge.git.tips
+        }
+
+    monkeypatch.setattr(forge.git, "remote_heads", remote_heads)
+    # The shared setup for spending tests stubs out the start-SHA lookup.
+    # This scenario exercises the production gate with a synthetic forge.
+    monkeypatch.setattr(epic_plan_dispatch, "_starting_sha", _STARTING_SHA)
 
     reviewer = prepared[2]
     profile = epic_plan_subscription.configured_profiles().review
@@ -124,8 +143,6 @@ async def flow(client, db, keys, production_canary, prepared, tmp_path, monkeypa
     codex = AsyncMock(return_value=tip)
     draft = await epic_plan_canary.read(db, owner)
     decision = await epic_plan_canary.approve(db, draft.version, owner)
-    order_id, reason = await epic_plan_dispatch.start_next(db)
-    assert order_id is not None, reason
     host = await executor_orders.get_host(db, "k8")
     host_key = await admin.create_api_key(db, host["principal_id"], name="synthetic-k8")
     host_headers = {"Authorization": f"Bearer {host_key['plaintext_key']}"}
@@ -133,7 +150,6 @@ async def flow(client, db, keys, production_canary, prepared, tmp_path, monkeypa
         task_id=task_id,
         target=target,
         tip=tip,
-        order_id=order_id,
         decision=decision,
         codex=codex,
         grok=grok,
@@ -142,6 +158,38 @@ async def flow(client, db, keys, production_canary, prepared, tmp_path, monkeypa
         keys=keys,
         host_headers=host_headers,
     )
+
+
+@pytest.fixture
+async def flow(db, approved_flow):
+    order_id, reason = await epic_plan_dispatch.start_next(db)
+    assert order_id is not None, reason
+    approved_flow.order_id = order_id
+    return approved_flow
+
+
+@pytest.mark.parametrize(
+    ("remote_head", "reason"),
+    [
+        (None, "pilot_starting_sha_unverified"),
+        ("d" * 40, "canary_starting_sha_changed"),
+    ],
+)
+async def test_issue_requires_the_signed_remote_head(
+    db, approved_flow, remote_head, reason
+):
+    candidate = approved_flow
+    branch = candidate.target["branch"]
+    if remote_head is None:
+        candidate.forge.git.tips.pop(branch, None)
+    else:
+        candidate.forge.git.tips[branch] = remote_head
+    assert await epic_plan_dispatch.start_next(db) == (None, reason)
+    assert not await fetchall(
+        db, "SELECT id FROM executor_orders WHERE task_id=?", (candidate.task_id,)
+    )
+    candidate.codex.assert_not_awaited()
+    candidate.grok.assert_not_awaited()
 
 
 async def test_lost_ack_reconciles_without_a_second_effect(
@@ -259,6 +307,7 @@ async def _run_to_submit(client, db, flow):
         "status"
     ] == "ready"
     result = await flow.codex(flow.target["starting_sha"])
+    flow.forge.git.tips[flow.target["branch"]] = result
     completed = use.model_copy(
         update={"action": "completed", "thread_fingerprint": "c" * 64}
     )
