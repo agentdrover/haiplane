@@ -14,15 +14,18 @@ from hub.integrations.forge import github_ci_transport as transport
 from hub.integrations.protocols import CIProbeOutcome
 from tests.test_ci_four_package_delivery import Evidence
 
+_NORMALIZED_GH_DNS = (
+    "error connecting to api.github.com\n"
+    "check your internet connection or https://githubstatus.com"
+)
+
 
 @pytest.mark.asyncio
 async def test_retries_transient_reads_with_the_same_proof(monkeypatch):
     evidence = Evidence()
     counts = Counter()
     failures = {
-        f"repos/{proof.PILOT_REPO}/branches/main": deque(
-            [(proc.TIMEOUT_RC, "timed out")]
-        ),
+        f"repos/{proof.PILOT_REPO}/branches/main": deque([(1, _NORMALIZED_GH_DNS)]),
         "/attempts/1": deque([(1, "TLS handshake timeout"), (1, "HTTP 503")]),
     }
 
@@ -72,6 +75,13 @@ async def test_retries_transient_reads_with_the_same_proof(monkeypatch):
         ((0, "{not a document", ""), (None, False), 1),
         ((proc.TIMEOUT_RC, "", "timed out after 20s"), (None, False), 3),
         ((1, "", "lookup api.github.com: no such host"), (None, False), 3),
+        ((1, "", _NORMALIZED_GH_DNS), (None, False), 3),
+        ((1, "", _NORMALIZED_GH_DNS + "\nHTTP 403"), (None, False), 1),
+        (
+            (1, "", _NORMALIZED_GH_DNS.replace("api.github.com", "other.example")),
+            (None, False),
+            1,
+        ),
         ((1, "", "HTTP 502"), (None, False), 3),
     ],
 )

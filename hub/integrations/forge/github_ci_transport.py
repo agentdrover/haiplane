@@ -15,6 +15,10 @@ log = logging.getLogger(__name__)
 
 _PAUSES = (0.2, 0.4)
 _HTTP_STATUS = re.compile(r"\bHTTP ([0-9]{3})\b", re.IGNORECASE)
+_GH_DNS_ERROR = re.compile(
+    r"(?m)^error connecting to (?:api\.)?github\.com(?::443)?[ \t]*\r?\n"
+    r"check your internet connection or https://githubstatus\.com[ \t]*\r?$"
+)
 _TRANSIENT_HTTP = {"502", "503", "504"}
 _TRANSIENT_NETWORK = (
     "timeout",
@@ -38,7 +42,9 @@ def _transient_reason(rc: int, stderr: str) -> str:
         return "temporary_github_response" if set(statuses) <= _TRANSIENT_HTTP else ""
     if rc == proc.TIMEOUT_RC:
         return "request_timeout"
-    if any(signal in error for signal in _TRANSIENT_NETWORK):
+    if _GH_DNS_ERROR.search(error) or any(
+        signal in error for signal in _TRANSIENT_NETWORK
+    ):
         return "network_unavailable"
     return ""
 
