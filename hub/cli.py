@@ -2594,7 +2594,7 @@ def build_parser() -> argparse.ArgumentParser:
     epic_plan_cli.add_parser(
         sub,
         _api,
-        description="Inspect signed scope and k8 attestation, including the one-time independent control order.",
+        description="Inspect signed scope, k8 attestation and the incident bound to an independent control.",
     )
     cli_projects.add_parser(
         sub,

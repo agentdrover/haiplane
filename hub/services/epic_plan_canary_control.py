@@ -1,4 +1,4 @@
-"""One independent verification after the closed #2492 incident."""
+"""Admit an independent control only for its exact spent predecessor."""
 
 import re
 from importlib.util import find_spec
@@ -16,6 +16,13 @@ INCIDENT_STARTING_SHA = (
 )
 CONTROL_PARENT = 2488
 K8_RELEASE = "e21db8adfbedb3ae251b9a99cf8b1652291ee0e2"  # pragma: allowlist secret
+FOLLOWUP_ORDER = 45
+FOLLOWUP_TASK = 2499
+FOLLOWUP_VERSION = "75f71d596ab3aac13868a5219c81d3c51913efa123121775beafdb18bc50b6c6"  # pragma: allowlist secret
+FOLLOWUP_STARTING_SHA = (
+    "6219c7a72a180975b689e8b912720c9b7edcccfb"  # pragma: allowlist secret
+)
+FOLLOWUP_DEPENDENCY = 2501
 UNVERIFIED = "canary_control_incident_unverified"
 ALREADY_APPROVED = "canary_control_already_approved"
 SUBMISSION_GUARD_MISSING = "canary_control_submission_guard_not_installed"
@@ -36,25 +43,36 @@ async def active_session(db: aiosqlite.Connection, task_id: int) -> bool:
         await fetchall(
             db,
             """SELECT 1 FROM chat_pair_sessions WHERE bound_task_id=?
-           AND revoked_at IS NULL AND julianday(expires_at)>julianday('now') LIMIT 1""",
+           AND revoked_at IS NULL
+           AND COALESCE(julianday(expires_at)>julianday('now'),1)=1 LIMIT 1""",
             (task_id,),
         )
     )
 
 
 async def incident_refusal(
-    db: aiosqlite.Connection, approval_task: int, owner: int
+    db: aiosqlite.Connection, approval_task: int, owner: int, *, followup: bool = False
 ) -> str:
     rows = await fetchall(
         db,
         """SELECT w.id FROM epic_plan_decisions d
-           JOIN epic_plan_canary_successors prior ON prior.successor_decision_id=d.id
            JOIN epic_plan_work w ON w.plan_version=d.version
            JOIN executor_orders o ON o.id=w.executor_order_id
            JOIN executor_runs r ON r.id=o.executor_run_id
            JOIN tasks t ON t.id=w.task_id
            WHERE d.epic_id=:epic AND d.version=:version AND d.approved_principal_id=:owner
-             AND json_type(d.snapshot,'$.canary_successor') IS NOT NULL
+             AND (
+                 (:followup=0 AND json_type(d.snapshot,'$.canary_successor') IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM epic_plan_canary_successors prior
+                     WHERE prior.successor_decision_id=d.id))
+                 OR (:followup=1 AND json_type(d.snapshot,'$.canary_control')='object'
+                   AND json_type(d.snapshot,'$.canary_control.incident_order_id') IS NULL
+                   AND json_array_length(d.snapshot,'$.nodes')=1
+                   AND json_extract(d.snapshot,'$.terms.technical_retries')=0
+                   AND o.signed_subscription=1
+                   AND EXISTS (SELECT 1 FROM epic_plan_canary_control prior
+                     WHERE prior.incident_order_id=44 AND prior.decision_id=d.id))
+             )
              AND json_extract(d.snapshot,'$.terms.billing_mode')='included_only'
              AND json_extract(d.snapshot,'$.terms.total_cents')=0
              AND json_extract(d.snapshot,'$.nodes[0].task_id')=:task
@@ -71,7 +89,8 @@ async def incident_refusal(
              AND t.status='open' AND t.submission_generation=0
              AND NOT EXISTS (SELECT 1 FROM chat_pair_sessions s
                  WHERE (s.executor_run_id=r.id OR s.id=o.session_id OR s.code_id=o.pair_code_id)
-                   AND s.revoked_at IS NULL AND julianday(s.expires_at)>julianday('now'))
+                   AND s.revoked_at IS NULL
+                   AND COALESCE(julianday(s.expires_at)>julianday('now'),1)=1)
              AND NOT EXISTS (SELECT 1 FROM submissions WHERE task_id=t.id)
              AND NOT EXISTS (SELECT 1 FROM review_dispatches WHERE task_id=t.id)
              AND NOT EXISTS (SELECT 1 FROM machine_reviews WHERE task_id=t.id)
@@ -82,10 +101,13 @@ async def incident_refusal(
         {
             "epic": approval_task,
             "owner": owner,
-            "version": INCIDENT_VERSION,
-            "starting_sha": INCIDENT_STARTING_SHA,
-            "task": INCIDENT_TASK,
-            "order_id": INCIDENT_ORDER,
+            "version": FOLLOWUP_VERSION if followup else INCIDENT_VERSION,
+            "starting_sha": FOLLOWUP_STARTING_SHA
+            if followup
+            else INCIDENT_STARTING_SHA,
+            "task": FOLLOWUP_TASK if followup else INCIDENT_TASK,
+            "order_id": FOLLOWUP_ORDER if followup else INCIDENT_ORDER,
+            "followup": int(followup),
         },
     )
     if len(rows) != 1:
@@ -95,6 +117,8 @@ async def incident_refusal(
         "SELECT action,thread_fingerprint FROM epic_plan_k8_effects WHERE work_id=?",
         (rows[0]["id"],),
     )
+    if len(observed) != 2:
+        return UNVERIFIED
     effects = {row["action"]: row["thread_fingerprint"] for row in observed}
     completed = effects.get("completed")
     if not completed or not re.fullmatch(r"[0-9a-f]{64}", completed):
@@ -102,16 +126,20 @@ async def incident_refusal(
     return "" if effects == {"exec": None, "completed": completed} else UNVERIFIED
 
 
-async def approval_refusal(db: aiosqlite.Connection, current, version: str) -> str:
+async def approval_refusal(
+    db: aiosqlite.Connection, current, version: str, *, followup: bool = False
+) -> str:
     rows = await fetchall(
         db,
-        "SELECT decision_id FROM epic_plan_canary_control WHERE incident_order_id=?",
-        (INCIDENT_ORDER,),
+        "SELECT decision_id FROM epic_plan_canary_control_followup WHERE incident_order_id=45"
+        if followup
+        else "SELECT decision_id FROM epic_plan_canary_control WHERE incident_order_id=44",
     )
     if not rows:
         # A closed order already used its only executor effect. The latest
         # decision changes on approval, leaving that historical row intact.
-        return "" if current and current["version"] == INCIDENT_VERSION else UNVERIFIED
+        prior = FOLLOWUP_VERSION if followup else INCIDENT_VERSION
+        return "" if current and current["version"] == prior else UNVERIFIED
     if (
         current
         and current["id"] == rows[0]["decision_id"]
@@ -121,10 +149,20 @@ async def approval_refusal(db: aiosqlite.Connection, current, version: str) -> s
     return ALREADY_APPROVED
 
 
-async def record(db: aiosqlite.Connection, approval_task: int, version: str) -> bool:
+async def record(
+    db: aiosqlite.Connection,
+    approval_task: int,
+    version: str,
+    *,
+    followup: bool = False,
+) -> bool:
     async with db.execute(
-        """INSERT OR IGNORE INTO epic_plan_canary_control(incident_order_id,decision_id)
-           SELECT ?,id FROM epic_plan_decisions WHERE epic_id=? AND version=?""",
-        (INCIDENT_ORDER, approval_task, version),
+        """INSERT INTO epic_plan_canary_control_followup(incident_order_id,decision_id)
+           SELECT 45,id FROM epic_plan_decisions WHERE epic_id=? AND version=?
+           ON CONFLICT(incident_order_id) DO NOTHING"""
+        if followup
+        else """INSERT OR IGNORE INTO epic_plan_canary_control(incident_order_id,decision_id)
+           SELECT 44,id FROM epic_plan_decisions WHERE epic_id=? AND version=?""",
+        (approval_task, version),
     ) as cursor:
         return cursor.rowcount == 1
