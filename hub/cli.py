@@ -139,6 +139,13 @@ def _print_http_error(code: int, body_text: str) -> None:
         _print_ci_before_submit_refusal(code, detail)
         return
 
+    if isinstance(detail, dict) and detail.get("reason") == "active_canary_predecessor":
+        print(
+            f"HTTP {code}: {detail.get('message', body_text)} {detail.get('hint', '')}",
+            file=sys.stderr,
+        )
+        return
+
     print(f"HTTP {code}: {body_text}", file=sys.stderr)
 
 
@@ -896,6 +903,7 @@ def _add_state_submit_args(parser: argparse.ArgumentParser) -> None:
 
 
 def cmd_submit_review(args: argparse.Namespace) -> int:
+    """Pass the expected SHA and the caller's token to the same API as k8."""
     body: dict[str, Any] = {}
     if args.agent:
         body["agent"] = args.agent
@@ -2583,7 +2591,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_answer.add_argument("--note", default="", help="Context or what to do next")
     p_answer.set_defaults(func=cmd_answer_outcome)
 
-    epic_plan_cli.add_parser(sub, _api)
+    epic_plan_cli.add_parser(
+        sub,
+        _api,
+        description="Inspect signed scope, k8 attestation and the incident bound to an independent control.",
+    )
     cli_projects.add_parser(
         sub,
         list_projects=cmd_projects_list,

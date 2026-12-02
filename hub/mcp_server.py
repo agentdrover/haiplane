@@ -2866,6 +2866,11 @@ async def hub_submit_for_review(
             "and the earlier verdict stays current. Awaiting reviewer "
             "verdict via hub_submit_review."
         )
+    elif isinstance(prior_generation, int) and generation <= prior_generation:
+        message = (
+            f"Task #{task_id}: returning the receipt for accepted submission "
+            f"#{generation}. No new review was dispatched."
+        )
     else:
         message = (
             f"Task #{task_id} submitted for review (submission #{generation}, "
@@ -3605,6 +3610,8 @@ async def hub_unarchive_task(task_id: int, cascade: bool = True) -> str:
 async def hub_delete_task(task_id: int) -> str:
     """Permanently delete a task and all descendants (irreversible).
 
+    Refused while an active signed control plan depends on the subtree.
+
     Args:
         task_id: Root of the subtree to remove from the database.
     """
@@ -4109,7 +4116,7 @@ async def hub_executor_slots() -> CallToolResult:
 
 @mcp.tool()
 async def hub_epic_plan(epic_id: int) -> CallToolResult:
-    """Read pilot or #2462 scope, terms, k8 mapping, blockers and decision eligibility."""
+    """Read signed pilot scope, k8 mapping, control predecessor and blockers."""
     try:
         data = await _api_get(f"/api/tasks/{epic_id}/epic-plan")
     except HubApiError as exc:

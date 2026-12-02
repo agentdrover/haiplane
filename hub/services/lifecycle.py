@@ -58,6 +58,8 @@ from hub.db import (
 from hub.integrations.registry import plugins
 from hub.services.gate_pipeline import Step, capped_at_warn, policy, run_steps
 from hub.services import (
+    epic_plan_submission,
+    epic_plan_submission_receipt,
     accepted_delivery_retry,
     archive_guard,
     behavior_snapshot,
@@ -1993,6 +1995,7 @@ async def _pair_start_write(
     starting_status: str,
     project_guard: SessionProjectGuard,
     session_token: str = "",
+    recheck_signed: Callable[[dict[str, Any], str], Awaitable[None]] | None = None,
     before_pair_transition: Callable[[], Awaitable[None]] | None = None,
 ) -> PairGitMode:
     """Plan, branch and the transition to running, up to the commit (#1433).
@@ -2053,6 +2056,8 @@ async def _pair_start_write(
             f"Task #{task_id} left {starting_status!r} during pair-start; "
             "retry from its current status",
         )
+    if recheck_signed is not None:
+        await recheck_signed(dict(fresh), branch)
     # #1783: не поверх брони прогона хаба; свой прогон звонящего не мешает.
     from hub.services import chat_pair, run_claim
 
@@ -2163,9 +2168,13 @@ async def _pair_start_core(
     # The status the decision below is made from; the transition must start
     # from exactly this value, not from whatever the row holds later.
     starting_status = task["status"]
-    from hub.services.epic_plan import refuse_legacy_start
-
-    await refuse_legacy_start(db, task_id)
+    recheck_signed = await epic_plan_submission.pair_start_check(
+        db,
+        task,
+        body,
+        session_token if caller_is_agent else "",
+        implementer_principal_id,
+    )
     await _require_ordinary_workflow(db, task_id, before_pair_transition)
     assigned_agent = (body.assigned_agent or "").strip() if body else ""
     if not assigned_agent:
@@ -2258,6 +2267,7 @@ async def _pair_start_core(
             starting_status=starting_status,
             project_guard=project_guard,
             session_token=session_token if caller_is_agent else "",
+            recheck_signed=recheck_signed,
             before_pair_transition=before_pair_transition,
         )
     # #1683: навык, уже лежащий в заказе ВЫЗЫВАЮЩЕЙ сессии, второй раз не
@@ -2691,6 +2701,9 @@ class SubmitContext:
     #: прочитана из базы (``ci_computed``), гейты читают её.
     dry_run: bool = False
     ci_computed: Any = None
+    submission_identity: config.TokenIdentity | None = None
+    signed_order: epic_plan_submission.BoundOrder | None = None
+    signed_ci_attempt: str = ""
 
     async def guard_transition(self, live: dict[str, Any]) -> None:
         await _require_ordinary_workflow(
@@ -3248,6 +3261,9 @@ async def _step_pin_submission_sha(state: SubmitContext) -> None:
     state.submission_sha, state.sha_reason = await resolve_branch_tip(
         state.db, state.task_id, state.task.get("branch") or ""
     )
+    if getattr(state, "signed_order", None) is not None:
+        epic_plan_submission.require_expected_tip(state)
+        return
     await expected_sha_gate.refuse_unless_head_is_expected(state)  # #1937
     # #1687: the CI report for this commit is checked against GitHub NOW, also a rerun nobody
     # reported, so the gates and the adoption inside the lock read a current standing. Never
@@ -3315,6 +3331,8 @@ async def _step_same_sha_from_review_is_current(state: SubmitContext) -> None:
     ``resubmitted_from_review``, было бы другим, более широким правилом —
     его здесь нет.
     """
+    if getattr(state, "signed_order", None) is not None:
+        return  # The signed-order CAS owns concurrent replay.
     if (
         state.resubmitted_from_review
         and state.submission_sha
@@ -3389,7 +3407,7 @@ async def _step_delivery_pr(state: SubmitContext) -> None:
         # on a branch. When THIS submission's diff (#583) shows changes, the hub opens the PR
         # itself, so CI runs in parallel with review. A refusal is a warning, never a failed
         # submission; the done gate is where a missing PR becomes a block.
-        if not state.discovered_pr and state.diff_paths:
+        if not state.discovered_pr and state.diff_paths and state.signed_order is None:
             state.discovered_pr, state.pr_ensure_note = await ensure_delivery_pr(
                 state.db, state.task, state.canonical, state.diff_paths
             )
@@ -3566,6 +3584,7 @@ async def submit_for_review(
     *,
     principal_id: int | None = None,
     before_submit_transition: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    submission_identity: config.TokenIdentity | None = None,
 ) -> TaskView:
     """Submit the current work of a pair task for client-driven review (#305).
 
@@ -3591,6 +3610,10 @@ async def submit_for_review(
     generation counts, so the bump here retires the previous verdict rather
     than smuggling work past it.
     """
+    if receipt := await epic_plan_submission_receipt.reply(
+        db, task_id, body, submission_identity
+    ):
+        return receipt
     row = await repo.get_task(db, task_id)
     if not row:
         raise HTTPException(404, "task not found")
@@ -3613,7 +3636,10 @@ async def submit_for_review(
         task=task,
         body=body,
         before_submit_transition=before_submit_transition,
+        submission_identity=submission_identity,
     )
+    if await epic_plan_submission.prepare(state):
+        return epic_plan_submission.replay(row_to_task(row), state.signed_order)
     await run_steps(state, SUBMIT_STEPS_BEFORE_SAME_SHA_CHECK)
 
     if state.same_sha_noop:
@@ -3625,6 +3651,7 @@ async def submit_for_review(
         return await _same_sha_noop_response(state)
 
     await run_steps(state, SUBMIT_STEPS_AFTER_SAME_SHA_CHECK)
+    await epic_plan_submission.prepare_ci(state)
     try:
         return await _apply_submission(state)
     except _SameShaRaced as raced:
@@ -3688,6 +3715,8 @@ async def _same_sha_noop_response(state: SubmitContext) -> TaskView:
 
     async with write_transaction(db):
         await _require_ordinary_workflow(db, task_id, state.before_submit_transition)
+        if await epic_plan_submission.managed(db, task_id):
+            epic_plan_submission.refuse(epic_plan_submission.BINDING)
         await critic_orders.accept_in_transaction(
             db, state.task, observed=state.submission_sha, always=True
         )  # #1953
@@ -4054,6 +4083,27 @@ async def _store_submitted_prevention(state: SubmitContext) -> None:
     )
 
 
+async def _guard_submission_transition(state: SubmitContext) -> dict[str, Any]:
+    """Reread ownership and prior submission under the transition's write lock."""
+    db = state.db
+    live = dict(await repo.get_task(db, state.task_id) or state.task)
+    await ci_trust.recheck_in_transaction(
+        db, lambda: epic_plan_submission.recheck(state, live)
+    )
+    # #1953: приём облачной сдачи под тем же локом.
+    await critic_orders.accept_in_transaction(
+        db, state.task, observed=state.submission_sha, always=True
+    )
+    if (
+        state.submission_sha
+        and live.get("status") == "review"
+        and live.get("submission_sha") == state.submission_sha
+    ):
+        raise _SameShaRaced(live)  # #2057: тот же sha уже сдан под локом
+    await state.guard_transition(live)
+    return live
+
+
 async def _apply_submission(state: SubmitContext) -> TaskView:
     """Сам переход: запись статуса, пиннинг сдачи и всё, что за ними (#1067).
 
@@ -4086,20 +4136,7 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
     discovered_pr = state.discovered_pr
 
     async with write_transaction(db):
-        # #1953: приём облачной сдачи - единая функция, под локом
-        await critic_orders.accept_in_transaction(
-            db, task, observed=state.submission_sha, always=True
-        )
-        # #1783: «пустая ли пересдача» решали по снимку до лока; параллельная
-        # сдача и вердикт «на доработку» могли пройти между — решаем по базе.
-        live = dict(await repo.get_task(db, task_id) or task)
-        if (
-            submission_sha
-            and live.get("status") == "review"
-            and live.get("submission_sha") == submission_sha
-        ):
-            raise _SameShaRaced(live)  # #2057: тот же sha уже сдан под локом
-        await state.guard_transition(live)
+        live = await _guard_submission_transition(state)
         if (
             not body.finding_outcomes
             and resubmission_guard.empty_resubmission_of(live, submission_sha)
@@ -4151,6 +4188,8 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
         )
         await _store_submitted_prevention(state)
         generation = await repo.bump_submission_generation(db, task_id)
+        if state.signed_order is not None:
+            await epic_plan_submission.record(db, state.signed_order, submission_sha)
         # #758: the declared implementing model rides the submission the
         # same way the branch does — a report, not an observation, kept
         # auditable next to the pinned sha.
@@ -6496,7 +6535,10 @@ async def _task_with_current_ci(
     db: aiosqlite.Connection, task: dict[str, Any], kind: str
 ) -> dict[str, Any]:
     """A done report is gated on the CURRENT attempt's evidence (#1687)."""
-    return await prepare_ci_standing(db, task) if kind == "done" else task
+    if kind != "done":
+        return task
+    await epic_plan_submission.require_receipt_for_done(db, task)
+    return await prepare_ci_standing(db, task)
 
 
 async def add_update(
@@ -7300,8 +7342,24 @@ async def delete_task_tree(db: aiosqlite.Connection, task_id: int) -> None:
     row = await repo.get_task(db, task_id)
     if not row:
         raise TaskNotFoundError(f"task {task_id} not found")
-    n = await repo.delete_task_subtree(db, task_id)
-    await db.commit()
+    try:
+        async with write_transaction(db):
+            n = await repo.delete_task_subtree(db, task_id)
+    except sqlite3.IntegrityError as exc:
+        if str(exc) != "active_canary_predecessor":
+            raise
+        raise HTTPException(
+            status_code=409,
+            detail=enrich_error_payload(
+                {
+                    "reason": "active_canary_predecessor",
+                    "actor_hint": "human",
+                    "next_action": "Wait for expiration or have the owner revoke the signed control plan.",
+                    "message": "A signed control plan still needs a task in this subtree.",
+                    "hint": "Keep the subtree until the control plan expires or is revoked.",
+                }
+            ),
+        ) from exc
     await log_activity(
         db,
         "task_deleted",

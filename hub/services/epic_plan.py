@@ -676,7 +676,7 @@ async def active_decision(
 
     if task_id is not None and task_id not in INCLUDED:
         if await epic_plan_canary.managed(db, task_id):
-            return await epic_plan_canary.active(db)
+            return await epic_plan_canary.active(db, task_id=task_id)
     row = await _decision_row(db, EPIC_ID)
     _refuse_inactive_signature(row, _now())
     current = await snapshot(db, EPIC_ID)
