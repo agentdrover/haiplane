@@ -89,7 +89,7 @@ def _input(path: Path, limit: int) -> tuple[bytes | None, str]:
             data = stream.read(limit + 1)
             if len(data) > limit:
                 return None, "input_too_large"
-            return data, "" if info.st_size else "input_unreadable"
+            return (data, "") if data else (None, "input_unreadable")
     except OSError:
         return None, "input_unreadable"
 

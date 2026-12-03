@@ -219,6 +219,22 @@ def test_next_logs_specific_refusal_without_granting_job(
     assert not (folder / local.SPOOL_SUBSCRIPTION_STARTED).exists()
 
 
+@pytest.mark.parametrize(
+    ("part", "name"),
+    [("prompt", local.SPOOL_PROMPT), ("snapshot", local.SPOOL_SNAPSHOT)],
+)
+def test_empty_review_input_is_refused_when_logged(tmp_path, caplog, part, name):
+    job = submit(tmp_path, authority=b"fixture")
+    (tmp_path / job / name).write_bytes(b"")
+    assert remote.next_job(tmp_path, TERMS, NOW, only_remote=True) == job
+    assert remote.claim(tmp_path, job, FIRST, TERMS, NOW)
+    with caplog.at_level(logging.INFO):
+        body = remote.read_input(tmp_path, job, FIRST, part, TERMS, NOW)
+    assert f"job={job} reason=input_unreadable" in caplog.text
+    assert body is None
+    assert not remote.start(tmp_path, job, FIRST, TERMS, NOW)
+
+
 async def test_remote_publication_and_timeout_share_job_id(
     tmp_path, monkeypatch, caplog
 ):
@@ -296,6 +312,18 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
     assert (await call("heartbeat", account="c" * 64, terms=TERMS)).status_code == 403
     assert (await call("heartbeat", account=account, terms=TERMS)).status_code == 200
     assert local.runner_capabilities(str(tmp_path)).subscription_remote
+    for part, name in (
+        ("prompt", local.SPOOL_PROMPT),
+        ("snapshot", local.SPOOL_SNAPSHOT),
+    ):
+        empty_job = submit(tmp_path, authority=b"fixture bound authority")
+        (tmp_path / empty_job / name).write_bytes(b"")
+        empty_holder = {"job": empty_job, "nonce": SECOND}
+        assert (await call("claim", **empty_holder)).status_code == 200
+        assert (await call("input", **empty_holder, part=part)).status_code == 409
+        assert (await call("start", **empty_holder)).status_code == 409
+        assert not (tmp_path / empty_job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+    authorize.assert_not_awaited()
     assert (await call("next")).json() == {"job": job}
     assert (await call("claim", **holder)).status_code == 200
     response = await call("input", **holder, part="prompt")

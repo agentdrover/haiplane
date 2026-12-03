@@ -432,7 +432,7 @@ async def _failed_unsent_local_dispatch(db, work, dispatch_id: int | None):
 
 
 async def review_retry_source(db, task, dispatch_id: int):
-    decision, _, reason = await _scope(db, task)
+    decision, execution_work, reason = await _scope(db, task)
     if (
         decision is None
         or reason
@@ -450,6 +450,9 @@ async def review_retry_source(db, task, dispatch_id: int):
         or previous["attempt"] > _review_retry_limit(decision)
         or previous["plan_version"] != decision.version
         or previous["sha"] != task["submission_sha"]
+        or not await _reviewer_still_independent(
+            db, decision, execution_work, previous["principal_id"]
+        )
     ):
         return None
     dispatch = await _failed_unsent_local_dispatch(db, previous, dispatch_id)
@@ -459,16 +462,8 @@ async def review_retry_source(db, task, dispatch_id: int):
 async def _reconciled_review_retry(db, previous, grant, retry_dispatch_id) -> bool:
     if grant.authority_kind != "included_subscription":
         return previous["charged_cents"] is not None
-    # The caller rechecks the configured reviewer inside the reservation
-    # transaction. A failed dispatch with no send marker may rotate that
-    # reviewer, while the signed task, model and authority stay pinned.
-    reviewer = grant.binding.principal_id
     replacement = spend.binding_of(previous).model_copy(
-        update={
-            "attempt": previous["attempt"] + 1,
-            "principal_id": reviewer,
-            "actor_principal_id": reviewer,
-        }
+        update={"attempt": previous["attempt"] + 1}
     )
     return bool(
         replacement == grant.binding

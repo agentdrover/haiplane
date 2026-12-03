@@ -572,15 +572,22 @@ async def test_unsent_review_recovery_fences_original_dispatch(
         assert not await epic_plan_gates._trusted_ci(
             db, await repo.get_task(db, flow.task_id)
         )
+    if change == "reviewer":
+        rebound = first.grant.binding.model_copy(
+            update={
+                "attempt": 2,
+                "principal_id": reviewer["id"],
+                "actor_principal_id": reviewer["id"],
+            }
+        )
+        grant = epic_plan_subscription.grant(flow.decision, rebound)
+        assert grant is not None
+        assert await epic_plan_gates._write_review_reservation(
+            db, grant, issue_access=False, retry_dispatch_id=first_id
+        ) == (False, None)
 
     async def recover():
-        # The rehearsal pins the existing reviewer. Production canaries retain their policy.
         async with _new_connection(db_dsn) as connection:
-            if (
-                await epic_plan_gates.subscription_reviewer_principal(connection)
-                != flow.reviewer
-            ):
-                return False
             return await review_dispatch.maybe_dispatch_review(
                 connection, flow.task_id, replaces_dispatch_id=first_id
             )
