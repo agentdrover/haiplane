@@ -397,6 +397,8 @@ async def api_executor_order_read(
 
     После сдачи сессии прогона отозваны (#1783), и сдачу хост проверяет этим
     чтением. Без кода, токенов и постановки. Чужой и несуществующий заказ — один 404.
+    Фаза before_resume предварительно проверяет продолжение. Только POST
+    авторизует эффект после проверки привязки и состояния заказа.
     """
     await _order_read_access(request, name)
     if admission_version is not None or phase is not None:
