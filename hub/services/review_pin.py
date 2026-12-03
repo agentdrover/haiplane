@@ -44,7 +44,14 @@ def under_pin_lock(
         body: MachineReviewSubmit,
         **kwargs: Any,
     ) -> R:
-        if body.reviewed_sha is None:
+        from hub.services import epic_plan_review_only_source
+
+        # A report without a pin must also serialize against the first
+        # signature for this one submission, including before receipt exists.
+        if (
+            body.reviewed_sha is None
+            and task_id != epic_plan_review_only_source.TARGET.task_id
+        ):
             return await fn(db, task_id, body, **kwargs)
         async with db_module.write_transaction(db):
             return await fn(db, task_id, body, **kwargs)

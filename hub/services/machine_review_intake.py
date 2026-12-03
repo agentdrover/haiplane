@@ -229,8 +229,8 @@ def _refuse_claimed_text_origin(origin: str, body: MachineReviewSubmit) -> None:
 
 async def _dispatch_of_report(
     db: aiosqlite.Connection,
-    task_id: int,
-    generation: int,
+    task: dict,
+    body: MachineReviewSubmit,
     principal_id: int | None,
     claimed_id: int | None,
     code_id: int | None = None,
@@ -243,13 +243,20 @@ async def _dispatch_of_report(
     поколения, привязки нет. Сбой чтения заказа НЕ выдаётся за «заказа нет»:
     он поднимается, а не отдаёт отчёт чужому заказу с чужим профилем.
     """
+    from hub.services import epic_plan_review_only
+
+    task_id, generation = task["id"], int(task["submission_generation"] or 0)
     if claimed_id is None:  # личность прочитана до привязки кода (#1946)
         claimed_id = await report_binding.dispatch_id_of_code(db, code_id)
     accepted = await report_binding.accepted_dispatch(
         db, task_id, generation, principal_id, claimed_id
     )
+    bound_id = int(accepted["id"]) if accepted is not None else None
+    await epic_plan_review_only.require_report_binding(
+        db, task, body, principal_id, bound_id
+    )
     if accepted is not None:
-        return accepted, int(accepted["id"])
+        return accepted, bound_id
     latest = await repo.get_review_dispatch_for_generation(db, task_id, generation)
     return latest, None
 
@@ -376,7 +383,7 @@ async def _store_machine_review(
     # #750 showed to be worthless. No dispatch behind the report leaves the
     # profile empty, which reads as "unknown", not as "cheap".
     dispatch, bound_id = await _dispatch_of_report(
-        db, task_id, generation, principal_id, dispatch_id, code_id
+        db, task, body, principal_id, dispatch_id, code_id
     )
     if dispatch is None and principal_id is not None:
         # #1408: заказ записан отказом, а его ревьюер отчитался — заказ был.
@@ -613,7 +620,12 @@ async def record_machine_review(
         dispatch_id=dispatch_id,
         code_id=code_id,
     )
-    await _run_report_automation(db, task_id, task)
+    from hub.services import epic_plan_review_only
+
+    if not await epic_plan_review_only.owns_slot(
+        db, task_id, view.submission_generation, task["submission_sha"] or ""
+    ):
+        await _run_report_automation(db, task_id, task)
     return view
 
 

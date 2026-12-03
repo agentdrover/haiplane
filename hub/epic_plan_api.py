@@ -1,11 +1,20 @@
-"""Plan read and owner-only decisions. No launch or verdict endpoint."""
+"""Plan read and owner-only decisions, including one review-only dispatch."""
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import AwareDatetime
 
 from hub.auth import CSRF_HEADER_NAME, current_identity
 from hub.csrf import request_session_token_ok
-from hub.epic_plan_view import PlanConfirm, PlanDecision, PlanTerminate, PlanView
-from hub.services import epic_plan, epic_plan_canary
+from hub.epic_plan_view import (
+    PlanConfirm,
+    PlanDecision,
+    PlanTerminate,
+    PlanView,
+    ReviewOnlyAction,
+    ReviewOnlyConfirm,
+    ReviewOnlyView,
+)
+from hub.services import epic_plan, epic_plan_canary, epic_plan_review_only
 
 router = APIRouter()
 
@@ -61,4 +70,52 @@ async def api_terminate_plan(
     require_signed_browser_request(request)
     return await epic_plan.terminate(
         _db(request), epic_id, body, check_reader(request, epic_id)
+    )
+
+
+@router.get("/api/tasks/{task_id}/epic-plan/review-only")
+async def api_review_only_preview(
+    task_id: int,
+    request: Request,
+    response: Response,
+    expires_at: AwareDatetime | None = None,
+) -> ReviewOnlyView:
+    response.headers["Cache-Control"] = "no-store"
+    check_reader(request, epic_plan_canary.APPROVAL_TASK)
+    return await epic_plan_review_only.preview(_db(request), task_id, expires_at)
+
+
+@router.post("/api/tasks/{task_id}/epic-plan/review-only/approve")
+async def api_review_only_approve(
+    task_id: int,
+    request: Request,
+    body: ReviewOnlyConfirm,
+) -> ReviewOnlyView:
+    require_signed_browser_request(request)
+    return await epic_plan_review_only.approve(
+        _db(request), task_id, body.version, body.expires_at, current_identity(request)
+    )
+
+
+@router.post("/api/tasks/{task_id}/epic-plan/review-only/dispatch")
+async def api_review_only_dispatch(
+    task_id: int,
+    request: Request,
+    body: ReviewOnlyAction,
+) -> ReviewOnlyView:
+    require_signed_browser_request(request)
+    return await epic_plan_review_only.dispatch(
+        _db(request), task_id, body.version, current_identity(request)
+    )
+
+
+@router.post("/api/tasks/{task_id}/epic-plan/review-only/revoke")
+async def api_review_only_revoke(
+    task_id: int,
+    request: Request,
+    body: ReviewOnlyAction,
+) -> ReviewOnlyView:
+    require_signed_browser_request(request)
+    return await epic_plan_review_only.revoke(
+        _db(request), task_id, body.version, current_identity(request)
     )
