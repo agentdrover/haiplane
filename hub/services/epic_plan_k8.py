@@ -21,7 +21,7 @@ from hub.services import (
 )
 from hub.services.epic_plan_authority import SpendingGrant, WorkBinding
 
-Phase = Literal["before_redeem", "before_exec"]
+Phase = Literal["before_redeem", "before_exec", "before_resume"]
 _HASH = r"^[0-9a-f]{64}$"
 
 
@@ -191,7 +191,11 @@ def _reply(
 async def check_phase(
     db: aiosqlite.Connection, host: str, order_id: int, phase: Phase
 ) -> dict:
-    work, order, grant, context, _ = await _current_grant(db, host, order_id)
+    work, order, grant, context, decision = await _current_grant(db, host, order_id)
+    if phase == "before_resume" and _resume_forbidden(decision.snapshot):
+        return _reply(
+            context, grant, phase, ready=False, reason="subscription_resume_forbidden"
+        )
     if await quota.waiting(db, grant.binding):
         return _reply(context, grant, phase, ready=False, reason="quota_exhausted")
     if phase == "before_exec" and await _awaiting_effect_reconciliation(db, work["id"]):
@@ -202,10 +206,45 @@ async def check_phase(
             ready=False,
             reason="subscription_effect_needs_reconciliation",
         )
+    if phase == "before_resume" and order["state"] == orders.STATE_REDEEMED:
+        ready = await _resume_available(db, work["id"])
+        return _reply(
+            context,
+            grant,
+            phase,
+            ready=ready,
+            reason="" if ready else "subscription_resume_not_ready",
+        )
     states = (
         orders._UNREDEEMED if phase == "before_redeem" else (orders.STATE_REDEEMED,)
     )
     return _reply(context, grant, phase, ready=order["state"] in states)
+
+
+def _resume_forbidden(snapshot: PlanSnapshot) -> bool:
+    return bool(snapshot.canary_control or snapshot.canary_successor)
+
+
+async def _resume_available(db: aiosqlite.Connection, work_id: int) -> bool:
+    return bool(
+        await fetchall(
+            db,
+            """SELECT 1 FROM epic_plan_k8_effects completed
+               LEFT JOIN epic_plan_k8_effects resumed
+                 ON resumed.work_id=completed.work_id AND resumed.action='resume'
+               WHERE completed.work_id=? AND completed.action='completed'
+                 AND completed.thread_fingerprint IS NOT NULL AND (
+                   resumed.work_id IS NULL OR EXISTS (
+                     SELECT 1 FROM epic_plan_k8_quota_receipts receipt
+                     WHERE receipt.work_id=completed.work_id AND receipt.effect='resume'
+                       AND receipt.thread_fingerprint=completed.thread_fingerprint
+                       AND receipt.may_retry=1 AND receipt.recovered_at IS NOT NULL
+                       AND receipt.retry_started_at IS NULL
+                   )
+                 ) LIMIT 1""",
+            (work_id,),
+        )
+    )
 
 
 async def _awaiting_effect_reconciliation(db, work_id: int) -> bool:
@@ -376,9 +415,7 @@ async def authorize(
         ):
             raise _refused(409, "subscription_capture_not_verified")
         single_turn = bool(decision.snapshot.canary_control)
-        if (
-            single_turn or decision.snapshot.canary_successor
-        ) and use.action == "resume":
+        if use.action == "resume" and _resume_forbidden(decision.snapshot):
             raise _refused(409, "subscription_effect_not_available")
         if use.action in ("exec", "resume") and await quota.waiting(db, grant.binding):
             raise _refused(409, quota.WAITING)

@@ -340,3 +340,35 @@ async def test_order_46_control_requires_exact_capture(db, client, keys, spent_4
         (order_id,),
     )
     assert count["effects"] == 1
+
+    await epic_plan_k8.authorize(
+        db,
+        "k8",
+        order_id,
+        intent.model_copy(
+            update={"action": "completed", "thread_fingerprint": "1" * 64}
+        ),
+    )
+    for _ in range(2):
+        preview = await epic_plan_k8.check_phase(db, "k8", order_id, "before_resume")
+        assert preview["context"] == intent.context.model_dump()
+        assert preview["status"] == "wait"
+        assert preview["reason"] == "subscription_resume_forbidden"
+    with pytest.raises(
+        executor_orders.HostError, match="subscription_effect_not_available"
+    ):
+        await epic_plan_k8.authorize(
+            db,
+            "k8",
+            order_id,
+            intent.model_copy(
+                update={"action": "resume", "thread_fingerprint": "1" * 64}
+            ),
+        )
+    [after] = await fetchall(
+        db,
+        """SELECT count(*) AS effects FROM epic_plan_k8_effects e
+           JOIN epic_plan_work w ON w.id=e.work_id WHERE w.executor_order_id=?""",
+        (order_id,),
+    )
+    assert after["effects"] == 2
