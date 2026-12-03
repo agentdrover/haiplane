@@ -656,9 +656,9 @@ async def _check_control_head(
     if (
         target.control is not None
         and target.control.incident_order_id == after_android.ORDER
-        and not await after_android.remote_rescue_matches(db)
+        and (reason := await after_android.remote_rescue_refusal(db))
     ):
-        epic_plan._refuse("canary_order_47_rescue_sha_changed")
+        epic_plan._refuse(reason)
 
 
 async def approve(db, version: str, identity: config.TokenIdentity):

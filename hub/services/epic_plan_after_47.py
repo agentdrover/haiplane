@@ -21,6 +21,7 @@ COMPLETED_THREAD = "1f578270262000c5d4906fd06bc29b797133e390e6ff75a2da040632570b
 CI_RUN = "46996977752"
 REPOSITORY = "agentdrover/receipt-split-calculator"
 UNVERIFIED = "canary_order_47_history_unverified"
+RESCUE_UNVERIFIED = "canary_order_47_rescue_unverified"
 
 
 def _installed_resume_digest() -> str:
@@ -52,17 +53,23 @@ def successor_pin(spec: CanaryControl) -> CanarySuccessor:
     )
 
 
-async def remote_rescue_matches(db) -> bool:
+async def remote_rescue_refusal(db) -> str | None:
     from hub.services.orchestration import plugins, project_git_context
 
     project = await repo.resolve_project_for_task(db, TASK)
     if project is None or project["repo"] != REPOSITORY:
-        return False
+        return RESCUE_UNVERIFIED
     workspace = (await project_git_context(db, TASK)).get("repo")
     if not workspace:
-        return False
+        return RESCUE_UNVERIFIED
     heads = await plugins.git_ops.remote_heads([RESCUE_BRANCH], repo=workspace)
-    return heads is not None and heads.get(RESCUE_BRANCH) == RESCUE_SHA
+    if heads is None:
+        return RESCUE_UNVERIFIED
+    if RESCUE_BRANCH not in heads:
+        return "canary_order_47_rescue_ref_missing"
+    if heads[RESCUE_BRANCH] != RESCUE_SHA:
+        return "canary_order_47_rescue_sha_changed"
+    return None
 
 
 async def predecessor(db, epic_id: int, owner: int):

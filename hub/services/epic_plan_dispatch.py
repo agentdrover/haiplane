@@ -495,9 +495,9 @@ async def start_next(
     if (
         control
         and control.android_readiness
-        and not await after_android.remote_rescue_matches(db)
+        and (reason := await after_android.remote_rescue_refusal(db))
     ):
-        return None, "canary_order_47_rescue_sha_changed"
+        return None, reason
     return await _prepare_order(db, decision, task, mapping_lease)
 
 

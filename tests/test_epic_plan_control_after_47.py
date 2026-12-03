@@ -57,7 +57,7 @@ READINESS = {
     "k8_launcher_sha256": "2" * 64,
     "k8_profile_sha256": "3" * 64,
 }
-_REMOTE_RESCUE_MATCHES = after_android.remote_rescue_matches
+_REMOTE_RESCUE_REFUSAL = after_android.remote_rescue_refusal
 
 
 @pytest.mark.parametrize("incident", [46, 47])
@@ -216,10 +216,10 @@ async def prepare_android_successor(db, old_target, mapping, monkeypatch):
 
     async def verified_rescue(connection):
         assert not connection.in_transaction
-        return True
+        return None
 
     monkeypatch.setattr(dispatch, "_starting_sha", origin)
-    monkeypatch.setattr(after_android, "remote_rescue_matches", verified_rescue)
+    monkeypatch.setattr(after_android, "remote_rescue_refusal", verified_rescue)
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET", json.dumps(target))
     monkeypatch.setenv(
         "HAIPLANE_EPIC_PLAN_CANARY_DELIVERY_PINS",
@@ -320,15 +320,15 @@ async def test_order_47_control_refuses_unverified_evidence(
     await db.commit()
 
     async def wrong_rescue(_):
-        return False
+        return "canary_order_47_rescue_sha_changed"
 
-    verify_rescue = after_android.remote_rescue_matches
-    monkeypatch.setattr(after_android, "remote_rescue_matches", wrong_rescue)
+    verify_rescue = after_android.remote_rescue_refusal
+    monkeypatch.setattr(after_android, "remote_rescue_refusal", wrong_rescue)
     with pytest.raises(
         epic_plan.PlanRefusal, match="canary_order_47_rescue_sha_changed"
     ):
         await canary.approve(db, before.version, owner)
-    monkeypatch.setattr(after_android, "remote_rescue_matches", verify_rescue)
+    monkeypatch.setattr(after_android, "remote_rescue_refusal", verify_rescue)
     signed = await canary.approve(db, before.version, owner)
     lease = await android_lease(db, signed.version, target)
     for field in ("k8_launcher_sha256", "k8_profile_sha256"):
@@ -340,7 +340,7 @@ async def test_order_47_control_refuses_unverified_evidence(
             None,
             "canary_k8_android_profile_not_verified",
         )
-    monkeypatch.setattr(after_android, "remote_rescue_matches", wrong_rescue)
+    monkeypatch.setattr(after_android, "remote_rescue_refusal", wrong_rescue)
     assert await dispatch.start_next(db, mapping_lease=lease) == (
         None,
         "canary_order_47_rescue_sha_changed",
@@ -363,9 +363,43 @@ async def test_order_47_reads_the_rescue_ref_from_the_project(
         return refs
 
     monkeypatch.setattr(plugins.git_ops, "remote_heads", remote_heads)
-    assert await _REMOTE_RESCUE_MATCHES(db)
+    assert await _REMOTE_RESCUE_REFUSAL(db) is None
     refs[branch] = "d" * 40
-    assert not await _REMOTE_RESCUE_MATCHES(db)
+    assert await _REMOTE_RESCUE_REFUSAL(db) == "canary_order_47_rescue_sha_changed"
+
+
+@pytest.mark.parametrize(
+    ("outage", "reason"),
+    [
+        (True, "canary_order_47_rescue_unverified"),
+        (False, "canary_order_47_rescue_ref_missing"),
+    ],
+)
+async def test_order_47_reports_unread_or_missing_rescue_ref(
+    db, spent_android, monkeypatch, outage, reason
+):
+    owner, _, _, target = spent_android
+    before = await canary.read(db, owner)
+    verified_rescue = after_android.remote_rescue_refusal
+
+    async def remote_heads(branches, *, repo):
+        assert branches == [after_android.RESCUE_BRANCH] and repo
+        assert not db.in_transaction
+        return None if outage else {}
+
+    monkeypatch.setattr(plugins.git_ops, "remote_heads", remote_heads)
+    monkeypatch.setattr(after_android, "remote_rescue_refusal", _REMOTE_RESCUE_REFUSAL)
+    with pytest.raises(epic_plan.PlanRefusal, match=reason):
+        await canary.approve(db, before.version, owner)
+
+    monkeypatch.setattr(after_android, "remote_rescue_refusal", verified_rescue)
+    signed = await canary.approve(db, before.version, owner)
+    lease = await android_lease(db, signed.version, target)
+    monkeypatch.setattr(after_android, "remote_rescue_refusal", _REMOTE_RESCUE_REFUSAL)
+    assert await dispatch.start_next(db, mapping_lease=lease) == (None, reason)
+    assert not await fetchall(
+        db, "SELECT 1 FROM executor_orders WHERE task_id=?", (ANDROID_LEAF,)
+    )
 
 
 async def test_order_47_issues_only_through_the_host_receipt(client, db, spent_android):
