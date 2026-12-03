@@ -1226,6 +1226,7 @@ async def return_task_to_open(
         claimed_by=None,
         claim_session_id=None,
         claimed_at=None,
+        claim_nonce=None,
         implementer_principal_id=None,
     )
     # #1817: освобождаемый прогон — прогон заказа хоста: итоговую запись даёт

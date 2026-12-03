@@ -129,6 +129,10 @@ async def android_history_refusal(db, installed_sha: str, baseline_pin: str) -> 
 
 
 async def predecessor(db, epic_id: int, owner: int):
+    return await _predecessor_for_claim(db, epic_id, owner, "")
+
+
+async def _predecessor_for_claim(db, epic_id: int, owner: int, claim_nonce: str):
     rows = await fetchall(
         db,
         """SELECT d.id,d.version
@@ -160,7 +164,7 @@ async def predecessor(db, epic_id: int, owner: int):
              AND r.id=:run AND r.task_id=o.task_id AND r.submission_generation=o.generation
              AND r.slot=o.host AND r.channel='slot' AND r.outcome='aborted' AND r.finished_at IS NOT NULL
              AND t.status='open' AND t.submission_generation=0 AND t.executor_run_id IS NULL
-             AND coalesce(t.claim_session_id,'')='' AND coalesce(t.claim_nonce,'')=''
+             AND coalesce(t.claim_session_id,'')='' AND coalesce(t.claim_nonce,'')=:claim_nonce
              AND NOT EXISTS (SELECT 1 FROM chat_pair_sessions s
                  WHERE (s.bound_task_id=t.id OR s.executor_run_id=r.id
                         OR s.id=o.session_id OR s.code_id=o.pair_code_id)
@@ -185,6 +189,7 @@ async def predecessor(db, epic_id: int, owner: int):
             "start": STARTING_SHA,
             "rescue_sha": RESCUE_SHA,
             "rescue_branch": RESCUE_BRANCH,
+            "claim_nonce": claim_nonce,
         },
     )
     if len(rows) != 1 or not await _verified_evidence(db):
