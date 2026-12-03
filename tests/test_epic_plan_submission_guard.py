@@ -339,6 +339,7 @@ async def _green(client, db, signed):
     assert await ci_trust.pass_gap(db, signed.task_id, signed.tip) is None
 
 
+@pytest.mark.parametrize("signed_order", ["off", "warn", "require"], indirect=True)
 async def test_preserves_ordinary_submission_and_existing_launcher_contract(
     client, db, signed_order
 ):
@@ -347,7 +348,10 @@ async def test_preserves_ordinary_submission_and_existing_launcher_contract(
     before = await support.snapshot(db, skip=("chat_pair_sessions",))
     preview = await client.post(s.path + "?dry_run=1", headers=s.headers, json=s.body)
     assert preview.status_code == 200, preview.text
-    assert preview.json()["would_submit"] and not preview.json()["same_sha_noop"]
+    proof = preview.json()
+    assert proof["would_submit"] and not proof["same_sha_noop"]
+    assert proof["passed_steps"].count("ci_before_submit") == 1
+    assert not any(n.startswith("CI до сдачи не доказан") for n in proof["notices"])
     assert (
         support.changed(
             before, await support.snapshot(db, skip=("chat_pair_sessions",))
