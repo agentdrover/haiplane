@@ -26,6 +26,7 @@ from hub.services import (
     epic_plan_subscription,
     epic_plan_transport,
     executor_orders,
+    executor_skill_bundle,
     review_dispatch,
 )
 from tests import submit_dry_run_support as support
@@ -39,6 +40,72 @@ from tests.test_epic_plan_production_transport import (
 from tests.test_executor_orders import _code_of
 
 _STARTING_SHA = epic_plan_dispatch._starting_sha
+_CONTRACT_TITLE = "Subscription order lifecycle"
+_CONTRACT_ANCHOR = _CONTRACT_TITLE.lower().replace(" ", "-")
+_CONTRACT_URL = (
+    "https://github.com/agentdrover/haiplane/blob/main/docs/agent-context/"
+    f"contracts.md#{_CONTRACT_ANCHOR}"
+)
+
+
+def test_subscription_contract_is_discoverable_from_local_guidance():
+    docs = Path(__file__).resolve().parents[1] / "docs" / "agent-context"
+    contract = (docs / "contracts.md").read_text(encoding="utf-8")
+    anchor = f"### {_CONTRACT_TITLE}\n"
+    assert contract.count(anchor) == 1
+    section = contract.split(anchor, 1)[1].split("\n### ", 1)[0]
+    assert "executor-pair-discipline" in section
+    assert ".hub/REVIEW_RULES.md" in section
+    assert f"(contracts.md#{_CONTRACT_ANCHOR})" in (docs / "system-map.md").read_text(
+        encoding="utf-8"
+    )
+
+
+async def test_subscription_contract_in_new_executor_order_bundle(db, no_real_network):
+    names = executor_skill_bundle.SKILL_NAMES
+    assert names[0] == "executor-pair-discipline"
+    for name in names:
+        await repo.create_skill_version(
+            db, name=name, kind="skill", content="Baseline", status="active"
+        )
+    _, version = await repo.create_skill_version(
+        db, name=names[0], kind="skill", content=_CONTRACT_URL, status="draft"
+    )
+    assert (
+        _CONTRACT_URL not in (await executor_skill_bundle.read_active_bundle(db)).text
+    )
+    await repo.activate_skill_version(db, names[0], version, activated_by="test-owner")
+    bundle = await executor_skill_bundle.read_active_bundle(db)
+    assert bundle.discipline_version == version
+    assert bundle.text.count(_CONTRACT_URL) == 1
+
+
+@pytest.mark.parametrize("profile", [review_dispatch.LITE, review_dispatch.DEEP])
+@pytest.mark.parametrize("delivery_block", ["", "HTTP delivery"])
+async def test_subscription_contract_in_reviewer_rules(
+    db, monkeypatch, no_real_network, profile, delivery_block
+):
+    monkeypatch.setattr(
+        review_dispatch,
+        "_git_context",
+        AsyncMock(return_value=("synthetic-repo", "main")),
+    )
+    read_rule = AsyncMock(return_value=_CONTRACT_URL)
+    monkeypatch.setattr(review_dispatch.plugins.git_ops, "file_at_ref", read_rule)
+    rules, _ = await review_dispatch.collect_review_rules(db, 1, None)
+    read_rule.assert_awaited_once_with("synthetic-repo", "main", ".hub/REVIEW_RULES.md")
+    common = dict(
+        task_id=1,
+        branch="task-1/example",
+        model_id="synthetic-reviewer",
+        profile=profile,
+        diff_block="Diff",
+        prepass_block="Prepass",
+        delivery_block=delivery_block,
+    )
+    assert _CONTRACT_URL not in review_dispatch._review_prompt(rules_block="", **common)
+    prompt = review_dispatch._review_prompt(rules_block=rules, **common)
+    assert prompt.count(_CONTRACT_URL) == 1
 
 
 @pytest.fixture
@@ -51,15 +118,24 @@ async def approved_flow(
     )
 
 
-async def build_approved_flow(
-    client, db, keys, target, owner, reviewer, tmp_path, monkeypatch
-):
+def _block_real_network(monkeypatch):
     def no_network(*args, **kwargs):
         raise AssertionError("The isolated scenario attempted external networking")
 
     monkeypatch.setattr(socket.socket, "connect", no_network)
     monkeypatch.setattr(socket.socket, "connect_ex", no_network)
     monkeypatch.setattr(socket, "getaddrinfo", no_network)
+
+
+@pytest.fixture
+def no_real_network(monkeypatch):
+    _block_real_network(monkeypatch)
+
+
+async def build_approved_flow(
+    client, db, keys, target, owner, reviewer, tmp_path, monkeypatch
+):
+    _block_real_network(monkeypatch)
     monkeypatch.setattr(config, "AUTO_APPROVE_MAX_CLASS", "off")
 
     task_id = target["task_id"]

@@ -230,9 +230,24 @@ put the code into `order_text` instead of `{{PAIR_CODE}}`, redeem it at
 This is the shared lifecycle for a signed subscription order on k8. Read the
 [plan approval spec](../specs/epic-plan-approval.md) for what the signed decision
 authorizes and the selected project profile for how to check the guest. The
-[Android profile](https://github.com/agentdrover/home-infra/blob/main/runbooks/k8-for-project-agents.md#штатный-подписочный-android-запуск-2509)
-is one profile. The [control after order 48](#subscription-control-after-the-reported-rescue-of-order-48-2517)
-specifies the evidence for that particular control.
+[control after order 48](#subscription-control-after-the-reported-rescue-of-order-48-2517)
+specifies the Android readiness evidence for that particular control.
+
+Agents find this section through the entry for signed k8 orders in their normal
+working context:
+
+- The executor reads the active `executor-pair-discipline` bundled with a new
+  k8 order. The instruction links to this section for signed subscription work.
+- The local agent starts from [System Map](system-map.md).
+- For automatic review, a project can link to this section in `.hub/REVIEW_RULES.md`
+  on its base branch. Hub puts those rules in both Lite and Deep review prompts.
+  The `machine-review-cycle` skill is a discovery entry for clients that load it.
+
+Use the same canonical link at each entry. To check a rollout, render a new
+executor order and both review prompts with test data, then open the link from
+each agent's network profile without making a model call. If the link cannot be
+opened, report the missing access in the task and use the recorded state of the
+order to stop before the next unverified action.
 
 | Step | Owner | Proof to continue | Refusal or uncertain outcome |
 |---|---|---|---|
