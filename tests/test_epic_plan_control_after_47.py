@@ -5,14 +5,16 @@ import json
 from dataclasses import replace
 
 import pytest
+from pydantic import ValidationError
 
 from hub import repository as repo
 from hub.db import connect, fetchall
 from hub.epic_plan_view import CanaryControl
-from hub.services import epic_plan
+from hub.services import admin, epic_plan, executor_orders
 from hub.services import epic_plan_after_47 as after_android
 from hub.services import epic_plan_canary as canary
 from hub.services import epic_plan_dispatch as dispatch
+from hub.services.orchestration import plugins
 from tests.test_epic_plan_control_after_45 import (
     independent as independent,
 )
@@ -55,6 +57,7 @@ READINESS = {
     "k8_launcher_sha256": "2" * 64,
     "k8_profile_sha256": "3" * 64,
 }
+_REMOTE_RESCUE_MATCHES = after_android.remote_rescue_matches
 
 
 @pytest.mark.parametrize("incident", [46, 47])
@@ -79,6 +82,13 @@ def test_order_47_control_requires_distinct_runtime_pins(incident):
         for key, value in spec.model_dump().items()
         if key == "android_readiness"
     } == expected
+    malformed = spec.model_dump()
+    if incident == 47:
+        malformed.pop("android_readiness")
+    else:
+        malformed["android_readiness"] = READINESS
+    with pytest.raises(ValidationError, match="Android readiness is required only"):
+        CanaryControl.model_validate(malformed)
 
 
 @pytest.fixture
@@ -321,20 +331,72 @@ async def test_order_47_control_refuses_unverified_evidence(
     monkeypatch.setattr(after_android, "remote_rescue_matches", verify_rescue)
     signed = await canary.approve(db, before.version, owner)
     lease = await android_lease(db, signed.version, target)
-    for profile_hash in (None, "d" * 64):
+    for field in ("k8_launcher_sha256", "k8_profile_sha256"):
         stale = replace(
             lease,
-            receipt=lease.receipt.model_copy(
-                update={"k8_profile_sha256": profile_hash}
-            ),
+            receipt=lease.receipt.model_copy(update={field: "d" * 64}),
         )
         assert await dispatch.start_next(db, mapping_lease=stale) == (
             None,
             "canary_k8_android_profile_not_verified",
         )
+    monkeypatch.setattr(after_android, "remote_rescue_matches", wrong_rescue)
+    assert await dispatch.start_next(db, mapping_lease=lease) == (
+        None,
+        "canary_order_47_rescue_sha_changed",
+    )
     assert not await fetchall(
         db, "SELECT 1 FROM executor_orders WHERE task_id=?", (ANDROID_LEAF,)
     )
+
+
+async def test_order_47_reads_the_rescue_ref_from_the_project(
+    db, spent_android, monkeypatch
+):
+    project = await repo.resolve_project_for_task(db, after_android.TASK)
+    assert project is not None
+    branch = after_android.RESCUE_BRANCH
+    refs = {branch: RESCUE}
+
+    async def remote_heads(branches, *, repo):
+        assert branches == [branch] and repo == project["workspace_path"]
+        return refs
+
+    monkeypatch.setattr(plugins.git_ops, "remote_heads", remote_heads)
+    assert await _REMOTE_RESCUE_MATCHES(db)
+    refs[branch] = "d" * 40
+    assert not await _REMOTE_RESCUE_MATCHES(db)
+
+
+async def test_order_47_issues_only_through_the_host_receipt(client, db, spent_android):
+    owner, previous_order, _, target = spent_android
+    draft = await canary.read(db, owner)
+    signed = await canary.approve(db, draft.version, owner)
+    lease = await android_lease(db, signed.version, target)
+    host = await executor_orders.get_host(db, "k8")
+    key = await admin.create_api_key(
+        db, host["principal_id"], name="Android receipt HTTP fixture"
+    )
+    headers = {"Authorization": f"Bearer {key['plaintext_key']}"}
+    path = "/api/executor-hosts/k8/canary-retry"
+    proof = lease.receipt.model_dump(mode="json")
+    invalid = await client.post(
+        path, headers=headers, json={**proof, "k8_profile_sha256": "bad"}
+    )
+    assert invalid.status_code == 422
+    unauth = await client.post(path, json=proof)
+    assert unauth.status_code in {401, 403}
+    issued = await client.post(path, headers=headers, json=proof)
+    assert issued.status_code == 200 and issued.json()["order_id"] > previous_order
+    repeated = await client.post(path, headers=headers, json=proof)
+    assert repeated.json() == {
+        "order_id": None,
+        "reason": "canary_executor_already_reserved",
+    }
+    [original] = await fetchall(
+        db, "SELECT id FROM executor_orders WHERE task_id=?", (ANDROID_LEAF,)
+    )
+    assert original["id"] == issued.json()["order_id"]
 
 
 async def test_order_47_control_full_fixture(

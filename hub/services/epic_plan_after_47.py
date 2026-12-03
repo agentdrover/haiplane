@@ -24,12 +24,18 @@ UNVERIFIED = "canary_order_47_history_unverified"
 
 
 def _installed_resume_digest() -> str:
+    directory = Path(__file__).parent
     try:
-        return hashlib.sha256(
-            Path(__file__).with_name("epic_plan_k8.py").read_bytes()
-        ).hexdigest()
+        parts = [
+            hashlib.sha256(path.read_bytes()).digest()
+            for path in (
+                directory / "epic_plan_k8.py",
+                directory.parent / "executor_host_api.py",
+            )
+        ]
     except OSError:
         return ""
+    return hashlib.sha256(b"".join(parts)).hexdigest()
 
 
 INSTALLED_RESUME_DIGEST = _installed_resume_digest()

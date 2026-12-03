@@ -21,6 +21,7 @@ from hub.services import (
     admin,
     chat_pair,
     epic_plan,
+    epic_plan_after_47 as after_android,
     epic_plan_canary,
     epic_plan_mapping,
     epic_plan_quota as quota,
@@ -490,6 +491,13 @@ async def start_next(
     )
     if task is None:
         return None, "pilot_no_candidate"
+    control = decision.snapshot.canary_control
+    if (
+        control
+        and control.android_readiness
+        and not await after_android.remote_rescue_matches(db)
+    ):
+        return None, "canary_order_47_rescue_sha_changed"
     return await _prepare_order(db, decision, task, mapping_lease)
 
 
