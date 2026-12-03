@@ -51,7 +51,10 @@ async def test_device_acceptance_verdict_write_requires_human(db, pilot, steward
     with pytest.raises(HTTPException) as refused:
         await lifecycle._vstep_pilot_approval(state)
     assert refused.value.status_code == 409
-    assert refused.value.detail["reason"] == "pilot_verdict_outside_scope"
+    assert refused.value.detail == {
+        "reason": "pilot_verdict_outside_scope",
+        "task_id": 2381,
+    }
 
     state.human_caller = True
     state.applied_by_steward = False
