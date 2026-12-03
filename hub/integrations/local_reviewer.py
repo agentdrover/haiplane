@@ -1219,6 +1219,9 @@ class SubscriptionJob:
     terms_fingerprint: str
     start_before: int
     authority: bytes | None = None
+    dispatch_id: int | None = None
+    sha: str = ""
+    generation: int = 0
 
 
 def _submit_job_unless_draining(
@@ -1561,6 +1564,7 @@ async def _await_remote_review(
             return await _time_out(jobdir, started)
         if time.time() >= start_before and not os.path.exists(accepted):
             _cancel_job(jobdir, withdraw=False)
+            log.info("cursor_review_expired job=%s", os.path.basename(jobdir))
             _REFUSAL.set("Cursor review start permission expired while waiting for k8")
             return None
         # A brief loss of DE must not delete the same job or its pending receipt.
@@ -1637,6 +1641,14 @@ async def _run_via_runner(
         return None
     try:
         if subscription is not None and subscription.authority is not None:
+            if subscription.dispatch_id is not None:
+                log.info(
+                    "cursor_review_published job=%s dispatch=%s sha=%s generation=%s",
+                    os.path.basename(jobdir),
+                    subscription.dispatch_id,
+                    subscription.sha,
+                    subscription.generation,
+                )
             run = await _await_remote_review(
                 jobdir, limit, started, subscription.start_before
             )

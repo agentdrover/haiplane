@@ -1,5 +1,6 @@
 """Exercise the signed Hub handoff on a migrated, isolated database."""
 
+import asyncio
 import json
 import re
 import socket
@@ -12,6 +13,7 @@ import pytest
 
 from hub import config, repository as repo
 from hub import db as hub_db
+from hub.auth import LoginRateLimiter
 from hub.db import fetchall
 from hub.integrations import local_reviewer, review_snapshot
 from hub.integrations.protocols import SnapshotArchive
@@ -22,11 +24,13 @@ from hub.services import (
     epic_plan_cursor,
     epic_plan_cursor_remote,
     epic_plan_dispatch,
+    epic_plan_gates,
     epic_plan_k8,
     epic_plan_subscription,
     epic_plan_transport,
     executor_orders,
     executor_skill_bundle,
+    host_redeem,
     review_dispatch,
 )
 from tests import submit_dry_run_support as support
@@ -511,6 +515,7 @@ async def test_subscription_order_delivers_one_review(client, db, db_dsn, flow):
         "FROM ci_report_attempts WHERE task_id=?",
         (flow.task_id,),
     )
+
     assert tuple(receipt) == (flow.tip, "verified", 1, "pass")
     await _check_launcher_preview(client, db, flow, headers, payload)
     await _submit_once(client, db, flow, headers, payload)
@@ -588,3 +593,133 @@ async def test_subscription_order_delivers_one_review(client, db, db_dsn, flow):
             sort_keys=True,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "send_started", "sha", "generation", "reviewer", "revoked", "ci"]
+)
+async def test_unsent_review_recovery_fences_original_dispatch(
+    client, db, db_dsn, flow, monkeypatch, change
+):
+    monkeypatch.setattr(
+        host_redeem, "host_redeem_limiter", LoginRateLimiter(max_attempts=60)
+    )
+    worker = AsyncMock()
+    monkeypatch.setattr(review_dispatch, "_start_local_run", worker)
+    headers, payload = await _run_to_submit(client, db, flow)
+    await support.post_ci(client, flow.forge, flow.task_id, flow.tip)
+    await _submit_once(client, db, flow, headers, payload)
+    delivered = await client.post(
+        f"/api/executor-hosts/k8/orders/{flow.order_id}/report",
+        json={"outcome": "submitted", "sha": flow.tip, "branch": flow.target["branch"]},
+        headers=flow.host_headers,
+    )
+    assert delivered.status_code == 200
+    async with _new_connection(db_dsn) as restarted:
+        assert await executor_orders.sweep_executor_orders(restarted) == 1
+        await epic_plan_dispatch.sweep(restarted)
+    worker.assert_awaited_once()
+    first = worker.await_args.kwargs["subscription_run"].permit
+    row = await repo.get_review_dispatch_for_generation(db, flow.task_id, 1)
+    first_id = row["id"]
+    assert first.grant.binding.actor_principal_id == flow.reviewer
+    if change == "send_started":
+        # A committed send with no provider result is ambiguous.
+        assert await epic_plan_gates.begin_review_send(
+            db, first, local_dispatch_id=first_id
+        )
+    await repo.set_review_dispatch_status(db, first_id, "failed")
+    if change == "sha":
+        await repo.update_task(db, flow.task_id, submission_sha="f" * 40)
+    elif change == "generation":
+        await repo.update_task(db, flow.task_id, submission_generation=2)
+    elif change == "reviewer":
+        reviewer = await admin.create_principal(
+            db, kind="agent", username="different-recovery-reviewer", role_slug="agent"
+        )
+        monkeypatch.setenv(
+            "HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", str(reviewer["id"])
+        )
+    elif change == "revoked":
+        await db.execute(
+            "UPDATE epic_plan_decisions SET terminal_state='revoked' WHERE version=?",
+            (flow.decision.version,),
+        )
+    elif change == "ci":
+        await db.execute(
+            "UPDATE ci_run_reports SET trust='unverified' WHERE task_id=? AND head_sha=?",
+            (flow.task_id, flow.tip),
+        )
+    await db.commit()
+    if change == "ci":
+        assert not await epic_plan_gates._trusted_ci(
+            db, await repo.get_task(db, flow.task_id)
+        )
+    if change == "reviewer":
+        rebound = first.grant.binding.model_copy(
+            update={
+                "attempt": 2,
+                "principal_id": reviewer["id"],
+                "actor_principal_id": reviewer["id"],
+            }
+        )
+        grant = epic_plan_subscription.grant(flow.decision, rebound)
+        assert grant is not None
+        assert await epic_plan_gates._write_review_reservation(
+            db, grant, issue_access=False, retry_dispatch_id=first_id
+        ) == (False, None)
+
+    async def recover():
+        async with _new_connection(db_dsn) as connection:
+            return await review_dispatch.maybe_dispatch_review(
+                connection, flow.task_id, replaces_dispatch_id=first_id
+            )
+
+    async def old_start():
+        async with _new_connection(db_dsn) as connection:
+            return await epic_plan_gates.begin_review_send(
+                connection, first, local_dispatch_id=first_id
+            )
+
+    decisions = await asyncio.gather(old_start(), recover(), recover())
+    assert not decisions[0]
+    assert decisions[1:].count(True) == (1 if change == "none" else 0)
+    if change == "none":
+        second = worker.await_args.kwargs["subscription_run"].permit
+        assert second.grant.binding == first.grant.binding.model_copy(
+            update={"attempt": 2}
+        )
+        replacement = await repo.get_review_dispatch_for_generation(db, flow.task_id, 1)
+        assert replacement["replaces_dispatch_id"] == first_id
+        assert await epic_plan_gates._trusted_ci(
+            db, await repo.get_task(db, flow.task_id)
+        )
+        assert await epic_plan_gates.begin_review_send(
+            db, second, local_dispatch_id=replacement["id"]
+        )
+        assert not await epic_plan_gates.begin_review_send(
+            db, second, local_dispatch_id=replacement["id"]
+        )
+        await repo.set_review_dispatch_status(db, replacement["id"], "failed")
+        await db.commit()
+        assert not await recover()
+    assert not await old_start()
+    assert worker.await_count == (2 if change == "none" else 1)
+    assert (
+        len(
+            await fetchall(
+                db, "SELECT id FROM executor_orders WHERE task_id=?", (flow.task_id,)
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            await fetchall(
+                db, "SELECT sha FROM submissions WHERE task_id=?", (flow.task_id,)
+            )
+        )
+        == 1
+    )
+    flow.codex.assert_awaited_once()
+    flow.grok.assert_not_awaited()
