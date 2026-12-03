@@ -43,16 +43,24 @@ _STARTING_SHA = epic_plan_dispatch._starting_sha
 
 @pytest.fixture
 async def approved_flow(
-    client, db, keys, production_canary, prepared, tmp_path, monkeypatch
+    client, db, db_dsn, keys, production_canary, prepared, tmp_path, monkeypatch
 ):
     target, owner, _ = production_canary
     return await build_approved_flow(
-        client, db, keys, target, owner, prepared[2], tmp_path, monkeypatch
+        client,
+        db,
+        keys,
+        target,
+        owner,
+        prepared[2],
+        tmp_path,
+        monkeypatch,
+        db_dsn=db_dsn,
     )
 
 
 async def build_approved_flow(
-    client, db, keys, target, owner, reviewer, tmp_path, monkeypatch
+    client, db, keys, target, owner, reviewer, tmp_path, monkeypatch, *, db_dsn
 ):
     def no_network(*args, **kwargs):
         raise AssertionError("The isolated scenario attempted external networking")
@@ -127,15 +135,16 @@ async def build_approved_flow(
             snapshot=SnapshotArchive(tip, b"synthetic-checkout"),
         )
 
+    async def authorize_review(authority):
+        # The worker endpoint opens its own connection for each request.
+        async with _new_connection(db_dsn) as connection:
+            return await epic_plan_cursor.authorize_remote_send(connection, authority)
+
     async def synthetic_review(prompt, timeout, archive, **kwargs):
         subscription = kwargs["subscription"]
         if subscription.authority is not None:
-            assert await epic_plan_cursor.authorize_remote_send(
-                db, subscription.authority
-            )
-            assert not await epic_plan_cursor.authorize_remote_send(
-                db, subscription.authority
-            )
+            assert await authorize_review(subscription.authority)
+            assert not await authorize_review(subscription.authority)
         code = re.search(r'"code":"([^"]+)"', prompt).group(1)
         redeemed = await client.post("/api/auth/chat-pair/redeem", json={"code": code})
         assert redeemed.status_code == 200
