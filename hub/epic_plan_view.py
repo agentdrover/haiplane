@@ -271,6 +271,7 @@ class ReviewOnlyView(BaseModel):
     replacement_dispatch_id: int | None = None
     dispatch_status: str | None = None
     started_at: str | None = None
+    published_at: str | None = None
 
 
 class CanaryTarget(BaseModel):

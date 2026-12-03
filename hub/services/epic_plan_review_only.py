@@ -41,6 +41,7 @@ def _stored_view(row: aiosqlite.Row) -> ReviewOnlyView:
         revoked_at=row["revoked_at"],
         replacement_dispatch_id=row["replacement_dispatch_id"],
         started_at=row["started_at"],
+        published_at=row["published_at"],
     )
 
 
@@ -411,7 +412,7 @@ async def require_report_binding(
     view = _stored_view(approval)
     snapshot = view.snapshot
     if (
-        view.started_at is None
+        view.published_at is None
         or bound_id is None
         or bound_id != view.replacement_dispatch_id
         or principal_id != snapshot.reviewer_principal_id
@@ -426,3 +427,17 @@ async def require_report_binding(
         (task["id"], snapshot.generation),
     ):
         raise epic_plan.PlanRefusal("review_only_report_already_recorded")
+
+
+async def confirm_published(db, work_id: int, dispatch_id: int) -> bool:
+    """Record that the checked start reached the spool before returning HTTP 200."""
+    if db.in_transaction:
+        return False
+    async with write_transaction(db):
+        published = await db.execute(
+            """UPDATE epic_plan_review_only_approvals SET published_at=?
+                WHERE work_id=? AND replacement_dispatch_id=?
+                  AND started_at IS NOT NULL AND published_at IS NULL""",
+            (epic_plan._now().isoformat(), work_id, dispatch_id),
+        )
+        return published.rowcount == 1

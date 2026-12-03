@@ -2,22 +2,26 @@
 
 import asyncio
 import json
+import time
 from argparse import ArgumentParser
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
 
-from hub import repository as repo
+from hub import config, repository as repo
 from hub.auth import LoginRateLimiter
 from hub.cli_epic_plan import add_parser
 from hub.db import fetchall
+from hub.integrations import local_reviewer
 from hub.services import (
     epic_plan,
     epic_plan_cursor,
+    epic_plan_cursor_remote,
     epic_plan_dispatch,
     epic_plan_gates,
     epic_plan_review_only_source as source,
@@ -239,6 +243,48 @@ async def _action(client, case, version, action):
     )
 
 
+async def _worker_job(client, case, dispatch_id: int):
+    run = case.worker.await_args.kwargs["subscription_run"]
+    prompt = case.worker.await_args.args[4]
+    key = epic_plan_cursor_remote.configured_key()
+    assert key is not None
+    holder = {
+        "job": Path(
+            local_reviewer._submit_job_unless_draining(
+                run.route.spool,
+                prompt,
+                60,
+                b"synthetic snapshot",
+                subscription=local_reviewer.SubscriptionJob(
+                    terms_fingerprint=run.route.profile.evidence().terms_fingerprint,
+                    start_before=int(
+                        min(run.permit.grant.expires_at.timestamp(), time.time() + 60)
+                    ),
+                    authority=_authority(run.permit, dispatch_id),
+                ),
+            )
+        ).name,
+        "nonce": "1" * 32,
+    }
+
+    async def call(action, **fields):
+        return await client.post(
+            config.CURSOR_REVIEW_WORKER_PATH,
+            json={"action": action, **fields},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+
+    assert (await call("next")).json() == {"job": holder["job"]}
+    assert (await call("claim", **holder)).status_code == 200
+    result = await call("input", part="prompt", **holder)
+    assert result.status_code == 200 and result.text == prompt
+
+    async def start():
+        return await call("start", **holder)
+
+    return start, result.text
+
+
 async def test_review_only_preview_and_approval_preserve_the_original_plan(
     client, db, past_review
 ):
@@ -310,36 +356,23 @@ async def test_review_only_start_fences_original_dispatch_and_duplicate_approval
     assert replacement != case.old_dispatch
     assert case.worker.await_count == 2
     new = case.worker.await_args.kwargs["subscription_run"].permit
-    new_authority = (
-        epic_plan_cursor.RemoteAuthority(
-            work_id=new.id,
-            dispatch_id=replacement,
-            binding=new.grant.binding,
-        )
-        .model_dump_json()
-        .encode()
-    )
-    old_authority = (
-        epic_plan_cursor.RemoteAuthority(
-            work_id=case.initial.id,
-            dispatch_id=case.old_dispatch,
-            binding=case.initial.grant.binding,
-        )
-        .model_dump_json()
-        .encode()
-    )
+    start, prompt = await _worker_job(client, case, replacement)
 
-    async def start(authority):
+    async def old_start():
         async with _new_connection(db_dsn) as connection:
-            return await epic_plan_cursor.authorize_remote_send(connection, authority)
+            return await epic_plan_cursor.authorize_remote_send(
+                connection, _authority(case.initial, case.old_dispatch)
+            )
 
-    old, *new_results = await asyncio.gather(
-        start(old_authority), start(new_authority), start(new_authority)
-    )
-    assert not old and new_results.count(True) == 1
-    assert not await start(new_authority)
+    old, *new_results = await asyncio.gather(old_start(), start(), start())
+    assert not old and sorted(response.status_code for response in new_results) == [
+        200,
+        409,
+    ]
+    assert (await start()).status_code == 409
     revoked = await _action(client, case, version, "revoke")
     assert revoked.status_code == 200 and revoked.json()["started_at"]
+    assert revoked.json()["published_at"]
 
     redeemed = await client.post(
         "/api/auth/chat-pair/redeem", json={"code": new.access_code}
@@ -347,7 +380,6 @@ async def test_review_only_start_fences_original_dispatch_and_duplicate_approval
     assert redeemed.status_code == 200, redeemed.text
     headers = {"Authorization": f"Bearer {redeemed.json()['token']}"}
     before = await fetchall(db, "SELECT * FROM executor_orders")
-    prompt = case.worker.await_args.args[4]
     pin = json.loads(prompt.splitlines()[-1])
     assert pin == {
         "expected_generation": 1,
@@ -376,6 +408,43 @@ async def test_review_only_start_fences_original_dispatch_and_duplicate_approval
     assert case.worker.await_count == 2
     case.flow.codex.assert_awaited_once()
     case.flow.grok.assert_not_called()
+
+
+async def test_review_only_rejects_report_after_failed_start_publication(
+    client, db, past_review, monkeypatch
+):
+    case = past_review
+    version = (await _preview(client, case))["version"]
+    assert (await _approve(client, case, version)).status_code == 200
+    dispatched = await _action(client, case, version, "dispatch")
+    assert dispatched.status_code == 200, dispatched.text
+    start, prompt = await _worker_job(
+        client, case, dispatched.json()["replacement_dispatch_id"]
+    )
+    monkeypatch.setattr(epic_plan_cursor_remote, "start", lambda *_: False)
+    assert (await start()).status_code == 409
+    receipt = await _preview(client, case)
+    assert receipt["started_at"] and receipt["published_at"] is None
+    access = case.worker.await_args.kwargs["subscription_run"].permit.access_code
+    redeemed = await client.post("/api/auth/chat-pair/redeem", json={"code": access})
+    assert redeemed.status_code == 200, redeemed.text
+    response = await client.post(
+        f"/api/tasks/{case.flow.task_id}/machine-review",
+        headers={"Authorization": f"Bearer {redeemed.json()['token']}"},
+        json={
+            **_CLEAN_REVIEW,
+            "agent": "pilot-independent-reviewer",
+            **json.loads(prompt.splitlines()[-1]),
+        },
+    )
+    assert (
+        response.status_code == 409
+        and response.json()["detail"]["reason"] == "review_only_report_refused"
+    )
+    assert (await start()).status_code == 409
+    assert not await fetchall(
+        db, "SELECT 1 FROM machine_reviews WHERE task_id=?", (case.flow.task_id,)
+    )
 
 
 async def test_review_only_requires_historical_pre_send_evidence(

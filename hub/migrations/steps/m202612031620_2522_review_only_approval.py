@@ -16,9 +16,11 @@ MIGRATIONS = [
             replacement_dispatch_id INTEGER UNIQUE,
             work_id INTEGER UNIQUE,
             started_at TEXT,
+            published_at TEXT,
             UNIQUE(task_id, submission_generation, submission_sha),
             CHECK((work_id IS NULL) = (replacement_dispatch_id IS NULL)),
-            CHECK(started_at IS NULL OR replacement_dispatch_id IS NOT NULL)
+            CHECK(started_at IS NULL OR replacement_dispatch_id IS NOT NULL),
+            CHECK(published_at IS NULL OR started_at IS NOT NULL)
         )""",
     ),
 ]
