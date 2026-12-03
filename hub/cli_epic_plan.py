@@ -30,7 +30,7 @@ def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
     for name in ("show", "approve", "stopped", "revoked"):
         action = actions.add_parser(
             name,
-            help="Show signed terms, k8 project mapping and any predecessor evidence"
+            help="Show signed terms, k8 runtime pins and any predecessor evidence"
             if name == "show"
             else None,
         )
