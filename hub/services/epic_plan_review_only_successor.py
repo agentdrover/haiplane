@@ -11,10 +11,15 @@ from hub.epic_plan_view import (
     ReviewOnlyPreSendEvidence,
     ReviewOnlySnapshot,
     ReviewOnlySuccessorSnapshot,
+    ReviewOnlySuccessorView,
 )
 from hub.services import epic_plan
+from hub.services import epic_plan_cursor as cursor
+from hub.services import epic_plan_gates as gates
 from hub.services import epic_plan_review_only as review_only
 from hub.services import epic_plan_review_only_source as source
+from hub.services import epic_plan_spend as spend
+from hub.services import review_dispatch
 from hub.services.epic_plan_authority import (
     ReviewOnlySuccessorBinding,
     ReviewOnlySuccessorGrant,
@@ -126,11 +131,58 @@ async def closed_predecessor(
 async def prepare(
     db: aiosqlite.Connection, task_id: int, expires_at: datetime
 ) -> ReviewOnlySuccessorSnapshot:
+    candidate, _ = await _current(db, task_id, expires_at)
+    return candidate
+
+
+async def preview(
+    db: aiosqlite.Connection, task_id: int, expires_at: datetime | None
+) -> ReviewOnlySuccessorView:
+    if task_id != source.TARGET.task_id:
+        raise epic_plan.PlanRefusal("review_only_target_mismatch", 404)
+    row = await source.one(
+        db,
+        """SELECT s.*, r.status AS dispatch_status
+             FROM epic_plan_review_only_successors s
+             LEFT JOIN review_dispatches r ON r.id=s.dispatch_id
+            WHERE s.predecessor_version=?""",
+        (PREDECESSOR_VERSION,),
+    )
+    if row is None:
+        if expires_at is None:
+            raise epic_plan.PlanRefusal("review_only_expiry_required", 422)
+        candidate = await prepare(db, task_id, expires_at)
+        return ReviewOnlySuccessorView(version=candidate.version, snapshot=candidate)
+    try:
+        candidate = ReviewOnlySuccessorSnapshot.model_validate_json(row["snapshot"])
+    except ValidationError:
+        raise epic_plan.PlanRefusal("review_only_signature_mismatch") from None
+    if candidate.version != row["version"]:
+        raise epic_plan.PlanRefusal("review_only_signature_mismatch")
+    return ReviewOnlySuccessorView(
+        version=candidate.version, snapshot=candidate, approved_at=row["approved_at"],
+        revoked_at=row["revoked_at"], dispatch_id=row["dispatch_id"],
+        dispatch_status=row["dispatch_status"], started_at=row["started_at"],
+        published_at=row["published_at"],
+    )
+
+
+async def _current(
+    db: aiosqlite.Connection,
+    task_id: int,
+    expires_at: datetime,
+    *,
+    successor_dispatch_id: int | None = None,
+) -> tuple[ReviewOnlySuccessorSnapshot, source.Source]:
     proof = _configured_runtime()
     if expires_at <= epic_plan._now():
         raise epic_plan.PlanRefusal("review_only_expired")
     context = await source.read_source(
-        db, task_id, expires_at, replacement_dispatch_id=PREDECESSOR_DISPATCH_ID
+        db,
+        task_id,
+        expires_at,
+        replacement_dispatch_id=PREDECESSOR_DISPATCH_ID,
+        successor_dispatch_id=successor_dispatch_id,
     )
     if proof.runtime.hub_release_sha != context.snapshot.hub_release_sha:
         raise epic_plan.PlanRefusal("review_only_successor_runtime_unverified")
@@ -144,7 +196,7 @@ async def prepare(
     )
     if await closed_predecessor(db, candidate) is None:
         raise epic_plan.PlanRefusal("review_only_successor_predecessor_unverified")
-    return candidate
+    return candidate, context
 
 
 async def approve(
@@ -236,3 +288,307 @@ def grant(candidate: ReviewOnlySuccessorSnapshot) -> ReviewOnlySuccessorGrant:
             "reference": "review-only-successor-" + candidate.version,
         }
     )
+
+
+async def _owned_signature(
+    db: aiosqlite.Connection, task_id: int, version: str, identity: config.TokenIdentity
+) -> aiosqlite.Row:
+    if task_id != source.TARGET.task_id:
+        raise epic_plan.PlanRefusal("review_only_target_mismatch", 404)
+    owner = await epic_plan._authorize(db, identity)
+    row = await source.one(
+        db, "SELECT * FROM epic_plan_review_only_successors WHERE version=?", (version,)
+    )
+    if row is None:
+        raise epic_plan.PlanRefusal("review_only_signature_mismatch", 404)
+    if row["owner_principal_id"] != owner:
+        raise epic_plan.PlanRefusal("owner_required", 403)
+    return row
+
+
+async def _dispatch_source(
+    db: aiosqlite.Connection, row: aiosqlite.Row, task_id: int
+) -> tuple[ReviewOnlySuccessorSnapshot, source.Source]:
+    try:
+        stored = ReviewOnlySuccessorSnapshot.model_validate_json(row["snapshot"])
+    except ValidationError:
+        raise epic_plan.PlanRefusal("review_only_signature_mismatch") from None
+    signed = _signed_replay(
+        row, row["owner_principal_id"], row["version"], stored.submission.expires_at
+    )
+    current, context = await _current(db, task_id, signed.submission.expires_at)
+    if signed != current:
+        raise epic_plan.PlanRefusal("review_only_signature_mismatch")
+    return signed, context
+
+
+async def _insert_dispatch(db, signed, context, order):
+    submission = signed.submission
+    predecessor = await source.one(
+        db,
+        "SELECT id,profile FROM review_dispatches WHERE id=?",
+        (signed.predecessor_dispatch_id,),
+    )
+    if predecessor is None:
+        raise epic_plan.PlanRefusal("review_only_successor_predecessor_unverified")
+    reservation = grant(signed)
+    work_id = await spend.record(db, reservation)
+    try:
+        permit = await gates._issued_review_access(
+            db, work_id, reservation, preserve_history=True
+        )
+    except ValueError:
+        raise epic_plan.PlanRefusal("review_only_previous_code_live") from None
+    bound = review_only._pin_report(cursor.bind_order_access(order, permit), submission)
+    dispatch_id, _ = await review_dispatch._insert_local_dispatch(
+        db,
+        context.task,
+        bound,
+        "Однократное продолжение подписочного ревью",
+        submission.reviewer_principal_id,
+        submission.generation,
+        dict(predecessor),
+        False,
+        subscription_reservation=permit,
+    )
+    if dispatch_id is None:
+        raise RuntimeError("Review successor reservation has no local dispatch")
+    await db.execute(
+        """UPDATE epic_plan_review_only_successors SET work_id=?,dispatch_id=?
+            WHERE version=?""",
+        (work_id, dispatch_id, signed.version),
+    )
+    return dispatch_id, bound, permit
+
+
+async def dispatch(
+    db: aiosqlite.Connection, task_id: int, version: str, identity: config.TokenIdentity
+) -> int:
+    """Reserve one linked dispatch; a repeated request only reads its ID."""
+    row = await _owned_signature(db, task_id, version, identity)
+    if row["dispatch_id"] is not None:
+        return int(row["dispatch_id"])
+    signed, context = await _dispatch_source(db, row, task_id)
+    submission = signed.submission
+    order = await cursor.prepare_bound_order(
+        db,
+        context.task,
+        context.task["branch"],
+        submission.generation,
+        context.dispatch["profile"],
+        submission.reviewer_principal_id,
+        submission.model,
+    )
+    if order is None or db.in_transaction:
+        raise epic_plan.PlanRefusal("review_only_snapshot_unavailable")
+    async with write_transaction(db):
+        row = await _owned_signature(db, task_id, version, identity)
+        if row["dispatch_id"] is not None:
+            return int(row["dispatch_id"])
+        signed, context = await _dispatch_source(db, row, task_id)
+        dispatch_id, bound, permit = await _insert_dispatch(db, signed, context, order)
+    await review_dispatch._start_local_run(
+        db,
+        dispatch_id,
+        task_id,
+        submission.generation,
+        bound.prompt,
+        bound.access_code,
+        submission.reviewer_principal_id,
+        bound.snapshot,
+        subscription_run=cursor.CursorRun(context.route, permit),
+    )
+    return dispatch_id
+
+
+async def revoke(
+    db: aiosqlite.Connection, task_id: int, version: str, identity: config.TokenIdentity
+) -> None:
+    async with write_transaction(db):
+        row = await _owned_signature(db, task_id, version, identity)
+        if row["revoked_at"]:
+            return
+        if row["started_at"]:
+            raise epic_plan.PlanRefusal("review_only_send_already_started")
+        await db.execute(
+            "UPDATE epic_plan_review_only_successors SET revoked_at=? WHERE version=?",
+            (epic_plan._now().isoformat(), version),
+        )
+        await repo.insert_event(
+            db,
+            kind="review_only_successor_revoked",
+            task_id=task_id,
+            actor=str(row["owner_principal_id"]),
+            payload={"version": version},
+        )
+
+
+async def _linked_work(
+    db: aiosqlite.Connection, work_id: int, dispatch_id: int
+) -> aiosqlite.Row | None:
+    return await source.one(
+        db,
+        """SELECT w.*, s.version AS signed_version, s.snapshot AS signed_snapshot,
+                  s.owner_principal_id AS signed_owner, s.started_at AS signed_started
+             FROM epic_plan_review_only_successors s
+             JOIN epic_plan_work w ON w.id=s.work_id AND w.review_dispatch_id=s.dispatch_id
+             JOIN review_dispatches r ON r.id=s.dispatch_id
+            WHERE s.work_id=? AND s.dispatch_id=? AND s.revoked_at IS NULL
+              AND s.published_at IS NULL AND s.predecessor_dispatch_id=?
+              AND r.status='active' AND r.channel='local' AND r.model=w.model
+              AND r.task_id=w.task_id AND r.submission_generation=w.generation
+              AND r.reviewer_principal_id=w.principal_id
+              AND r.replaces_dispatch_id=s.predecessor_dispatch_id""",
+        (work_id, dispatch_id, PREDECESSOR_DISPATCH_ID),
+    )
+
+
+async def _checked_grant(
+    db: aiosqlite.Connection,
+    work: aiosqlite.Row,
+    dispatch_id: int,
+    binding: ReviewOnlySuccessorBinding,
+) -> ReviewOnlySuccessorGrant:
+    signed = ReviewOnlySuccessorSnapshot.model_validate_json(work["signed_snapshot"])
+    current, _ = await _current(
+        db,
+        binding.task_id,
+        signed.submission.expires_at,
+        successor_dispatch_id=dispatch_id,
+    )
+    permit = grant(current)
+    if (
+        signed != current
+        or signed.version != work["signed_version"]
+        or signed.submission.owner_principal_id != work["signed_owner"]
+        or permit.binding != binding
+    ):
+        raise epic_plan.PlanRefusal("review_only_signature_mismatch")
+    return permit
+
+
+async def begin_send(
+    db: aiosqlite.Connection,
+    work_id: int,
+    dispatch_id: int,
+    binding: ReviewOnlySuccessorBinding,
+) -> bool:
+    """Reserve the one provider send before crossing the process boundary."""
+    if db.in_transaction:
+        return False
+    try:
+        async with write_transaction(db):
+            work = await _linked_work(db, work_id, dispatch_id)
+            if work is None or work["signed_started"] is not None:
+                return False
+            permit = await _checked_grant(db, work, dispatch_id, binding)
+            if not gates._matches_unsent_review(
+                work, permit, dispatch_id, binding_type=ReviewOnlySuccessorBinding
+            ):
+                return False
+            now = epic_plan._now()
+            if permit.expires_at <= now:
+                return False
+            stamp = now.isoformat()
+            marked = await db.execute(
+                """UPDATE epic_plan_review_only_successors SET started_at=?
+                    WHERE work_id=? AND started_at IS NULL AND revoked_at IS NULL""",
+                (stamp, work_id),
+            )
+            if marked.rowcount != 1 or not await gates._mark_review_send_started(
+                db, work, binding_type=ReviewOnlySuccessorBinding, started_at=stamp
+            ):
+                raise epic_plan.PlanRefusal("review_only_send_already_started")
+    except (ValidationError, epic_plan.PlanRefusal):
+        return False
+    return True
+
+
+async def confirm_published(
+    db: aiosqlite.Connection,
+    work_id: int,
+    dispatch_id: int,
+    binding: ReviewOnlySuccessorBinding,
+) -> bool:
+    """Confirm only the start that this reservation's worker just published."""
+    if db.in_transaction:
+        return False
+    try:
+        async with write_transaction(db):
+            work = await _linked_work(db, work_id, dispatch_id)
+            if (
+                work is None
+                or not work["signed_started"]
+                or work["signed_started"] != work["review_send_started_at"]
+            ):
+                return False
+            permit = await _checked_grant(db, work, dispatch_id, binding)
+            if (
+                work["authority_ref"] != permit.reference
+                or work["authority_source"] != spend.source_for(permit)
+                or permit.binding
+                != spend.binding_of(work, binding_type=ReviewOnlySuccessorBinding)
+            ):
+                return False
+            marked = await db.execute(
+                """UPDATE epic_plan_review_only_successors SET published_at=?
+                    WHERE work_id=? AND published_at IS NULL AND revoked_at IS NULL""",
+                (epic_plan._now().isoformat(), work_id),
+            )
+            return marked.rowcount == 1
+    except (ValidationError, epic_plan.PlanRefusal):
+        return False
+
+
+async def require_report_binding(
+    db: aiosqlite.Connection, task, body, principal_id: int | None, bound_id: int | None
+) -> bool:
+    """Once signed, this generation accepts reports only from the linked send."""
+    target = source.TARGET
+    if (
+        task["id"] != target.task_id
+        or task["submission_generation"] != target.generation
+    ):
+        return False
+    row = await source.one(
+        db,
+        """SELECT s.*, w.review_send_started_at, w.authority_ref, r.channel,
+                  r.replaces_dispatch_id, r.reviewer_principal_id
+             FROM epic_plan_review_only_successors s
+             LEFT JOIN epic_plan_work w ON w.id=s.work_id AND w.review_dispatch_id=s.dispatch_id
+             LEFT JOIN review_dispatches r ON r.id=s.dispatch_id
+            WHERE s.predecessor_version=?""",
+        (PREDECESSOR_VERSION,),
+    )
+    if row is None:
+        return False
+    try:
+        signed = ReviewOnlySuccessorSnapshot.model_validate_json(row["snapshot"])
+    except ValidationError:
+        raise epic_plan.PlanRefusal("review_only_report_refused") from None
+    snapshot = signed.submission
+    if (
+        row["revoked_at"]
+        or not row["published_at"]
+        or not row["started_at"]
+        or row["started_at"] != row["review_send_started_at"]
+        or row["version"] != signed.version
+        or row["authority_ref"] != grant(signed).reference
+        or row["channel"] != "local"
+        or row["replaces_dispatch_id"] != PREDECESSOR_DISPATCH_ID
+        or bound_id is None
+        or bound_id != row["dispatch_id"]
+        or principal_id != snapshot.reviewer_principal_id
+        or row["reviewer_principal_id"] != principal_id
+        or body.model != snapshot.model
+        or body.reviewed_sha != snapshot.sha
+        or task["submission_sha"] != snapshot.sha
+    ):
+        raise epic_plan.PlanRefusal("review_only_report_refused")
+    if await source.one(
+        db,
+        "SELECT 1 FROM machine_reviews WHERE task_id=? AND submission_generation=?",
+        (target.task_id, target.generation),
+    ):
+        raise epic_plan.PlanRefusal("review_only_report_already_recorded")
+    return True

@@ -302,6 +302,17 @@ class ReviewOnlySuccessorSnapshot(BaseModel):
         return sha256(self.model_dump_json().encode()).hexdigest()
 
 
+class ReviewOnlySuccessorView(BaseModel):
+    version: str
+    snapshot: ReviewOnlySuccessorSnapshot
+    approved_at: str | None = None
+    revoked_at: str | None = None
+    dispatch_id: int | None = None
+    dispatch_status: str | None = None
+    started_at: str | None = None
+    published_at: str | None = None
+
+
 class CanaryTarget(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 

@@ -18,7 +18,7 @@ from hub.services import (
     epic_plan_gates as gates,
     epic_plan_subscription as subscription,
 )
-from hub.services.epic_plan_authority import WorkBinding
+from hub.services.epic_plan_authority import ReviewOnlySuccessorBinding, WorkBinding
 
 
 class RemoteAuthority(BaseModel):
@@ -26,15 +26,23 @@ class RemoteAuthority(BaseModel):
 
     work_id: int = Field(gt=0)
     dispatch_id: int = Field(gt=0)
-    binding: WorkBinding
+    binding: WorkBinding | ReviewOnlySuccessorBinding
 
 
 async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> bool:
-    from hub.services import epic_plan, epic_plan_review_only
+    from hub.services import (
+        epic_plan,
+        epic_plan_review_only,
+        epic_plan_review_only_successor,
+    )
 
     try:
         request = RemoteAuthority.model_validate_json(authority)
         binding = request.binding
+        if isinstance(binding, ReviewOnlySuccessorBinding):
+            return await epic_plan_review_only_successor.begin_send(
+                db, request.work_id, request.dispatch_id, binding
+            )
         if binding.phase != "review" or binding.host != "local":
             return False
         if await epic_plan_review_only.is_replacement(
@@ -59,12 +67,16 @@ async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> b
 async def confirm_published_remote_send(
     db: aiosqlite.Connection, authority: bytes
 ) -> bool:
-    from hub.services import epic_plan_review_only
+    from hub.services import epic_plan_review_only, epic_plan_review_only_successor
 
     try:
         request = RemoteAuthority.model_validate_json(authority)
     except ValidationError:
         return False
+    if isinstance(request.binding, ReviewOnlySuccessorBinding):
+        return await epic_plan_review_only_successor.confirm_published(
+            db, request.work_id, request.dispatch_id, request.binding
+        )
     if not await epic_plan_review_only.is_replacement(
         db, request.binding.task_id, request.work_id
     ):

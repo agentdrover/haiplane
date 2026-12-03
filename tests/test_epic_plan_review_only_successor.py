@@ -1,6 +1,8 @@
 import asyncio
+from argparse import ArgumentParser
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
@@ -8,12 +10,15 @@ from pydantic import ValidationError
 
 from hub import config
 from hub import db as database
+from hub.cli_epic_plan import add_parser
 from hub.epic_plan_view import (
     ReviewOnlyPreSendEvidence,
     ReviewOnlySnapshot,
     ReviewOnlySuccessorSnapshot,
 )
+from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_review_only_successor as recovery
+from hub.services import epic_plan_spend as spend
 from hub.services.epic_plan_authority import (
     ReviewOnlySuccessorBinding,
     SpendingGrant,
@@ -57,6 +62,46 @@ def snapshot():
         runtime=runtime,
         runtime_receipt_sha256="4" * 64,
     )
+
+
+def test_successor_cli_uses_distinct_owner_route():
+    parser = ArgumentParser()
+    calls = []
+
+    def request(*args):
+        calls.append(args)
+        return {"version": "f" * 64}
+
+    add_parser(parser.add_subparsers(), request)
+    version = "f" * 64
+    args = parser.parse_args(
+        [
+            "epic-plan",
+            "review-only-dispatch",
+            "2518",
+            "--successor",
+            "--version",
+            version,
+        ]
+    )
+    assert args.func(args) == 0
+    assert calls == [
+        (
+            "POST",
+            "/api/tasks/2518/epic-plan/review-only/successor/dispatch",
+            {"version": version},
+        )
+    ]
+
+
+async def test_successor_mcp_stays_read_only(monkeypatch):
+    from hub import mcp_server
+
+    get = AsyncMock(return_value={"version": "f" * 64})
+    monkeypatch.setattr(mcp_server, "_api_get", get)
+    result = await mcp_server.hub_epic_plan(2518, review_successor=True)
+    assert result.structuredContent["version"] == "f" * 64
+    get.assert_awaited_once_with("/api/tasks/2518/epic-plan/review-only/successor")
 
 
 def test_successor_signature_pins_both_proofs_and_the_runtime(snapshot):
@@ -309,8 +354,11 @@ async def test_successor_signature_replays_one_immutable_record(
         lambda: submission.expires_at - timedelta(seconds=90),
     )
 
-    async def read_source(_db, task_id, expires_at, *, replacement_dispatch_id):
+    async def read_source(
+        _db, task_id, expires_at, *, replacement_dispatch_id, successor_dispatch_id
+    ):
         assert (task_id, replacement_dispatch_id) == (2518, 1606)
+        assert successor_dispatch_id is None
         return SimpleNamespace(
             snapshot=submission.model_copy(update={"expires_at": expires_at})
         )
@@ -383,3 +431,172 @@ async def test_successor_signature_replays_one_immutable_record(
     await db.commit()
     with pytest.raises(recovery.epic_plan.PlanRefusal, match="review_only_closed"):
         await sign()
+
+
+@pytest.mark.parametrize("revoke_first", [False, True])
+async def test_successor_start_is_exclusive_and_checks_exact_link(
+    db, db_dsn, snapshot, monkeypatch, revoke_first
+):
+    expires = datetime.now(UTC) + timedelta(hours=1)
+    snapshot = snapshot.model_copy(
+        update={
+            "submission": snapshot.submission.model_copy(update={"expires_at": expires})
+        }
+    )
+    snapshot = await _seed_closed_predecessor(db, snapshot)
+    monkeypatch.setattr(recovery, "PREDECESSOR_VERSION", snapshot.predecessor_version)
+    monkeypatch.setattr(
+        recovery, "PREDECESSOR_RECEIPT_SHA256", snapshot.predecessor_receipt_sha256
+    )
+    monkeypatch.setattr(
+        recovery, "PREDECESSOR_RUNTIME", snapshot.predecessor_pre_send_evidence
+    )
+    monkeypatch.setattr(spend, "source_for", lambda _: "synthetic-source")
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT", "1")
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_REVIEW_ONLY_SUCCESSOR_EVIDENCE",
+        recovery.RuntimeProof(
+            runtime=snapshot.runtime, receipt_sha256=snapshot.runtime_receipt_sha256
+        ).model_dump_json(),
+    )
+
+    async def read_source(
+        _db, task_id, expires_at, *, replacement_dispatch_id, successor_dispatch_id
+    ):
+        assert (task_id, expires_at) == (2518, expires)
+        assert replacement_dispatch_id == 1606
+        assert successor_dispatch_id in {None, 1607}
+        return SimpleNamespace(
+            snapshot=snapshot.submission,
+            task={"id": 2518, "branch": "task-synthetic"},
+            dispatch={"profile": "lite"},
+            route=SimpleNamespace(remote=True),
+        )
+
+    monkeypatch.setattr(recovery.source, "read_source", read_source)
+    permit = recovery.grant(snapshot)
+    await db.execute(
+        """INSERT INTO epic_plan_review_only_successors
+              (version,predecessor_version,predecessor_dispatch_id,
+               snapshot,owner_principal_id,approved_at)
+           VALUES (?,?,1606,?,1,?)""",
+        (
+            snapshot.version,
+            snapshot.predecessor_version,
+            snapshot.model_dump_json(),
+            datetime.now(UTC).isoformat(),
+        ),
+    )
+    await db.execute(
+        "INSERT INTO principals(id,kind,username) VALUES (11,'agent','fixture-reviewer')"
+    )
+    await db.execute(
+        """INSERT INTO chat_pair_codes
+             (principal_id,kind,bound_task_id,bound_generation,code_hash,expires_at)
+           VALUES (11,'reviewer',2518,1,'historical-hash','2025-01-01 00:00:00')"""
+    )
+    await db.commit()
+    history_query = "SELECT * FROM chat_pair_codes WHERE code_hash='historical-hash'"
+    history = await database.fetchall(db, history_query)
+    identity = config.TokenIdentity("synthetic-owner", "operator", 1)
+    monkeypatch.setattr(recovery.epic_plan, "_authorize", AsyncMock(return_value=1))
+    monkeypatch.setattr(
+        cursor,
+        "prepare_bound_order",
+        AsyncMock(
+            return_value=recovery.review_dispatch.ReviewOrder(
+                model=snapshot.submission.model,
+                profile="lite",
+                reasons=[],
+                prompt="Review with fixture-code",
+                rules_note="fixture",
+                diff_note="fixture",
+                prepass=None,
+                access_code="fixture-code",
+            )
+        ),
+    )
+    worker = AsyncMock()
+    monkeypatch.setattr(recovery.review_dispatch, "_start_local_run", worker)
+
+    async def dispatch():
+        conn = await database.connect(db_dsn)
+        try:
+            return await recovery.dispatch(conn, 2518, snapshot.version, identity)
+        finally:
+            await conn.close()
+
+    assert await asyncio.gather(dispatch(), dispatch()) == [1607, 1607]
+    assert await dispatch() == 1607
+    worker.assert_awaited_once()
+    assert await database.fetchall(db, history_query) == history
+    work_id = worker.await_args.kwargs["subscription_run"].permit.id
+    request = (
+        cursor.RemoteAuthority(
+            work_id=work_id, dispatch_id=1607, binding=permit.binding
+        )
+        .model_dump_json()
+        .encode()
+    )
+    task = {
+        "id": 2518,
+        "submission_generation": 1,
+        "submission_sha": snapshot.submission.sha,
+    }
+    report = SimpleNamespace(
+        model=snapshot.submission.model, reviewed_sha=snapshot.submission.sha
+    )
+    with pytest.raises(recovery.epic_plan.PlanRefusal, match="report_refused"):
+        await recovery.require_report_binding(db, task, report, 11, 1607)
+    assert not await cursor.confirm_published_remote_send(db, request)
+    assert not await recovery.begin_send(db, work_id, 1606, permit.binding)
+    wrong_sha = permit.binding.model_copy(update={"sha": "7" * 40})
+    assert not await recovery.begin_send(db, work_id, 1607, wrong_sha)
+    with monkeypatch.context() as disabled:
+        disabled.delenv("HAIPLANE_EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT")
+        assert not await recovery.begin_send(db, work_id, 1607, permit.binding)
+
+    async def start():
+        conn = await database.connect(db_dsn)
+        try:
+            return await cursor.authorize_remote_send(conn, request)
+        finally:
+            await conn.close()
+
+    if revoke_first:
+        await recovery.revoke(db, 2518, snapshot.version, identity)
+        assert not await start()
+        assert not await cursor.confirm_published_remote_send(db, request)
+        return
+    assert sorted(await asyncio.gather(start(), start())) == [False, True]
+    assert not await start()
+    with pytest.raises(recovery.epic_plan.PlanRefusal, match="send_already_started"):
+        await recovery.revoke(db, 2518, snapshot.version, identity)
+    started = await database.fetchall(
+        db,
+        """SELECT s.started_at,w.review_send_started_at,s.published_at
+             FROM epic_plan_review_only_successors s
+             JOIN epic_plan_work w ON w.id=s.work_id""",
+    )
+    assert started[0]["started_at"] == started[0]["review_send_started_at"]
+    assert started[0]["started_at"] is not None
+    assert started[0]["published_at"] is None
+    wrong_request = (
+        cursor.RemoteAuthority(
+            work_id=work_id, dispatch_id=1606, binding=permit.binding
+        )
+        .model_dump_json()
+        .encode()
+    )
+    assert not await cursor.confirm_published_remote_send(db, wrong_request)
+    assert await cursor.confirm_published_remote_send(db, request)
+    assert not await cursor.confirm_published_remote_send(db, request)
+    with pytest.raises(recovery.epic_plan.PlanRefusal, match="report_refused"):
+        await recovery.require_report_binding(db, task, report, 11, 1606)
+    with pytest.raises(recovery.epic_plan.PlanRefusal, match="report_refused"):
+        await recovery.require_report_binding(db, task, report, 1, 1607)
+    assert await recovery.require_report_binding(db, task, report, 11, 1607)
+    events = await database.fetchall(
+        db, "SELECT id FROM events WHERE kind='epic_plan_review_send_started'"
+    )
+    assert len(events) == 1
