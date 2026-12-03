@@ -365,10 +365,33 @@ async def _submit_once(client, db, flow, headers, payload):
     flow.codex.assert_awaited_once()
 
 
+async def _check_launcher_preview(client, db, flow, headers, payload):
+    before = await support.snapshot(db, skip=("chat_pair_sessions",))
+    response = await support.submit(
+        client, flow.task_id, payload, headers=headers, dry=True
+    )
+    assert response.status_code == 200, response.text
+    proof = response.json()
+    assert proof["dry_run"] and proof["would_submit"] and not proof["same_sha_noop"]
+    assert proof["passed_steps"].count("ci_before_submit") == 1, proof
+    assert not any(n.startswith("CI до сдачи не доказан") for n in proof["notices"])
+    assert (
+        support.changed(
+            before, await support.snapshot(db, skip=("chat_pair_sessions",))
+        )
+        == []
+    )
+    flow.grok.assert_not_awaited()
+
+
+async def test_signed_dry_run_uses_strict_ci_with_project_off(client, db, flow):
+    headers, payload = await _run_to_submit(client, db, flow)
+    await support.post_ci(client, flow.forge, flow.task_id, flow.tip)
+    await _check_launcher_preview(client, db, flow, headers, payload)
+
+
 @pytest.mark.parametrize("bad_proof", ["red", "wrong-sha", "unverified"])
-async def test_review_requires_verified_ci_on_the_submission(
-    client, db, flow, bad_proof
-):
+async def test_signed_dry_run_refuses_untrusted_ci(client, db, flow, bad_proof):
     headers, payload = await _run_to_submit(client, db, flow)
     flow.forge.fake.zip_down = bad_proof == "unverified"
     await support.post_ci(
@@ -378,13 +401,12 @@ async def test_review_requires_verified_ci_on_the_submission(
         "f" * 40 if bad_proof == "wrong-sha" else flow.tip,
         conclusion="failure" if bad_proof == "red" else "success",
     )
-    refusal = await support.submit(
-        client, flow.task_id, payload, headers=headers, dry=False
-    )
-    assert (refusal.status_code, refusal.json()["detail"]["reason"]) == (
-        422,
-        "ci_before_submit_unproven",
-    )
+    for dry in (True, False):
+        refusal = await support.submit(
+            client, flow.task_id, payload, headers=headers, dry=dry
+        )
+        assert refusal.status_code == 422, refusal.text
+        assert refusal.json()["detail"]["reason"] == "ci_before_submit_unproven"
     await epic_plan_dispatch.sweep(db)
     await review_dispatch.wait_for_local_runs()
     assert not await fetchall(
@@ -407,6 +429,7 @@ async def test_subscription_order_delivers_one_review(client, db, db_dsn, flow):
         (flow.task_id,),
     )
     assert tuple(receipt) == (flow.tip, "verified", 1, "pass")
+    await _check_launcher_preview(client, db, flow, headers, payload)
     await _submit_once(client, db, flow, headers, payload)
     delivered = await client.post(
         f"/api/executor-hosts/k8/orders/{flow.order_id}/report",
