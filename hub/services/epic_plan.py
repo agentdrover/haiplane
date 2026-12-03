@@ -40,19 +40,19 @@ _HISTORICAL_BLOCKERS = {
         "home-infra",
         "agentdrover/home-infra",
         "main",
-        "7064a164b3b36cfa2ed46493fd1cf0e1c26d0433",
+        "7064a164b3b36cfa2ed46493fd1cf0e1c26d0433",  # pragma: allowlist secret
     ),
     2471: (
         "default",
         "agentdrover/haiplane",
         "develop",
-        "12230803da45ef8a5d87eb8edd12d044dd29cfa9",
+        "12230803da45ef8a5d87eb8edd12d044dd29cfa9",  # pragma: allowlist secret
     ),
     2472: (
         "default",
         "agentdrover/haiplane",
         "develop",
-        "acd6697f53c78722b39d05e950183df612d68dc7",
+        "acd6697f53c78722b39d05e950183df612d68dc7",  # pragma: allowlist secret
     ),
 }
 _HISTORICAL_CONTROL_EXCEPTION = "separate_historical_control_2468"

@@ -8,9 +8,9 @@ from hub.services import epic_plan, epic_plan_canary, project_policy
 from tests.test_epic_plan_approval import PLAN, _approved, pilot as pilot
 
 _DELIVERY_COMMITS = {
-    2465: "7064a164b3b36cfa2ed46493fd1cf0e1c26d0433",
-    2471: "12230803da45ef8a5d87eb8edd12d044dd29cfa9",
-    2472: "acd6697f53c78722b39d05e950183df612d68dc7",
+    2465: "7064a164b3b36cfa2ed46493fd1cf0e1c26d0433",  # pragma: allowlist secret
+    2471: "12230803da45ef8a5d87eb8edd12d044dd29cfa9",  # pragma: allowlist secret
+    2472: "acd6697f53c78722b39d05e950183df612d68dc7",  # pragma: allowlist secret
 }
 
 
