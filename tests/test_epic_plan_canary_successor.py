@@ -330,6 +330,9 @@ async def test_successor_executor_and_review_fences(db, successor):
     assert (await epic_plan_k8.authorize(db, "k8", new_order, complete))[
         "status"
     ] == "recorded"
+    preview = await epic_plan_k8.check_phase(db, "k8", new_order, "before_resume")
+    assert preview["status"] == "wait"
+    assert preview["reason"] == "subscription_resume_forbidden"
     with pytest.raises(executor_orders.HostError):
         await epic_plan_k8.authorize(
             db, "k8", new_order, complete.model_copy(update={"action": "resume"})
