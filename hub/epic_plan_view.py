@@ -1,8 +1,18 @@
 """Versioned contract for the bounded owner decision."""
 
+from datetime import UTC
+from hashlib import sha256
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_serializer,
+    model_validator,
+)
 
 from hub.models import AcceptanceCriterion
 
@@ -115,12 +125,20 @@ class CanaryAndroidReadiness(BaseModel):
     k8_profile_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class CanaryReportedRescueReadiness(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    history_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    hub_submission_preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    stand_receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class CanaryControl(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     project_mapping: CanaryProjectMapping
     k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
-    incident_order_id: Literal[45, 46, 47] | None = Field(
+    incident_order_id: Literal[45, 46, 47, 48] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     hub_pair_start_sha256: str | None = Field(
@@ -129,12 +147,21 @@ class CanaryControl(BaseModel):
     android_readiness: CanaryAndroidReadiness | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reported_rescue_readiness: CanaryReportedRescueReadiness | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def require_scoped_android_readiness(self):
-        if (self.incident_order_id == 47) != (self.android_readiness is not None):
+        if (self.incident_order_id in (47, 48)) != (self.android_readiness is not None):
             raise ValueError(
-                "Android readiness is required only for the control after order 47"
+                "Android readiness is required only for controls after orders 47 and 48"
+            )
+        if (self.incident_order_id == 48) != (
+            self.reported_rescue_readiness is not None
+        ):
+            raise ValueError(
+                "Reported rescue readiness is required only after order 48"
             )
         return self
 
@@ -177,6 +204,74 @@ class PlanDecision(BaseModel):
     expires_at: str
     terminal_principal_id: int | None = None
     terminal_at: str | None = None
+
+
+class ReviewOnlyPreSendEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    hub_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    hub_deploy_run_id: int = Field(gt=0)
+    cursor_worker_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ReviewOnlySnapshot(BaseModel):
+    """Owner-signed authority for one review of an existing submission."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    schema_version: Literal["1"] = "1"
+    action: Literal["review_only"] = "review_only"
+    project: Literal["receipt-split-calculator"] = "receipt-split-calculator"
+    task_id: int = Field(gt=0)
+    generation: int = Field(gt=0)
+    sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    original_dispatch_id: int = Field(gt=0)
+    original_order_id: int = Field(gt=0)
+    plan_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pre_send_evidence: ReviewOnlyPreSendEvidence
+    hub_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    ci_run_id: int = Field(gt=0)
+    ci_run_attempt: int = Field(gt=0)
+    owner_principal_id: int = Field(gt=0)
+    reviewer_principal_id: int = Field(gt=0)
+    model: Literal["grok-4.7-high"] = "grok-4.7-high"
+    account_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    terms_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expires_at: AwareDatetime
+    send_limit: Literal[1] = 1
+    ceiling_cents: Literal[0] = 0
+
+    @field_serializer("expires_at", when_used="json")
+    def _utc_expiry(self, value: AwareDatetime) -> str:
+        return value.astimezone(UTC).isoformat()
+
+    @property
+    def version(self) -> str:
+        return sha256(self.model_dump_json().encode()).hexdigest()
+
+
+class ReviewOnlyConfirm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expires_at: AwareDatetime
+
+
+class ReviewOnlyAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ReviewOnlyView(BaseModel):
+    version: str
+    snapshot: ReviewOnlySnapshot
+    approved_at: str | None = None
+    revoked_at: str | None = None
+    replacement_dispatch_id: int | None = None
+    dispatch_status: str | None = None
+    started_at: str | None = None
+    published_at: str | None = None
 
 
 class CanaryTarget(BaseModel):

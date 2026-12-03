@@ -219,7 +219,7 @@ async def test_failed_review_retries_only_before_any_external_send(
                 await dirty.rollback()
             policy.assert_not_awaited()
         assert (await repo.get_task(db, task_id))["title"] != "Uncommitted fixture"
-    if rotate_reviewer and mode == "unsent":
+    if not rotate_reviewer and mode == "unsent":
         await _assert_transaction_rolls_back(
             db, db_dsn, task_id, monkeypatch, replaces_dispatch_id=first_dispatch
         )
@@ -242,14 +242,12 @@ async def test_failed_review_retries_only_before_any_external_send(
     async with _new_connection(db_dsn) as restarted:
         await dispatch._follow_review(restarted)
         await dispatch._follow_review(restarted)
-    if send_started or mode in {"bound_report", "text_report"}:
+    if rotate_reviewer or send_started or mode in {"bound_report", "text_report"}:
         worker.assert_awaited_once()
         return
     assert worker.await_count == 2
     second = worker.await_args.kwargs["subscription_run"].permit
-    assert second.grant.binding == first.grant.binding.model_copy(
-        update={"attempt": 2, "principal_id": reviewer, "actor_principal_id": reviewer}
-    )
+    assert second.grant.binding == first.grant.binding.model_copy(update={"attempt": 2})
     replacement = await repo.get_review_dispatch_for_generation(db, task_id, 1)
     assert replacement["replaces_dispatch_id"] == first_dispatch
     await repo.set_review_dispatch_status(db, replacement["id"], "failed")

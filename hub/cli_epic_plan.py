@@ -2,6 +2,7 @@
 
 import json
 from typing import Any
+from urllib.parse import urlencode
 
 
 def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
@@ -39,4 +40,39 @@ def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
             action.add_argument("--version", required=True)
         if name in {"stopped", "revoked"}:
             action.add_argument("--reason", required=True)
+        action.set_defaults(func=run)
+    _add_review_only_actions(actions, api)
+
+
+def _add_review_only_actions(actions: Any, api: Any) -> None:
+    def run(args: Any) -> int:
+        path = f"/api/tasks/{args.task_id}/epic-plan/review-only"
+        match args.action.removeprefix("review-only-"):
+            case "show":
+                if args.expires_at:
+                    path += "?" + urlencode({"expires_at": args.expires_at})
+                data = api("GET", path)
+            case "approve":
+                data = api(
+                    "POST",
+                    f"{path}/approve",
+                    {
+                        "expires_at": args.expires_at,
+                        "version": args.version,
+                    },
+                )
+            case action:
+                data = api("POST", f"{path}/{action}", {"version": args.version})
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    for name in ("show", "approve", "dispatch", "revoke"):
+        action = actions.add_parser(
+            f"review-only-{name}", help=f"{name} a review-only grant"
+        )
+        action.add_argument("task_id", type=int)
+        if name != "show":
+            action.add_argument("--version", required=True)
+        if name in {"show", "approve"}:
+            action.add_argument("--expires-at", required=name == "approve")
         action.set_defaults(func=run)
