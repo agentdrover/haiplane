@@ -35,9 +35,25 @@ LEAVES = frozenset({2377, 2378, 2379, 2380})
 INCLUDED = GROUPS | LEAVES | {EPIC_ID}
 HISTORICAL_CONTROL = 2468
 _HISTORICAL_BLOCKERS = {
-    2465: ("home-infra", "agentdrover/home-infra", "main"),
-    2471: ("default", "agentdrover/haiplane", "develop"),
-    2472: ("default", "agentdrover/haiplane", "develop"),
+    # These are the recorded GitHub merges of home-infra #260 and Hub #1456/#1459.
+    2465: (
+        "home-infra",
+        "agentdrover/home-infra",
+        "main",
+        "7064a164b3b36cfa2ed46493fd1cf0e1c26d0433",
+    ),
+    2471: (
+        "default",
+        "agentdrover/haiplane",
+        "develop",
+        "12230803da45ef8a5d87eb8edd12d044dd29cfa9",
+    ),
+    2472: (
+        "default",
+        "agentdrover/haiplane",
+        "develop",
+        "acd6697f53c78722b39d05e950183df612d68dc7",
+    ),
 }
 _HISTORICAL_CONTROL_EXCEPTION = "separate_historical_control_2468"
 TERMS = PlanTerms(
@@ -332,9 +348,14 @@ async def _check_historical_control(
 
 
 async def _check_historical_blocker_route(
-    db: aiosqlite.Connection, task_id: int, slug: str, origin: str, base: str
+    db: aiosqlite.Connection,
+    task_id: int,
+    slug: str,
+    origin: str,
+    base: str,
+    merge_sha: str,
 ) -> None:
-    project = await repo.resolve_project_for_task(db, task_id)
+    project = await repo.resolve_bound_project(db, task_id)
     if (
         project is None
         or project["archived"]
@@ -346,6 +367,10 @@ async def _check_historical_blocker_route(
         or not git_ops.origin_matches_project(
             "https://github.com/" + origin, project["repo"], "github"
         )
+    ):
+        _refuse("plan_cross_project")
+    if merge_sha != await repo.merge_sha_for_task(
+        db, task_id, project_id=int(project["id"])
     ):
         _refuse("plan_cross_project")
 

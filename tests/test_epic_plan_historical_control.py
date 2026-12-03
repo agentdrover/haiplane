@@ -7,6 +7,12 @@ from hub.db import fetchall
 from hub.services import epic_plan, epic_plan_canary, project_policy
 from tests.test_epic_plan_approval import PLAN, _approved, pilot as pilot
 
+_DELIVERY_COMMITS = {
+    2465: "7064a164b3b36cfa2ed46493fd1cf0e1c26d0433",
+    2471: "12230803da45ef8a5d87eb8edd12d044dd29cfa9",
+    2472: "acd6697f53c78722b39d05e950183df612d68dc7",
+}
+
 
 async def _add_historical_control(db, pilot):
     calculator, _ = pilot
@@ -28,7 +34,7 @@ async def _add_historical_control(db, pilot):
             (task, project_id),
         )
         await repo.add_task_dependency(db, 2468, task)
-        merge = f"{task:040x}"
+        merge = _DELIVERY_COMMITS[task]
         await repo.record_pipeline_merge(
             db, task_id=task, project_id=project_id, pr_number=task, merge_sha=merge
         )
@@ -96,6 +102,10 @@ async def test_historical_control_leaves_a_fresh_product_approval(client, db, pi
         "external-reference",
         "changed-repository",
         "changed-base",
+        "foreign-merge",
+        "same-project-unverified-merge",
+        "unbound-default",
+        "inactive-binding",
         "included",
         "current-canary",
         "foreign-product",
@@ -113,9 +123,18 @@ async def test_historical_control_refuses_changed_boundary(
         "reopened": "UPDATE tasks SET status='open' WHERE id=2465",
         "changed-repository": "UPDATE projects SET repo='agentdrover/other' WHERE slug='home-infra'",
         "changed-base": "UPDATE projects SET default_branch='develop' WHERE slug='home-infra'",
+        "foreign-merge": "UPDATE pipeline_merges SET project_id=(SELECT id FROM tasks WHERE id=2468) WHERE task_id=2465",
+        "same-project-unverified-merge": "UPDATE pipeline_merges SET merge_sha='dddddddddddddddddddddddddddddddddddddddd' WHERE task_id=2465",
+        "unbound-default": "UPDATE tasks SET project_id=NULL WHERE id=2471",
     }
     if change in mutations:
         await db.execute(mutations[change])
+    elif change == "inactive-binding":
+        inactive = await repo.create_project(db, slug="inactive-past", name="Inactive")
+        await db.execute(
+            "UPDATE projects SET status='inactive' WHERE id=?", (inactive,)
+        )
+        await db.execute("UPDATE tasks SET project_id=? WHERE id=2472", (inactive,))
     elif change == "missing":
         await repo.remove_task_dependency(db, 2468, 2465)
     elif change == "extra":
