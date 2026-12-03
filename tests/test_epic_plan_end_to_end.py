@@ -56,6 +56,8 @@ def test_subscription_contract_is_discoverable_from_local_guidance():
     section = contract.split(anchor, 1)[1].split("\n### ", 1)[0]
     assert "executor-pair-discipline" in section
     assert ".hub/REVIEW_RULES.md" in section
+    assert "#### Rollout and live verification\n" in section
+    assert "tracks these checks as AC-1" in section
     assert f"(contracts.md#{_CONTRACT_ANCHOR})" in (docs / "system-map.md").read_text(
         encoding="utf-8"
     )
@@ -71,9 +73,8 @@ async def test_subscription_contract_in_new_executor_order_bundle(db, no_real_ne
     _, version = await repo.create_skill_version(
         db, name=names[0], kind="skill", content=_CONTRACT_URL, status="draft"
     )
-    assert (
-        _CONTRACT_URL not in (await executor_skill_bundle.read_active_bundle(db)).text
-    )
+    before_activation = await executor_skill_bundle.read_active_bundle(db)
+    assert _CONTRACT_URL not in before_activation.text
     await repo.activate_skill_version(db, names[0], version, activated_by="test-owner")
     bundle = await executor_skill_bundle.read_active_bundle(db)
     assert bundle.discipline_version == version
@@ -90,9 +91,13 @@ async def test_subscription_contract_in_reviewer_rules(
         "_git_context",
         AsyncMock(return_value=("synthetic-repo", "main")),
     )
-    read_rule = AsyncMock(return_value=_CONTRACT_URL)
+    read_rule = AsyncMock(return_value=None)
     monkeypatch.setattr(review_dispatch.plugins.git_ops, "file_at_ref", read_rule)
-    rules, _ = await review_dispatch.collect_review_rules(db, 1, None)
+    missing_rules, _ = await review_dispatch.collect_review_rules(db, 1, None)
+    read_rule.assert_awaited_once_with("synthetic-repo", "main", ".hub/REVIEW_RULES.md")
+    read_rule.reset_mock()
+    read_rule.return_value = _CONTRACT_URL
+    published_rules, _ = await review_dispatch.collect_review_rules(db, 1, None)
     read_rule.assert_awaited_once_with("synthetic-repo", "main", ".hub/REVIEW_RULES.md")
     common = dict(
         task_id=1,
@@ -103,8 +108,10 @@ async def test_subscription_contract_in_reviewer_rules(
         prepass_block="Prepass",
         delivery_block=delivery_block,
     )
-    assert _CONTRACT_URL not in review_dispatch._review_prompt(rules_block="", **common)
-    prompt = review_dispatch._review_prompt(rules_block=rules, **common)
+    assert _CONTRACT_URL not in review_dispatch._review_prompt(
+        rules_block=missing_rules, **common
+    )
+    prompt = review_dispatch._review_prompt(rules_block=published_rules, **common)
     assert prompt.count(_CONTRACT_URL) == 1
 
 

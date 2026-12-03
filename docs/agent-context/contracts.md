@@ -233,21 +233,28 @@ authorizes and the selected project profile for how to check the guest. The
 [control after order 48](#subscription-control-after-the-reported-rescue-of-order-48-2517)
 specifies the Android readiness evidence for that particular control.
 
-Agents find this section through the entry for signed k8 orders in their normal
-working context:
+The local agent can find this section from [System Map](system-map.md).
+To give new k8 orders this entry, add the same canonical link to
+`executor-pair-discipline` and publish that skill version after the target is
+available. Hub bundles the active skill at issue time. For automatic review,
+publish the link in `.hub/REVIEW_RULES.md` on the project's base branch. Hub puts
+those rules in both Lite and Deep review prompts. Publish the same link in
+`machine-review-cycle` for clients that load that skill.
 
-- The executor reads the active `executor-pair-discipline` bundled with a new
-  k8 order. The instruction links to this section for signed subscription work.
-- The local agent starts from [System Map](system-map.md).
-- For automatic review, a project can link to this section in `.hub/REVIEW_RULES.md`
-  on its base branch. Hub puts those rules in both Lite and Deep review prompts.
-  The `machine-review-cycle` skill is a discovery entry for clients that load it.
+#### Rollout and live verification
 
-Use the same canonical link at each entry. To check a rollout, render a new
-executor order and both review prompts with test data, then open the link from
-each agent's network profile without making a model call. If the link cannot be
-opened, report the missing access in the task and use the recorded state of the
-order to stop before the next unverified action.
+1. Publish the canonical section and verify its stable URL before activating
+   the references. Read back the active skill versions and the project rule
+   from its actual base branch after publication.
+2. Render a fresh executor order and Lite and Deep review prompts with test data.
+   Confirm that the applicable entry in each context contains the same URL once.
+   Open the URL from each role's normal access and network profile without a
+   model call. Existing order snapshots keep the versions they received.
+3. Record the active versions, base revision, link checks and rendered entry
+   points in the task. The first rollout tracks these checks as AC-1 in
+   [Hub task #2519](https://agenthai.ru/tasks/2519). Keep that criterion open
+   until the live entry points are verified. If access fails, report it and use
+   the recorded order state to stop before the next unverified action.
 
 | Step | Owner | Proof to continue | Refusal or uncertain outcome |
 |---|---|---|---|
@@ -290,7 +297,7 @@ Run the relevant checks when a Hub or k8 change alters a transition or proof.
   `HAIPLANE_EPIC_PLAN_CANARY_AFTER_48_STAND_RECEIPT` to those exact bytes and
   bind their SHA-256 in the target. Issuance still requires the separate signed
   decision, a current k8 mapping receipt, and an unused predecessor. The
-  [shared capture rule](#subscription-order-lifecycle) applies to its single turn.
+  [`pair-start` check](#subscription-order-lifecycle) applies to its single turn.
 
 ### CI contract of a project (#1848)
 
