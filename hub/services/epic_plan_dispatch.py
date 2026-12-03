@@ -495,9 +495,9 @@ async def start_next(
     if (
         control
         and control.android_readiness
-        and (reason := await after_android.remote_rescue_refusal(db))
+        and (rescue_reason := await after_android.remote_rescue_refusal(db)) is not None
     ):
-        return None, reason
+        return None, rescue_reason
     return await _prepare_order(db, decision, task, mapping_lease)
 
 
