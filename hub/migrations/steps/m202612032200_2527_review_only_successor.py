@@ -39,6 +39,17 @@ MIGRATIONS = [
            BEGIN SELECT RAISE(ABORT, 'successor predecessor does not match'); END""",
     ),
     (
+        "epic_plan_review_only_successor_no_replace_2527",
+        """CREATE TRIGGER IF NOT EXISTS review_only_successor_no_replace
+           BEFORE INSERT ON epic_plan_review_only_successors
+           WHEN EXISTS (
+               SELECT 1 FROM epic_plan_review_only_successors s
+                WHERE s.version=NEW.version OR s.predecessor_version=NEW.predecessor_version
+                   OR s.predecessor_dispatch_id=NEW.predecessor_dispatch_id
+           )
+           BEGIN SELECT RAISE(ABORT, 'successor signed record already exists'); END""",
+    ),
+    (
         "epic_plan_review_only_successor_signed_columns_2527",
         """CREATE TRIGGER IF NOT EXISTS review_only_successor_signed_columns
            BEFORE UPDATE OF version,predecessor_version,predecessor_dispatch_id,

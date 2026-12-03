@@ -15,7 +15,9 @@ from hub import config
 
 
 class WorkBinding(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, strict=True, revalidate_instances="always"
+    )
 
     phase: Literal["executor", "review"]
     project: Literal["receipt-split-calculator"]

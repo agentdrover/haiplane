@@ -45,11 +45,18 @@ def _configured_runtime() -> RuntimeProof:
     if not raw or config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT") != "1":
         raise epic_plan.PlanRefusal("review_only_successor_disabled")
     try:
-        return RuntimeProof.model_validate_json(raw)
+        proof = RuntimeProof.model_validate_json(raw)
     except ValidationError:
         raise epic_plan.PlanRefusal(
             "review_only_successor_runtime_unverified"
         ) from None
+    if (
+        proof.runtime.hub_release_sha == PREDECESSOR_RUNTIME.hub_release_sha
+        or proof.runtime.cursor_worker_sha256
+        == PREDECESSOR_RUNTIME.cursor_worker_sha256
+    ):
+        raise epic_plan.PlanRefusal("review_only_successor_runtime_unverified")
+    return proof
 
 
 async def closed_predecessor(
@@ -153,7 +160,7 @@ async def approve(
         owner = await epic_plan._authorize(db, identity)
         stored = await source.one(
             db,
-            """SELECT version,snapshot,owner_principal_id
+            """SELECT version,snapshot,owner_principal_id,revoked_at,started_at
                  FROM epic_plan_review_only_successors WHERE predecessor_version=?""",
             (PREDECESSOR_VERSION,),
         )
@@ -197,12 +204,22 @@ def _signed_replay(
 ) -> ReviewOnlySuccessorSnapshot:
     if stored["version"] != version or stored["owner_principal_id"] != owner:
         raise epic_plan.PlanRefusal("review_only_successor_already_signed")
+    if stored["revoked_at"] or stored["started_at"]:
+        raise epic_plan.PlanRefusal("review_only_closed")
+    if expires_at <= epic_plan._now():
+        raise epic_plan.PlanRefusal("review_only_expired")
+    proof = _configured_runtime()
     try:
         candidate = ReviewOnlySuccessorSnapshot.model_validate_json(stored["snapshot"])
     except ValidationError:
         raise epic_plan.PlanRefusal("review_only_signature_mismatch") from None
     if candidate.version != version or candidate.submission.expires_at != expires_at:
         raise epic_plan.PlanRefusal("review_only_signature_mismatch")
+    if (
+        proof.runtime != candidate.runtime
+        or proof.receipt_sha256 != candidate.runtime_receipt_sha256
+    ):
+        raise epic_plan.PlanRefusal("review_only_successor_runtime_unverified")
     return candidate
 
 

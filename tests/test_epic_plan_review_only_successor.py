@@ -16,6 +16,7 @@ from hub.epic_plan_view import (
 from hub.services import epic_plan_review_only_successor as recovery
 from hub.services.epic_plan_authority import (
     ReviewOnlySuccessorBinding,
+    SpendingGrant,
     WorkBinding,
 )
 
@@ -119,6 +120,8 @@ def test_successor_wire_identity_keeps_the_ordinary_attempt_limit(snapshot):
     assert permit.ceiling_cents == 0
     assert permit.authority_kind == "included_subscription"
     assert permit.expires_at == submission.expires_at
+    with pytest.raises(ValidationError, match="attempt"):
+        SpendingGrant.model_validate({**permit.model_dump(), "binding": permit.binding})
 
 
 async def test_successor_migration_does_not_change_predecessor(
@@ -173,7 +176,7 @@ async def test_successor_migration_does_not_change_predecessor(
             await db.execute(
                 "UPDATE epic_plan_review_only_successors SET revoked_at=NULL"
             )
-        with pytest.raises(aiosqlite.IntegrityError, match="UNIQUE"):
+        with pytest.raises(aiosqlite.IntegrityError, match="already exists"):
             await db.execute(
                 insert,
                 (
@@ -181,6 +184,16 @@ async def test_successor_migration_does_not_change_predecessor(
                     snapshot.predecessor_version,
                     1606,
                     snapshot.model_dump_json(),
+                ),
+            )
+        with pytest.raises(aiosqlite.IntegrityError, match="already exists"):
+            await db.execute(
+                insert.replace("INSERT", "INSERT OR REPLACE", 1),
+                (
+                    snapshot.version,
+                    snapshot.predecessor_version,
+                    1606,
+                    "{}",
                 ),
             )
         assert (
@@ -343,5 +356,30 @@ async def test_successor_signature_replays_one_immutable_record(
         db, "SELECT id FROM events WHERE kind='review_only_successor_approved'"
     )
     assert len(accepted_events) == 1
-    monkeypatch.delenv("HAIPLANE_EPIC_PLAN_REVIEW_ONLY_SUCCESSOR_EVIDENCE")
-    assert await sign() == preview
+    with monkeypatch.context() as disabled:
+        disabled.delenv("HAIPLANE_EPIC_PLAN_REVIEW_ONLY_SUCCESSOR_EVIDENCE")
+        disabled.delenv("HAIPLANE_EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT")
+        with pytest.raises(recovery.epic_plan.PlanRefusal, match="successor_disabled"):
+            await sign()
+    with monkeypatch.context() as expired:
+        expired.setattr(recovery.epic_plan, "_now", lambda: submission.expires_at)
+        with pytest.raises(recovery.epic_plan.PlanRefusal, match="review_only_expired"):
+            await sign()
+    with monkeypatch.context() as stale_runtime:
+        stale_runtime.setenv(
+            "HAIPLANE_EPIC_PLAN_REVIEW_ONLY_SUCCESSOR_EVIDENCE",
+            recovery.RuntimeProof(
+                runtime=snapshot.predecessor_pre_send_evidence,
+                receipt_sha256=snapshot.predecessor_receipt_sha256,
+            ).model_dump_json(),
+        )
+        with pytest.raises(
+            recovery.epic_plan.PlanRefusal, match="successor_runtime_unverified"
+        ):
+            await sign()
+    await db.execute(
+        "UPDATE epic_plan_review_only_successors SET revoked_at='2026-12-03T22:00:00Z'"
+    )
+    await db.commit()
+    with pytest.raises(recovery.epic_plan.PlanRefusal, match="review_only_closed"):
+        await sign()
