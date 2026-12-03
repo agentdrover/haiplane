@@ -50,6 +50,19 @@ async def verdict_scope_refusal(
     )
 
 
+async def require_unmanaged_verdict_scope(
+    db: aiosqlite.Connection, task_id: int, *, human_caller: bool
+) -> None:
+    if human_caller:
+        return
+    project = await repo.resolve_project_for_task(db, task_id)
+    if refusal := await verdict_scope_refusal(db, task_id, project):
+        reason, _ = refusal
+        raise epic_plan.PlanRefusal(
+            reason, details={"reason": reason, "task_id": task_id}
+        )
+
+
 async def _one(db: aiosqlite.Connection, query: str, values: tuple) -> Any:
     rows = await fetchall(db, query, values)
     return rows[0] if rows else None

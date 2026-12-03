@@ -4473,20 +4473,13 @@ async def _vstep_pilot_approval(state: VerdictContext) -> None:
     from hub.services.epic_plan_gates import (
         approval_refusal,
         managed,
-        verdict_scope_refusal,
+        require_unmanaged_verdict_scope,
     )
 
     if not await managed(state.db, state.task_id):
-        if not state.human_caller and (
-            refusal := await verdict_scope_refusal(
-                state.db,
-                state.task_id,
-                await repo.resolve_project_for_task(state.db, state.task_id),
-            )
-        ):
-            raise HTTPException(
-                409, detail={"reason": refusal[0], "task_id": state.task_id}
-            )
+        await require_unmanaged_verdict_scope(
+            state.db, state.task_id, human_caller=state.human_caller
+        )
         return
     await _require_pilot_verdict_actor(state)
     fresh = await repo.get_task(state.db, state.task_id)
