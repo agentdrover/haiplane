@@ -205,7 +205,13 @@ async def _check_followup_delivery(
         return
     repair = spec.incident_order_id == control.REPAIR_ORDER
     android = spec.incident_order_id == after_android.ORDER
-    infra_task = 2509 if android else 2507 if repair else control.FOLLOWUP_DEPENDENCY
+    infra_task = (
+        after_android.ANDROID_PREFLIGHT_TASK
+        if android
+        else 2507
+        if repair
+        else control.FOLLOWUP_DEPENDENCY
+    )
     project = await repo.resolve_project_for_task(db, infra_task)
     if (
         infra_task not in node.blocked_by
@@ -222,6 +228,16 @@ async def _check_followup_delivery(
             db, node, pins, 2504, "canary_pair_start_delivery_unverified"
         )
     if android:
+        # _node checks the independent baseline pin against its recorded merge.
+        baseline_task = after_android.ANDROID_BASELINE_TASK
+        baseline = await repo.resolve_project_for_task(db, baseline_task)
+        if (
+            baseline_task not in node.blocked_by
+            or baseline_task not in pins
+            or baseline is None
+            or baseline["id"] != project["id"]
+        ):
+            epic_plan._refuse("canary_android_baseline_delivery_unverified")
         await _check_hub_delivery(
             db, node, pins, 2510, "canary_resume_delivery_unverified"
         )
@@ -593,6 +609,15 @@ async def _approval_snapshot(db, target: CanaryTarget, row) -> PlanSnapshot:
     return _with_retry(snapshot, await _retry_source(db, target, version))
 
 
+async def android_history_blocker(db, task_id: int, spec: CanaryControl | None) -> str:
+    if spec is None or spec.incident_order_id != after_android.ORDER:
+        return ""
+    pin = _configured_delivery_pins(task_id).get(
+        after_android.ANDROID_BASELINE_TASK, ""
+    )
+    return await after_android.android_history_refusal(db, spec.k8_release_sha, pin)
+
+
 async def read(db: aiosqlite.Connection, identity: config.TokenIdentity) -> PlanView:
     target = _require_target()
     row = await epic_plan._decision_row(db, APPROVAL_TASK)
@@ -609,6 +634,8 @@ async def read(db: aiosqlite.Connection, identity: config.TokenIdentity) -> Plan
         )
     ):
         blocker = "canary_target_already_started"
+    if not blocker:
+        blocker = await android_history_blocker(db, target.task_id, target.control)
     return PlanView(
         version=version,
         snapshot=snapshot,
@@ -659,6 +686,8 @@ async def _check_control_head(
         and (rescue_reason := await after_android.remote_rescue_refusal(db)) is not None
     ):
         epic_plan._refuse(rescue_reason)
+    if reason := await android_history_blocker(db, target.task_id, target.control):
+        epic_plan._refuse(reason)
 
 
 async def approve(db, version: str, identity: config.TokenIdentity):

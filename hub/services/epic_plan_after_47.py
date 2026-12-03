@@ -1,11 +1,14 @@
 """Verify the one spent Android control that is eligible for a new plan."""
 
+import asyncio
 import hashlib
+import re
 from pathlib import Path
 
 from hub import repository as repo
 from hub.db import fetchall
 from hub.epic_plan_view import CanaryControl, CanaryPredecessorOrder, CanarySuccessor
+from hub.integrations import forge
 from hub.services import ci_trust
 
 ORDER = 47
@@ -22,6 +25,10 @@ CI_RUN = "46996977752"
 REPOSITORY = "agentdrover/receipt-split-calculator"
 UNVERIFIED = "canary_order_47_history_unverified"
 RESCUE_UNVERIFIED = "canary_order_47_rescue_unverified"
+ANDROID_BASELINE_TASK = 2509
+ANDROID_PREFLIGHT_TASK = 2513
+INFRA_REPOSITORY = "agentdrover/home-infra"
+HISTORY_UNVERIFIED = "canary_android_history_unverified"
 
 
 def _installed_resume_digest() -> str:
@@ -70,6 +77,55 @@ async def remote_rescue_refusal(db) -> str | None:
     if heads[RESCUE_BRANCH] != RESCUE_SHA:
         return "canary_order_47_rescue_sha_changed"
     return None
+
+
+async def android_history_refusal(db, installed_sha: str, baseline_pin: str) -> str:
+    """Compare the two immutable CI-verified merges without holding a DB lock."""
+    from hub.services import epic_plan
+    from hub.services.orchestration import project_git_context
+
+    if db.in_transaction:
+        return HISTORY_UNVERIFIED
+    project = await repo.resolve_project_for_task(db, ANDROID_PREFLIGHT_TASK)
+    baseline = await repo.resolve_project_for_task(db, ANDROID_BASELINE_TASK)
+    if project is None or baseline is None or baseline["id"] != project["id"]:
+        return HISTORY_UNVERIFIED
+    project_id = int(project["id"])
+    repaired = await repo.merge_sha_for_task(
+        db, ANDROID_PREFLIGHT_TASK, project_id=project_id
+    )
+    if repaired != installed_sha:
+        return "canary_followup_delivery_unverified"
+    original = await repo.merge_sha_for_task(
+        db, ANDROID_BASELINE_TASK, project_id=project_id
+    )
+    context = await project_git_context(db, ANDROID_PREFLIGHT_TASK)
+    if (
+        context.get("gh_repo") != INFRA_REPOSITORY
+        or context.get("base_branch") != "main"
+        or context.get("forge") != "github"
+        or not re.fullmatch(r"[a-f0-9]{40}", original)
+        or not re.fullmatch(r"[a-f0-9]{40}", repaired)
+        or epic_plan._canary_delivery_fingerprint(
+            project_id, INFRA_REPOSITORY, "main", original
+        )
+        != baseline_pin
+    ):
+        return HISTORY_UNVERIFIED
+    if original == repaired:
+        return "canary_android_history_not_linear"
+    try:
+        async with asyncio.timeout(10):
+            contains = await forge.client_for("github").branch_contains(
+                repaired, original, repo=context.get("repo"), gh_repo=INFRA_REPOSITORY
+            )
+    except (OSError, TimeoutError):
+        return HISTORY_UNVERIFIED
+    if contains is True:
+        return ""
+    return (
+        "canary_android_history_not_linear" if contains is False else HISTORY_UNVERIFIED
+    )
 
 
 async def predecessor(db, epic_id: int, owner: int):
