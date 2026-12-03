@@ -61,21 +61,30 @@ def successor_pin(spec: CanaryControl) -> CanarySuccessor:
 
 
 async def remote_rescue_refusal(db) -> str | None:
+    return await verify_rescue_ref(
+        db, TASK, REPOSITORY, RESCUE_BRANCH, RESCUE_SHA, ORDER
+    )
+
+
+async def verify_rescue_ref(
+    db, task_id: int, repository: str, branch: str, sha: str, order_id: int
+) -> str | None:
     from hub.services.orchestration import plugins, project_git_context
 
-    project = await repo.resolve_project_for_task(db, TASK)
-    if project is None or project["repo"] != REPOSITORY:
-        return RESCUE_UNVERIFIED
-    workspace = (await project_git_context(db, TASK)).get("repo")
+    prefix = f"canary_order_{order_id}_rescue"
+    project = await repo.resolve_project_for_task(db, task_id)
+    if project is None or project["repo"] != repository:
+        return f"{prefix}_unverified"
+    workspace = (await project_git_context(db, task_id)).get("repo")
     if not workspace:
-        return RESCUE_UNVERIFIED
-    heads = await plugins.git_ops.remote_heads([RESCUE_BRANCH], repo=workspace)
+        return f"{prefix}_unverified"
+    heads = await plugins.git_ops.remote_heads([branch], repo=workspace)
     if heads is None:
-        return RESCUE_UNVERIFIED
-    if RESCUE_BRANCH not in heads:
-        return "canary_order_47_rescue_ref_missing"
-    if heads[RESCUE_BRANCH] != RESCUE_SHA:
-        return "canary_order_47_rescue_sha_changed"
+        return f"{prefix}_unverified"
+    if branch not in heads:
+        return f"{prefix}_ref_missing"
+    if heads[branch] != sha:
+        return f"{prefix}_sha_changed"
     return None
 
 
@@ -129,6 +138,10 @@ async def android_history_refusal(db, installed_sha: str, baseline_pin: str) -> 
 
 
 async def predecessor(db, epic_id: int, owner: int):
+    return await _predecessor_for_claim(db, epic_id, owner, "")
+
+
+async def _predecessor_for_claim(db, epic_id: int, owner: int, claim_nonce: str):
     rows = await fetchall(
         db,
         """SELECT d.id,d.version
@@ -160,7 +173,7 @@ async def predecessor(db, epic_id: int, owner: int):
              AND r.id=:run AND r.task_id=o.task_id AND r.submission_generation=o.generation
              AND r.slot=o.host AND r.channel='slot' AND r.outcome='aborted' AND r.finished_at IS NOT NULL
              AND t.status='open' AND t.submission_generation=0 AND t.executor_run_id IS NULL
-             AND coalesce(t.claim_session_id,'')='' AND coalesce(t.claim_nonce,'')=''
+             AND coalesce(t.claim_session_id,'')='' AND coalesce(t.claim_nonce,'')=:claim_nonce
              AND NOT EXISTS (SELECT 1 FROM chat_pair_sessions s
                  WHERE (s.bound_task_id=t.id OR s.executor_run_id=r.id
                         OR s.id=o.session_id OR s.code_id=o.pair_code_id)
@@ -185,6 +198,7 @@ async def predecessor(db, epic_id: int, owner: int):
             "start": STARTING_SHA,
             "rescue_sha": RESCUE_SHA,
             "rescue_branch": RESCUE_BRANCH,
+            "claim_nonce": claim_nonce,
         },
     )
     if len(rows) != 1 or not await _verified_evidence(db):

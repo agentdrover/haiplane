@@ -57,4 +57,5 @@ Source-of-truth enums and request/response models live in `hub/models.py`.
 - For impact analysis: `docs/agent-context/change-map.md`
 - For hard rules: `docs/agent-context/invariants.md`
 - For contract-sensitive work: `docs/agent-context/contracts.md`
+- For a signed k8 subscription order: [Subscription order lifecycle](contracts.md#subscription-order-lifecycle)
 - For validation choice: `docs/agent-context/testing-playbook.md`

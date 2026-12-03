@@ -291,7 +291,8 @@ async def release_run_claim(
     marks = ", ".join("?" for _ in states)
     cursor = await db.execute(
         "UPDATE tasks SET claimed_by = NULL, claim_session_id = NULL, "
-        "claimed_at = NULL, executor_run_id = NULL, updated_at = datetime('now') "
+        "claimed_at = NULL, claim_nonce = CASE WHEN status = 'claimed' THEN NULL ELSE claim_nonce END, "
+        "executor_run_id = NULL, updated_at = datetime('now') "
         f"WHERE id = ? AND executor_run_id = ? AND status IN ({marks})",  # nosec B608 - placeholders only
         (int(task_id), int(run_id), *states),
     )

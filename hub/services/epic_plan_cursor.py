@@ -30,13 +30,19 @@ class RemoteAuthority(BaseModel):
 
 
 async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> bool:
-    from hub.services import epic_plan
+    from hub.services import epic_plan, epic_plan_review_only
 
     try:
         request = RemoteAuthority.model_validate_json(authority)
         binding = request.binding
         if binding.phase != "review" or binding.host != "local":
             return False
+        if await epic_plan_review_only.is_replacement(
+            db, binding.task_id, request.work_id
+        ):
+            return await epic_plan_review_only.begin_send(
+                db, request.work_id, request.dispatch_id, binding
+            )
         decision = await epic_plan.active_decision(db, task_id=binding.task_id)
     except (ValidationError, epic_plan.PlanRefusal):
         return False
@@ -47,6 +53,24 @@ async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> b
         db,
         gates.ReviewPermit(request.work_id, grant),
         local_dispatch_id=request.dispatch_id,
+    )
+
+
+async def confirm_published_remote_send(
+    db: aiosqlite.Connection, authority: bytes
+) -> bool:
+    from hub.services import epic_plan_review_only
+
+    try:
+        request = RemoteAuthority.model_validate_json(authority)
+    except ValidationError:
+        return False
+    if not await epic_plan_review_only.is_replacement(
+        db, request.binding.task_id, request.work_id
+    ):
+        return True
+    return await epic_plan_review_only.confirm_published(
+        db, request.work_id, request.dispatch_id
     )
 
 
@@ -170,28 +194,10 @@ async def _dispatch(
     model = await gates.select_review_model(db, task, force_model)
     if model is None or model != route.profile.model:
         return False
-    order = await review_dispatch.prepare_review_order(
-        db,
-        task,
-        branch=branch,
-        generation=generation,
-        force_profile=force_profile,
-        principal_id=principal,
-        force_model=model,
-        inline_diff=True,
-        defer_access_code=True,
+    order = await prepare_bound_order(
+        db, task, branch, generation, force_profile, principal, model
     )
-    if (
-        order.model != model
-        or not order.access_code
-        or order.prompt.count(order.access_code) != 1
-        or order.snapshot is None
-        or order.snapshot.sha != task["submission_sha"]
-        or not local_reviewer._snapshot_bytes(order.snapshot)
-        or not await review_dispatch._submission_still_live(
-            db, task, branch, generation
-        )
-    ):
+    if order is None:
         return False
     previous, attempt = retry if retry is not None else (None, 1)
     async with hub_db.write_transaction(db):
@@ -207,11 +213,7 @@ async def _dispatch(
         )
         if not ready or permit is None or permit.reconcile or not permit.access_code:
             return False
-        order = replace(
-            order,
-            access_code=permit.access_code,
-            prompt=order.prompt.replace(order.access_code, permit.access_code, 1),
-        )
+        order = bind_order_access(order, permit)
         dispatch_id, _ = await review_dispatch._insert_local_dispatch(
             db,
             task,
@@ -237,6 +239,43 @@ async def _dispatch(
         subscription_run=CursorRun(route, permit),
     )
     return True
+
+
+def bind_order_access(order, permit: gates.ReviewPermit):
+    return replace(
+        order,
+        access_code=permit.access_code,
+        prompt=order.prompt.replace(order.access_code, permit.access_code, 1),
+    )
+
+
+async def prepare_bound_order(db, task, branch, generation, profile, principal, model):
+    from hub.services import review_dispatch
+
+    order = await review_dispatch.prepare_review_order(
+        db,
+        task,
+        branch=branch,
+        generation=generation,
+        force_profile=profile,
+        principal_id=principal,
+        force_model=model,
+        inline_diff=True,
+        defer_access_code=True,
+    )
+    if (
+        order.model != model
+        or not order.access_code
+        or order.prompt.count(order.access_code) != 1
+        or order.snapshot is None
+        or order.snapshot.sha != task["submission_sha"]
+        or not local_reviewer._snapshot_bytes(order.snapshot)
+        or not await review_dispatch._submission_still_live(
+            db, task, branch, generation
+        )
+    ):
+        return None
+    return order
 
 
 async def _begin(db_path, live_db, dispatch_id, run: CursorRun) -> bool:
@@ -310,6 +349,9 @@ async def run_review(
             spool=run.route.spool,
             subscription=local_reviewer.SubscriptionJob(
                 terms_fingerprint=run.route.profile.evidence().terms_fingerprint,
+                dispatch_id=dispatch_id,
+                sha=run.permit.grant.binding.sha,
+                generation=run.permit.grant.binding.generation,
                 start_before=int(
                     min(run.permit.grant.expires_at.timestamp(), time.time() + 120)
                 ),

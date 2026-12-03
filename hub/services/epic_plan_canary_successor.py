@@ -100,6 +100,8 @@ async def link_refusal(
     pin: CanarySuccessor,
     current: aiosqlite.Row | None,
     version: str,
+    *,
+    required_incoming_order: int | None = None,
 ) -> str:
     """Check either a fresh predecessor or a replay with the exact persisted link."""
     if current is None or current["version"] not in (
@@ -123,6 +125,10 @@ async def link_refusal(
         ),
     )
     if current["version"] == pin.previous_order.version:
+        if required_incoming_order is not None:
+            return _reported_rescue_link_refusal(
+                links, current["id"], required_incoming_order
+            )
         return _LINK_MISMATCH if links else ""
     if (
         len(links) != 1
@@ -132,6 +138,18 @@ async def link_refusal(
     ):
         return _LINK_MISMATCH
     return ""
+
+
+def _reported_rescue_link_refusal(links, current_id: int, parent_order: int) -> str:
+    # The Android control already has an incoming edge. It is the only link
+    # allowed before signing its reported rescue's single successor.
+    if (
+        len(links) == 1
+        and links[0]["previous_order_id"] == parent_order
+        and links[0]["successor_decision_id"] == current_id
+    ):
+        return ""
+    return _LINK_MISMATCH
 
 
 async def record_link(
