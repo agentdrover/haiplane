@@ -694,6 +694,8 @@ async def begin_review_send(
     local_dispatch_id: int | None = None,
 ) -> bool:
     """Order the single send against plan revocation inside the Hub database."""
+    from hub.services import epic_plan_review_only
+
     # A nested write_transaction would leave the marker uncommitted
     # when the caller crosses the external provider boundary.
     if reservation.reconcile or db.in_transaction:
@@ -704,6 +706,10 @@ async def begin_review_send(
         )
         if row is None or not _matches_unsent_review(
             row, reservation.grant, local_dispatch_id
+        ):
+            return False
+        if await epic_plan_review_only.owns_slot(
+            db, row["task_id"], row["generation"], row["sha"]
         ):
             return False
         if local_dispatch_id is not None and not await _one(
