@@ -21,6 +21,7 @@ from hub.epic_plan_view import (
     PlanTerminate,
     PlanView,
 )
+from hub.integrations import git_ops
 from hub.models import ACTIVE_STATUSES, QUEUED_STATUSES
 from hub.services import policy_change, project_policy
 from hub.services.delivery_state import with_cached_delivery
@@ -33,7 +34,11 @@ GROUPS = frozenset({2374, 2375, 2376})
 LEAVES = frozenset({2377, 2378, 2379, 2380})
 INCLUDED = GROUPS | LEAVES | {EPIC_ID}
 HISTORICAL_CONTROL = 2468
-_HISTORICAL_BLOCKERS = frozenset({2465, 2471, 2472})
+_HISTORICAL_BLOCKERS = {
+    2465: ("home-infra", "agentdrover/home-infra", "main"),
+    2471: ("default", "agentdrover/haiplane", "develop"),
+    2472: ("default", "agentdrover/haiplane", "develop"),
+}
 _HISTORICAL_CONTROL_EXCEPTION = "separate_historical_control_2468"
 TERMS = PlanTerms(
     billing_mode="included_only",
@@ -315,15 +320,34 @@ async def _check_historical_control(
     await _check_project(db, HISTORICAL_CONTROL, project_id)
     edges = await repo.list_task_dependencies(db, HISTORICAL_CONTROL)
     blockers = edges["blocked_by"]
-    if {b["task_id"] for b in blockers} != _HISTORICAL_BLOCKERS or any(
-        b["status"] != "completed" or not b["delivered"] for b in blockers
+    if (
+        edges["unblocks"]
+        or {b["task_id"] for b in blockers} != _HISTORICAL_BLOCKERS.keys()
+        or any(b["status"] != "completed" or not b["delivered"] for b in blockers)
     ):
         _refuse("plan_cross_project")
-    if {edge["task_id"] for edge in edges["unblocks"]}.intersection(
-        row["id"] for row in rows
-    ):
-        _refuse("plan_cross_project")
+    for task_id, route in _HISTORICAL_BLOCKERS.items():
+        await _check_historical_blocker_route(db, task_id, *route)
     return True
+
+
+async def _check_historical_blocker_route(
+    db: aiosqlite.Connection, task_id: int, slug: str, origin: str, base: str
+) -> None:
+    project = await repo.resolve_project_for_task(db, task_id)
+    if (
+        project is None
+        or project["archived"]
+        or project["status"] != "active"
+        or project["slug"] != slug
+        or project_policy.forge_of(project) != "github"
+        or project_policy.base_branch_of(project) != base
+        or not project["repo"]
+        or not git_ops.origin_matches_project(
+            "https://github.com/" + origin, project["repo"], "github"
+        )
+    ):
+        _refuse("plan_cross_project")
 
 
 async def snapshot(db: aiosqlite.Connection, epic_id: int) -> PlanSnapshot:

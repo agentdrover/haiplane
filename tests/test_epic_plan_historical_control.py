@@ -11,7 +11,9 @@ from tests.test_epic_plan_approval import PLAN, _approved, pilot as pilot
 async def _add_historical_control(db, pilot):
     calculator, _ = pilot
     infra = await repo.create_project(db, slug="home-infra", name="Infrastructure")
-    await repo.update_project(db, infra, repo="agentdrover/home-infra")
+    await repo.update_project(
+        db, infra, repo="agentdrover/home-infra", default_branch="main"
+    )
     hub = (await repo.get_project_by_slug(db, "default"))["id"]
     await repo.update_project(db, hub, repo="agentdrover/haiplane")
     await db.execute(
@@ -91,6 +93,9 @@ async def test_historical_control_leaves_a_fresh_product_approval(client, db, pi
         "undelivered",
         "reopened",
         "reverse",
+        "external-reference",
+        "changed-repository",
+        "changed-base",
         "included",
         "current-canary",
         "foreign-product",
@@ -106,6 +111,8 @@ async def test_historical_control_refuses_changed_boundary(
         "child": "INSERT INTO tasks(id,parent_id,title,archived) VALUES(2469,2468,'Hidden child',1)",
         "undelivered": "DELETE FROM pipeline_merges WHERE task_id=2465",
         "reopened": "UPDATE tasks SET status='open' WHERE id=2465",
+        "changed-repository": "UPDATE projects SET repo='agentdrover/other' WHERE slug='home-infra'",
+        "changed-base": "UPDATE projects SET default_branch='develop' WHERE slug='home-infra'",
     }
     if change in mutations:
         await db.execute(mutations[change])
@@ -115,6 +122,9 @@ async def test_historical_control_refuses_changed_boundary(
         await repo.add_task_dependency(db, 2468, 2374)
     elif change == "reverse":
         await repo.add_task_dependency(db, 2377, 2468)
+    elif change == "external-reference":
+        await db.execute("INSERT INTO tasks(id,title) VALUES(2530,'Separate task')")
+        await repo.add_task_dependency(db, 2530, 2468)
     elif change == "included":
         monkeypatch.setattr(epic_plan, "INCLUDED", epic_plan.INCLUDED | {2468})
     elif change == "current-canary":
