@@ -2,12 +2,14 @@ import gzip
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import time
 from types import SimpleNamespace
 
 import pytest
 
+from hub.integrations import git_ops
 from tests.test_cursor_remote_worker import (
     JOB,
     Runner,
@@ -110,6 +112,53 @@ def test_public_snapshot_canonical_and_fail_closed(monkeypatch):
     assert len(seen) == 2
 
 
+def test_public_repack_matches_hub_for_a_real_git_tree(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args])
+
+    git("init", "--quiet")
+    (tmp_path / ".gitattributes").write_text(
+        "private export-ignore\nversion export-subst\n"
+    )
+    (tmp_path / "private").write_text("omitted\n")
+    (tmp_path / "version").write_text("$Format:%H$\n")
+    executable = tmp_path / "script"
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    (tmp_path / "sym").symlink_to("script")
+    (tmp_path / "шаблон").write_text("visible\n")
+    long_dir = tmp_path / ("directory-" * 13)
+    long_dir.mkdir()
+    (long_dir / ("file" * 27)).write_text("long path\n")
+    (long_dir / ("wide" * 35)).write_text("omitted overlong USTAR name\n")
+    git("add", ".")
+    commit_flags = [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+    ]
+    git(*commit_flags, "commit", "-qm", "fixture")
+    parent = git("rev-parse", "HEAD").decode().strip()
+    git("update-index", "--add", "--cacheinfo", f"160000,{parent},submodule")
+    git(*commit_flags, "commit", "-qm", "fixture submodule")
+    commit = git("rev-parse", "HEAD").decode().strip()
+    canonical, _, _ = git_ops._snapshot_repack(git("archive", "--format=tar", commit))
+    packed = git(
+        "archive",
+        "--format=tar.gz",
+        f"--prefix=receipt-split-calculator-{commit}/",
+        commit,
+    )
+    reference = wire.PublicSnapshotReference(
+        commit, len(canonical), hashlib.sha256(canonical).hexdigest()
+    )
+    assert (
+        wire._repack_public_archive(packed, reference, time.monotonic() + 10)
+        == canonical
+    )
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -177,6 +226,46 @@ def test_slow_trickle_ends_at_the_absolute_deadline(monkeypatch):
     with pytest.raises(TimeoutError, match="public snapshot deadline"):
         wire._download_public_archive(COMMIT, 11.0)
     assert len(waits) == 3
+
+
+def test_absolute_watchdog_interrupts_blocked_response_parser(monkeypatch):
+    interrupted = []
+    timer = []
+
+    def schedule(seconds, callback, args):
+        assert 12 < seconds <= 30
+        timer.append((callback, args))
+        return SimpleNamespace(
+            start=lambda: None, cancel=lambda: interrupted.append("cancelled")
+        )
+
+    class HungHeaders:
+        def __init__(self, _host, **_kwargs):
+            self.sock = SimpleNamespace(
+                settimeout=lambda _: None,
+                shutdown=lambda mode: interrupted.append(mode),
+            )
+
+        def connect(self):
+            pass
+
+        def request(self, *_args, **_kwargs):
+            pass
+
+        def getresponse(self):
+            callback, argv = timer[0]
+            callback(*argv)
+            assert interrupted == [wire.socket.SHUT_RDWR]
+            raise wire.http.client.RemoteDisconnected()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(wire.threading, "Timer", schedule)
+    monkeypatch.setattr(wire.http.client, "HTTPSConnection", HungHeaders)
+    with pytest.raises(wire.HubUnavailable):
+        wire._public_snapshot(_descriptor()[0], int(time.time()) + 59)
+    assert interrupted == [wire.socket.SHUT_RDWR, "cancelled"]
 
 
 class WorkerHubResponse(io.BytesIO):

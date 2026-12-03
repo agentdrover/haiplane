@@ -18,12 +18,14 @@ import os
 import re
 import secrets
 import signal
+import socket
 import ssl
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -90,11 +92,20 @@ def _read_public_reference(raw: bytes) -> PublicSnapshotReference:
     return PublicSnapshotReference(commit, size, digest)
 
 
-def _public_remaining(deadline: float) -> float:
+def _public_budget(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("public snapshot deadline")
-    return min(remaining, REMOTE_TIMEOUT)
+    return remaining
+
+
+def _public_remaining(deadline: float) -> float:
+    return min(_public_budget(deadline), REMOTE_TIMEOUT)
+
+
+def _interrupt_public_socket(transport: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        transport.shutdown(socket.SHUT_RDWR)
 
 
 def _download_public_archive(commit: str, deadline: float) -> bytes:
@@ -103,11 +114,19 @@ def _download_public_archive(commit: str, deadline: float) -> bytes:
         timeout=_public_remaining(deadline),
         context=ssl.create_default_context(),
     )
+    watchdog = None
     try:
         conn.connect()
         transport = conn.sock
         if transport is None:
             raise OSError("missing public snapshot transport")
+        # A socket timeout applies to one recv. The watchdog also interrupts
+        # reads of headers or chunk framing that contain multiple recv calls.
+        watchdog = threading.Timer(
+            _public_budget(deadline), _interrupt_public_socket, args=(transport,)
+        )
+        watchdog.daemon = True
+        watchdog.start()
         transport.settimeout(_public_remaining(deadline))
         conn.request(
             "GET",
@@ -116,6 +135,7 @@ def _download_public_archive(commit: str, deadline: float) -> bytes:
                 "Accept-Encoding": "identity",
             },
         )
+        transport.settimeout(_public_remaining(deadline))
         response = conn.getresponse()
         if response.status != 200:
             raise ValueError("public snapshot HTTP status")
@@ -131,6 +151,8 @@ def _download_public_archive(commit: str, deadline: float) -> bytes:
             if packed.tell() > PUBLIC_SNAPSHOT_LIMIT:
                 raise ValueError("compressed public snapshot exceeds limit")
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         conn.close()
 
 
@@ -163,15 +185,16 @@ def _repack_public_archive(
             entry.type = tarfile.DIRTYPE if member.isdir() else tarfile.REGTYPE
             entry.mode = 0o755 if member.isdir() else 0o644
             entry.size = 0 if member.isdir() else member.size
+            try:
+                # The Hub's canonical USTAR repack also omits overlong names.
+                entry.tobuf(format=tarfile.USTAR_FORMAT)
+            except ValueError:
+                continue
             if target.offset + 512 + entry.size > reference.size:
                 raise ValueError("canonical public snapshot exceeds expected size")
-            try:
-                target.addfile(
-                    entry, source.extractfile(member) if member.isfile() else None
-                )
-            except ValueError:
-                # The Hub's canonical USTAR repack also omits overlong names.
-                continue
+            target.addfile(
+                entry, source.extractfile(member) if member.isfile() else None
+            )
     return out.getvalue()
 
 
@@ -183,13 +206,14 @@ def _public_snapshot(raw: bytes, start_before: int) -> bytes:
         ref = _read_public_reference(raw)
         packed = _download_public_archive(ref.commit, deadline)
         result = _repack_public_archive(packed, ref, deadline)
-        _public_remaining(deadline)
         if len(result) != ref.size or hashlib.sha256(result).hexdigest() != ref.sha256:
             raise ValueError("public snapshot digest or size mismatch")
+        _public_remaining(deadline)
         return result
     except (
         OSError,
         EOFError,
+        RecursionError,
         ValueError,
         tarfile.TarError,
         http.client.HTTPException,

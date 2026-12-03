@@ -388,6 +388,10 @@ async def test_snapshot_reference_is_opt_in_bound_and_compatible(
     legacy = await client.post(path, json=payload, headers=headers)
     assert legacy.status_code == 200 and legacy.content == b"fixture archive"
     eligibility.assert_not_awaited()
+    wrong = await client.post(path, json={**payload, "nonce": SECOND}, headers=offered)
+    assert wrong.status_code == 409
+    assert wrong.json() == {"detail": {"reason": "cursor_worker_input_refused"}}
+    eligibility.assert_not_awaited()
 
     public = await client.post(path, json=payload, headers=offered)
     assert public.headers["Content-Type"] == cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE

@@ -77,16 +77,12 @@ async def public_snapshot_commit(
         if await epic_plan_review_only.is_replacement(
             db, binding.task_id, request.work_id
         ):
-            approval = await epic_plan_review_only._approval(db, binding.task_id)
-            if approval is None or approval["work_id"] != request.work_id:
-                raise PublicSnapshotRefused
-            work = await epic_plan_review_only._matching_replacement(
-                db, approval, binding, request.dispatch_id
+            candidate = await epic_plan_review_only.live_replacement(
+                db, request.work_id, request.dispatch_id, binding
             )
-            if work is None:
+            if candidate is None:
                 raise PublicSnapshotRefused
-            context = await epic_plan_review_only._live_source(db, approval)
-            if epic_plan_review_only._grant(context.snapshot).binding != binding:
+            if candidate[2] <= epic_plan._now():
                 raise PublicSnapshotRefused
             return binding.sha
         decision = await epic_plan.active_decision(db, task_id=binding.task_id)

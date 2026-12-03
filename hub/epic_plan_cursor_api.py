@@ -215,6 +215,17 @@ async def cursor_worker(request: Request) -> Response:
         and request.headers.get("Accept") == cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
         and config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT", "") == "1"
     ):
+        owned = await run_in_threadpool(
+            spool.read_input,
+            path,
+            op.job,
+            op.nonce,
+            "job",
+            configured.profile.evidence().terms_fingerprint,
+            time.time(),
+        )
+        if owned is None:
+            raise _failure(409, "cursor_worker_input_refused")
         authority = await run_in_threadpool(spool.authority_binding, path, op.job)
         db = getattr(request.state, "db", None) or request.app.state.db
         try:
