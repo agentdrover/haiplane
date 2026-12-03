@@ -498,6 +498,10 @@ async def start_next(
         and (rescue_reason := await after_android.remote_rescue_refusal(db)) is not None
     ):
         return None, rescue_reason
+    if reason := await epic_plan_canary.android_history_blocker(
+        db, int(task["id"]), control
+    ):
+        return None, reason
     return await _prepare_order(db, decision, task, mapping_lease)
 
 
