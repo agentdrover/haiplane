@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import secrets
 import stat
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ _JOB_NAME = re.compile(r"job-[0-9a-f]{16}")
 _NONCE = re.compile(r"[0-9a-f]{32}")
 _WORKER_KEY = re.compile(r"[0-9a-f]{64}")
 _STARTED = spool_protocol.SPOOL_SUBSCRIPTION_STARTED
+log = logging.getLogger(__name__)
 RESULT_CAP = spool_protocol.SPOOL_RESULT_MAX_BYTES
 _PARTS = {
     "job": (spool_protocol.SPOOL_JOB, 4096),
@@ -70,16 +73,25 @@ def _directory(spool: Path, job: str) -> Path | None:
 
 
 def _read(path: Path, limit: int) -> bytes | None:
+    data, _ = _input(path, limit)
+    return data
+
+
+def _input(path: Path, limit: int) -> tuple[bytes | None, str]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-                return None
+            if not stat.S_ISREG(info.st_mode):
+                return None, "input_unreadable"
+            if info.st_size > limit:
+                return None, "input_too_large"
             data = stream.read(limit + 1)
-            return data if len(data) <= limit else None
+            if len(data) > limit:
+                return None, "input_too_large"
+            return data, "" if info.st_size else "input_unreadable"
     except OSError:
-        return None
+        return None, "input_unreadable"
 
 
 def _publish_once(path: Path, data: bytes) -> bool:
@@ -112,30 +124,57 @@ def _present(path: Path) -> bool:
 
 
 def _runnable(path: Path, terms: str, now: float) -> bool:
-    if any(
-        _present(path / marker)
-        for marker in (
-            spool_protocol.SPOOL_CANCEL,
-            spool_protocol.SPOOL_RESULT,
-            _STARTED,
-        )
-    ):
-        return False
+    return not _run_refusal(path, terms, now)
+
+
+def _run_refusal(path: Path, terms: str, now: float) -> str:
+    if _present(path / spool_protocol.SPOOL_CANCEL):
+        return "cancelled"
+    if _present(path / spool_protocol.SPOOL_RESULT) or _present(path / _STARTED):
+        return "already_started"
+    raw, refusal = _input(path / spool_protocol.SPOOL_JOB, 4096)
+    if refusal:
+        return refusal
     try:
-        metadata = json.loads(_read(path / spool_protocol.SPOOL_JOB, 4096) or b"null")
+        metadata = json.loads(raw or b"null")
     except (ValueError, UnicodeError):
-        return False
+        return "invalid_metadata"
+    if not _valid_job_metadata(metadata):
+        return "invalid_metadata"
+    if metadata["terms_fingerprint"] != terms:
+        return "terms_mismatch"
+    if not now < metadata["start_before"] <= now + 120:
+        return "invalid_start_deadline"
+    return ""
+
+
+def _valid_job_metadata(metadata: Any) -> bool:
     return (
         isinstance(metadata, dict)
         and set(metadata)
         == {"version", "timeout_sec", "terms_fingerprint", "start_before"}
         and metadata["version"] == spool_protocol.JOB_VERSION_SUBSCRIPTION
-        and metadata["terms_fingerprint"] == terms
         and type(metadata["timeout_sec"]) is int
         and metadata["timeout_sec"] > 0
         and type(metadata["start_before"]) is int
-        and now < metadata["start_before"] <= now + 120
     )
+
+
+def _next_refusal(path: Path, terms: str, now: float, only_remote: bool) -> str:
+    refusal = _run_refusal(path, terms, now)
+    if refusal:
+        return refusal
+    if _present(path / spool_protocol.SPOOL_CLAIMED):
+        return "already_claimed"
+    if not only_remote:
+        return ""
+    _, refusal = _input(path / spool_protocol.SPOOL_SUBSCRIPTION_AUTHORITY, 4096)
+    return refusal
+
+
+@lru_cache(maxsize=512)
+def _log_queue_reason(job: str, action: str, reason: str) -> None:
+    log.info("cursor_review_%s job=%s reason=%s", action, job, reason)
 
 
 def next_job(
@@ -143,27 +182,24 @@ def next_job(
 ) -> str | None:
     try:
         with os.scandir(spool) as entries:
-            return next(
-                (
-                    entry.name
-                    for entry in entries
-                    if _JOB_NAME.fullmatch(entry.name)
-                    and entry.is_dir(follow_symlinks=False)
-                    and (
-                        not only_remote
-                        or _read(
-                            Path(entry.path)
-                            / spool_protocol.SPOOL_SUBSCRIPTION_AUTHORITY,
-                            4096,
-                        )
-                    )
-                    and not _present(Path(entry.path) / spool_protocol.SPOOL_CLAIMED)
-                    and _runnable(Path(entry.path), terms, now)
-                ),
-                None,
-            )
+            for entry in entries:
+                if not _JOB_NAME.fullmatch(entry.name) or not entry.is_dir(
+                    follow_symlinks=False
+                ):
+                    continue
+                path = Path(entry.path)
+                # The publisher stages the snapshot before making job.json visible.
+                if not _present(path / spool_protocol.SPOOL_JOB):
+                    continue
+                refusal = _next_refusal(path, terms, now, only_remote)
+                if only_remote and log.isEnabledFor(logging.INFO):
+                    _log_queue_reason(entry.name, "next", refusal or "offered")
+                if not refusal:
+                    return entry.name
     except OSError:
-        return None
+        if only_remote:
+            log.warning("cursor_review_next reason=spool_unreadable")
+    return None
 
 
 def _owned(path: Path, marker: str, nonce: str) -> bool:
@@ -191,22 +227,29 @@ def read_input(
         or not _owned(path, spool_protocol.SPOOL_CLAIMED, nonce)
     ):
         return None
-    if not _runnable(path, terms, now):
+    refusal = _run_refusal(path, terms, now)
+    if refusal:
+        if log.isEnabledFor(logging.INFO):
+            _log_queue_reason(job, "input", refusal)
         return None
     name, limit = _PARTS[part]
-    payload = _read(path / name, limit)
+    payload, refusal = _input(path / name, limit)
+    if refusal and log.isEnabledFor(logging.INFO):
+        _log_queue_reason(job, part, refusal)
     return payload if payload is not None and _runnable(path, terms, now) else None
 
 
-def _required_parts_present(path: Path) -> bool:
+def _required_input_refusal(path: Path) -> str:
     for name, limit in _PARTS.values():
         try:
             info = (path / name).lstat()
         except OSError:
-            return False
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
-            return False
-    return True
+            return "input_unreadable"
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            return "input_unreadable"
+        if info.st_size > limit:
+            return "input_too_large"
+    return ""
 
 
 def start(spool: Path, job: str, nonce: str, terms: str, now: float) -> bool:
@@ -226,11 +269,12 @@ def may_start(spool: Path, job: str, nonce: str, terms: str, now: float) -> bool
 
 
 def _may_start(path: Path, nonce: str, terms: str, now: float) -> bool:
-    return (
-        _owned(path, spool_protocol.SPOOL_CLAIMED, nonce)
-        and _runnable(path, terms, now)
-        and _required_parts_present(path)
-    )
+    if not _owned(path, spool_protocol.SPOOL_CLAIMED, nonce):
+        return False
+    refusal = _run_refusal(path, terms, now) or _required_input_refusal(path)
+    if refusal and log.isEnabledFor(logging.INFO):
+        _log_queue_reason(path.name, "start", refusal)
+    return not refusal
 
 
 def is_running(spool: Path, job: str, nonce: str) -> bool:

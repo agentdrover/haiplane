@@ -1,3 +1,6 @@
+import json
+import logging
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
@@ -159,6 +162,94 @@ def test_spool_never_reads_symlink_input_or_reports(tmp_path):
     (tmp_path / job / local.SPOOL_RESULT).symlink_to(outside)
     assert not remote.finish(tmp_path, job, FIRST, {"status": "ok"})
     assert outside.read_text() == "outside"
+
+
+def test_next_refusal_reason_survives_spool_cleanup(tmp_path, caplog):
+    job = submit(tmp_path, terms="b" * 64, authority=b"private fixture authority")
+    with caplog.at_level(logging.INFO):
+        assert remote.next_job(tmp_path, TERMS, NOW, only_remote=True) is None
+        assert remote.next_job(tmp_path, TERMS, NOW, only_remote=True) is None
+        shutil.rmtree(tmp_path / job)
+        assert remote.next_job(tmp_path, TERMS, NOW, only_remote=True) is None
+    assert f"job={job} reason=terms_mismatch" in caplog.text
+    assert caplog.text.count(job) == 1
+    assert "private fixture authority" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("authority_missing", "input_unreadable"),
+        ("authority_oversized", "input_too_large"),
+        ("bad_schema", "invalid_metadata"),
+        ("expired", "invalid_start_deadline"),
+        ("ahead", "invalid_start_deadline"),
+        ("cancelled", "cancelled"),
+        ("claimed", "already_claimed"),
+    ],
+)
+def test_next_logs_specific_refusal_without_granting_job(
+    tmp_path, caplog, case, reason
+):
+    job = submit(tmp_path, authority=b"fixture")
+    folder = tmp_path / job
+    metadata = folder / local.SPOOL_JOB
+    authority = folder / local.SPOOL_SUBSCRIPTION_AUTHORITY
+    now = NOW
+    if case == "authority_missing":
+        authority.unlink()
+    elif case == "authority_oversized":
+        authority.write_bytes(b"x" * 4097)
+    elif case == "bad_schema":
+        metadata.write_text(
+            json.dumps({**json.loads(metadata.read_text()), "extra": 1})
+        )
+    elif case == "expired":
+        now = NOW + 30
+    elif case == "ahead":
+        now = NOW - 91
+    elif case == "cancelled":
+        (folder / local.SPOOL_CANCEL).touch()
+    else:
+        assert remote.claim(tmp_path, job, FIRST, TERMS, now)
+    with caplog.at_level(logging.INFO):
+        assert remote.next_job(tmp_path, TERMS, now, only_remote=True) is None
+    assert f"job={job} reason={reason}" in caplog.text
+    assert FIRST not in caplog.text
+    assert not (folder / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+
+async def test_remote_publication_and_timeout_share_job_id(
+    tmp_path, monkeypatch, caplog
+):
+    sha = "a" * 40
+    visible_job = None
+
+    async def expire(jobdir, limit, started, start_before):
+        nonlocal visible_job
+        visible_job = Path(jobdir).name
+        monkeypatch.setattr(local.time, "time", lambda: NOW + 30)
+        assert remote.next_job(tmp_path, TERMS, NOW + 30, only_remote=True) is None
+        return await wait(jobdir, limit, started, start_before)
+
+    wait = local._await_remote_review
+    monkeypatch.setattr(local, "_await_remote_review", expire)
+    with caplog.at_level(logging.INFO):
+        result = await local._run_via_runner(
+            "private fixture prompt",
+            60,
+            b"private fixture archive",
+            spool=str(tmp_path),
+            subscription=local.SubscriptionJob(
+                TERMS, NOW + 30, b"private authority", 41, sha, 1
+            ),
+        )
+    assert result is None and visible_job
+    assert f"job={visible_job} dispatch=41 sha={sha} generation=1" in caplog.text
+    assert f"job={visible_job} reason=invalid_start_deadline" in caplog.text
+    assert f"cursor_review_expired job={visible_job}" in caplog.text
+    assert "private" not in caplog.text
+    assert not (tmp_path / visible_job).exists()
 
 
 async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkeypatch):
