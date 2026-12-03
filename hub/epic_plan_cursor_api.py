@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import time
 from pathlib import Path
@@ -127,7 +128,9 @@ def _checked(success: bool) -> Response:
     return JSONResponse({"ok": True}, headers=_NO_STORE)
 
 
-def _handle(path: Path, profile, op: _Operation) -> Response:
+def _handle(
+    path: Path, profile, op: _Operation, public_commit: str | None = None
+) -> Response:
     evidence = profile.evidence()
     terms = evidence.terms_fingerprint
     now = time.time()
@@ -149,9 +152,21 @@ def _handle(path: Path, profile, op: _Operation) -> Response:
         raw = spool.read_input(path, op.job, op.nonce, op.part, terms, now)
         if raw is None:
             raise _failure(409, "cursor_worker_input_refused")
+        media_type = "application/octet-stream"
+        if op.part == "snapshot" and public_commit is not None:
+            raw = json.dumps(
+                {
+                    "repository": cursor.PUBLIC_SNAPSHOT_REPOSITORY,
+                    "commit": public_commit,
+                    "size": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                },
+                separators=(",", ":"),
+            ).encode()
+            media_type = cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
         return Response(
             raw,
-            media_type="application/octet-stream",
+            media_type=media_type,
             headers={**_NO_STORE, "X-Content-SHA256": hashlib.sha256(raw).hexdigest()},
         )
     if isinstance(op, _State):
@@ -193,4 +208,17 @@ async def cursor_worker(request: Request) -> Response:
         return await _start(
             request, path, configured.profile.evidence().terms_fingerprint, op
         )
-    return await run_in_threadpool(_handle, path, configured.profile, op)
+    public_commit = None
+    if (
+        isinstance(op, _Input)
+        and op.part == "snapshot"
+        and request.headers.get("Accept") == cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
+        and config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT", "") == "1"
+    ):
+        authority = await run_in_threadpool(spool.authority_binding, path, op.job)
+        db = getattr(request.state, "db", None) or request.app.state.db
+        try:
+            public_commit = await cursor.public_snapshot_commit(db, authority)
+        except cursor.PublicSnapshotRefused:
+            raise _failure(409, "cursor_worker_public_snapshot_refused") from None
+    return await run_in_threadpool(_handle, path, configured.profile, op, public_commit)
