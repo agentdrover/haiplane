@@ -219,11 +219,39 @@ put the code into `order_text` instead of `{{PAIR_CODE}}`, redeem it at
 
 ### Dry-run submission: `submit-review?dry_run=1` (#1975)
 
-- REST `POST /api/tasks/{id}/submit-review?dry_run=1` uses the real submission route and permissions. After body validation it runs `SUBMIT_STEPS_BEFORE_SAME_SHA_CHECK`, then `SUBMIT_STEPS_AFTER_SAME_SHA_CHECK` without `delivery_pr`, preserving the real submission's refusal codes and `detail`. A successful response is `200 SubmitDryRunView` with `dry_run`, `would_submit`, `same_sha_noop`, `passed_steps`, `outcome_hint` (`OutcomeHintView`), and `notices` from warning gates and `path_notices`. `passed_steps` lists the executed steps in order and omits disabled pipeline steps. The preview of a new bound subscription submission checks for verified, final, successful CI on the exact submitted SHA. After that check passes, Hub appends `ci_before_submit` if the pipeline has yet to list it, including when the project disables its optional CI gate. If an accepted subscription receipt already covers the same SHA, the replay returns `same_sha_noop=true` and an empty `passed_steps` without checking CI again. The route exposes `TaskView | SubmitDryRunView` in OpenAPI. `hp-hub submit-review --dry-run` sends `dry_run=1` and prints the response with exit code 0 on success and a nonzero code on refusal. The k8 launcher uses REST. The MCP submission tool serves the real submission path.
+- REST `POST /api/tasks/{id}/submit-review?dry_run=1` uses the real submission route and permissions. After body validation it runs `SUBMIT_STEPS_BEFORE_SAME_SHA_CHECK`, then `SUBMIT_STEPS_AFTER_SAME_SHA_CHECK` without `delivery_pr`, preserving the real submission's refusal codes and `detail`. A successful response is `200 SubmitDryRunView` with `dry_run`, `would_submit`, `same_sha_noop`, `passed_steps`, `outcome_hint` (`OutcomeHintView`), and `notices` from warning gates and `path_notices`. `passed_steps` lists the executed steps in order and omits disabled pipeline steps. The [subscription order lifecycle](#subscription-order-lifecycle) defines the additional proof for bound subscription submissions. The route exposes `TaskView | SubmitDryRunView` in OpenAPI. `hp-hub submit-review --dry-run` sends `dry_run=1` and prints the response with exit code 0 on success and a nonzero code on refusal. The k8 launcher uses REST. The MCP submission tool serves the real submission path.
 - What it writes: nothing in the hub tables — no generation, `submission_sha`, status, feed row, event, `finding_outcomes`, `path_notice_results`, CI tables, no executor order/run/slot change, no defect draft; the pair session is not closed (#1783 closes it only on a real submission); no push or PR (`delivery_pr` is not run), no review order. There is NO `BEGIN`/`ROLLBACK` around the real pipeline: the CI refresh runs only outside a transaction and `BEGIN IMMEDIATE` under the network would hold the shared lock. Instead the writes were separated from the computation: `ci_trust.preview_report` asks GitHub like `refresh` and returns the projection the refresh would leave (`ci_trust.plan_projection`/`projected_row`, the same plan `_project` saves); `bug_red_test` and `ci_before_submit` read it through `SubmitContext.ci_computed`; `expected_sha_gate.head_refusal` computes the 409, `refuse_unless_head_is_expected` writes the alert only outside a dry run. A real submission saves exactly as before.
 - Same SHA from `review` (#1265): the answered-uid filter (`finding_outcome.items_still_to_plan`), `plan_outcomes`, and with `accept_areas` `resolve_diff` + `surfaces` repeat `_same_sha_noop_response` without its writes; area and risk are computed, not saved; `path_notices` shows the stored result of the generation. State tasks (`result_kind=state`): 422 `dry_run_unsupported_for_state`, no writes.
 - Allowed side effects (named, not hidden): `first_used_at` of a new `ahcp_` session token (authentication), `git fetch` and the refs cache, the in-process `_observed_tips`, GitHub reads. Sources of `notices`: `surface_note`, `outcome_note`, `rule_lines`, `unchecked_lines`, `contract_alert`, `ci_before_alert`, `risk_alert`, an `alert`-kind red-test record, and `path_notices.compute` (never `record`).
 - Guarantee boundary: a successful dry run does NOT promise that the real submission passes. The real one re-reads the state and the CI standing under the lock (`recheck_in_transaction`, the critic acceptance `critic_orders.accept_in_transaction`), and the world may move between the two calls. The read-only `critic_passed` step (#1953) is part of the dry run like any other step of the pipeline.
+
+### Subscription order lifecycle
+
+This is the shared lifecycle for a signed subscription order on k8. Read the
+[plan approval spec](../specs/epic-plan-approval.md) for what the signed decision
+authorizes and the selected project profile for how to check the guest. The
+[Android profile](https://github.com/agentdrover/home-infra/blob/main/runbooks/k8-for-project-agents.md#штатный-подписочный-android-запуск-2509)
+is one profile. The [control after order 48](#subscription-control-after-the-reported-rescue-of-order-48-2517)
+specifies the evidence for that particular control.
+
+| Step | Owner | Proof to continue | Refusal or uncertain outcome |
+|---|---|---|---|
+| Issue | Hub | A valid signed decision and the bound task, starter SHA, branch and host. Hub records the work and returns its `order_id`. | A missing, changed or revoked decision blocks issuance. After an ambiguous response, reconcile the original work and order before any new issue. |
+| Check the profile, redeem and start | k8 and Hub | k8 checks the project profile before redeem and checks the guest after redeem, before the first Codex `exec`. `pair-start` also binds the live session and task claim to the executor run before that `exec`. | A failed check blocks `exec`. For a lost redeem response follow the [host order contract](#executor-host-orders-the-hub-issues-the-code-to-a-slot-1712), which permits rotation only for the same order within its window while the token has never been presented. |
+| Execute and push | k8 and Codex | The signed subscription check at `before_exec` authorizes the turn. Hub keeps the `exec` and `completed` effects for that work. The canonical branch carries the result SHA. | For exhausted quota, keep the same order waiting. If loss of DE or a timeout leaves the result unknown, reconcile the original order, run and recorded effects. Another model call requires a known outcome and its own valid authorization. |
+| Verify CI and preview submission | Hub and k8 | CI is `verified`, final and `pass` for the result SHA. For the first submission bound to the signed work, Hub adds `ci_before_submit` to a successful dry-run after validating that proof, even with the optional project gate off. | HTTP 200 without that step does not authorize a new submission. The preview creates no submission generation. A same-SHA replay of a matching accepted subscription submission returns `same_sha_noop=true` and empty `passed_steps`; confirm the original submission through the order read. |
+| Submit and review | k8, Hub and the separate reviewer | Read `GET /api/executor-hosts/{name}/orders/{id}`. The host checks `submitted=true`, `superseded=false` and the matching task, `submission_sha` and `submission_generation`. The independent review dispatch and report refer to that same SHA and generation. | If the `submit-review` response is lost, reconcile the original `order_id`, run, generation and SHA. A response for a superseded order cannot confirm this submission. Uncertainty alone does not permit another submission, Codex turn or review. |
+| Close and release | Hub and k8 | Hub revokes the run's sessions on accepted submission and settles the order. Releasing a failed run's claim is scoped to the run that held the task. k8 records the outcome and cleans up the guest and temporary resources. | A final `report_outcome=rescued` preserves the saved ref and SHA under the host report contract. It does not confirm submission or review. Reconcile a stale claim against the closed order and its original run, with no newer claim or live session. |
+
+Use the [Hub lifecycle test](../../tests/test_epic_plan_end_to_end.py) for exact
+CI, lost ACK and the single submission/review assertions, and the
+[slot claim cleanup test](../../tests/test_slot_claim_nonce_cleanup.py) for
+session loss and claim release. For Hub/k8 compatibility, use an isolated Hub
+database with model and forge doubles, drive the real REST preview, and check
+its successful and missing-CI responses with the validator from the k8 revision
+being verified. Record both release SHAs and the Git SHA of this document in
+the evidence. For the control after order 48, reuse the existing `StandReceipt`.
+Run the relevant checks when a Hub or k8 change alters a transition or proof.
 
 ### Subscription control after the reported rescue of order 48 (#2517)
 
@@ -233,7 +261,8 @@ put the code into `order_text` instead of `{{PAIR_CODE}}`, redeem it at
   source digest, and the digest of the isolated compatibility receipt.
   The historical fingerprint covers the closed rescue, revoked approval,
   model effects and trusted Android CI of the saved result.
-- Before offering the plan for signature, run the signed flow on an isolated
+- For this control, run the shared compatibility check before offering the plan
+  for signature. Use an isolated
   migrated database with the project CI gate disabled. Pass the successful
   REST preview and a preview without the signed CI evidence to the validator
   extracted from the installed k8 launcher. Confirm acceptance and refusal
@@ -245,8 +274,8 @@ put the code into `order_text` instead of `{{PAIR_CODE}}`, redeem it at
   in the strict `StandReceipt` JSON. Set
   `HAIPLANE_EPIC_PLAN_CANARY_AFTER_48_STAND_RECEIPT` to those exact bytes and
   bind their SHA-256 in the target. Issuance still requires the separate signed
-  decision, a current k8 mapping receipt, and an unused predecessor. The new
-  order must capture the task and session before its single Codex turn.
+  decision, a current k8 mapping receipt, and an unused predecessor. The
+  [shared capture rule](#subscription-order-lifecycle) applies to its single turn.
 
 ### CI contract of a project (#1848)
 
