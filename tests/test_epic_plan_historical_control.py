@@ -56,7 +56,10 @@ async def test_historical_control_leaves_a_fresh_product_approval(client, db, pi
     current = response.json()
     assert current["state"] == "stopped"
     assert current["version"] != previous["version"]
-    assert current["snapshot"]["historical_control_excluded"] == 2468
+    assert current["snapshot"]["exceptions"] == [
+        *previous["snapshot"]["exceptions"],
+        "separate_historical_control_2468",
+    ]
     assert "Historical control only" not in response.text
     assert current["snapshot"]["nodes"] == previous["snapshot"]["nodes"]
     replay = await client.post(

@@ -32,8 +32,9 @@ PROJECT: Literal["receipt-split-calculator"] = "receipt-split-calculator"
 GROUPS = frozenset({2374, 2375, 2376})
 LEAVES = frozenset({2377, 2378, 2379, 2380})
 INCLUDED = GROUPS | LEAVES | {EPIC_ID}
-HISTORICAL_CONTROL: Literal[2468] = 2468
+HISTORICAL_CONTROL = 2468
 _HISTORICAL_BLOCKERS = frozenset({2465, 2471, 2472})
+_HISTORICAL_CONTROL_EXCEPTION = "separate_historical_control_2468"
 TERMS = PlanTerms(
     billing_mode="included_only",
     quota_action="wait_for_reset",
@@ -292,13 +293,13 @@ def _allowed_actions(
     return actions
 
 
-async def _exclude_historical_control(
+async def _check_historical_control(
     db: aiosqlite.Connection, rows: list[aiosqlite.Row], project_id: int
-) -> Literal[2468] | None:
+) -> bool:
     """Keep the original canary history out of the signed product graph."""
     control = await repo.get_task(db, HISTORICAL_CONTROL)
     if control is None:
-        return None
+        return False
     from hub.services import epic_plan_canary
 
     active_target = epic_plan_canary.configured_target()
@@ -322,7 +323,7 @@ async def _exclude_historical_control(
         row["id"] for row in rows
     ):
         _refuse("plan_cross_project")
-    return HISTORICAL_CONTROL
+    return True
 
 
 async def snapshot(db: aiosqlite.Connection, epic_id: int) -> PlanSnapshot:
@@ -346,7 +347,10 @@ async def snapshot(db: aiosqlite.Connection, epic_id: int) -> PlanSnapshot:
     rows = await fetchall(db, _TREE_QUERY, (epic_id,))
     if not rows:
         _refuse("pilot_not_found", 404)
-    excluded = await _exclude_historical_control(db, rows, int(project["id"]))
+    exceptions = EXCEPTIONS
+    if await _check_historical_control(db, rows, int(project["id"])):
+        rows = [row for row in rows if row["id"] != HISTORICAL_CONTROL]
+        exceptions = [*exceptions, _HISTORICAL_CONTROL_EXCEPTION]
     leaf_ceiling, wip_limit = _project_caps(project)
     dispatch = _dispatch_authority()
     return PlanSnapshot(
@@ -361,13 +365,8 @@ async def snapshot(db: aiosqlite.Connection, epic_id: int) -> PlanSnapshot:
         terms=TERMS,
         allowed_actions=_allowed_actions(project, dispatch),
         dispatch_authority=dispatch,
-        exceptions=EXCEPTIONS,
-        historical_control_excluded=excluded,
-        nodes=[
-            await _node(db, row, int(project["id"]))
-            for row in rows
-            if row["id"] != excluded
-        ],
+        exceptions=exceptions,
+        nodes=[await _node(db, row, int(project["id"])) for row in rows],
     )
 
 

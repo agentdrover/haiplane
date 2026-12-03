@@ -191,9 +191,6 @@ class PlanSnapshot(BaseModel):
     canary_control: CanaryControl | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    historical_control_excluded: Literal[2468] | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
     nodes: list[PlanNode]
 
 
