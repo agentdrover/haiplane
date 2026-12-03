@@ -23,6 +23,7 @@ from hub.services import (
     admin,
     epic_plan,
     epic_plan_after_47 as after_android,
+    epic_plan_after_48 as after_rescue,
     epic_plan_canary_control as control,
     epic_plan_canary_successor as successor,
     epic_plan_cursor_remote,
@@ -108,6 +109,15 @@ def _control_target_valid(target: CanaryTarget) -> bool:
     spec = target.control
     if spec is None or spec.project_mapping.repository != target.repository:
         return False
+    if spec.incident_order_id == after_rescue.ORDER:
+        return (
+            target.repository == after_android.REPOSITORY
+            and spec.project_mapping.base_branch == "main"
+            and spec.hub_pair_start_sha256 is not None
+            and target.task_id not in (after_android.TASK, after_rescue.TASK)
+            and target.starting_sha
+            not in (after_rescue.STARTING_SHA, after_rescue.RESCUE_SHA)
+        )
     if spec.incident_order_id == after_android.ORDER:
         return (
             target.repository == after_android.REPOSITORY
@@ -204,7 +214,7 @@ async def _check_followup_delivery(
     if spec is None or spec.incident_order_id is None:
         return
     repair = spec.incident_order_id == control.REPAIR_ORDER
-    android = spec.incident_order_id == after_android.ORDER
+    android = spec.android_readiness is not None
     infra_task = (
         after_android.ANDROID_PREFLIGHT_TASK
         if android
@@ -240,6 +250,10 @@ async def _check_followup_delivery(
             epic_plan._refuse("canary_android_baseline_delivery_unverified")
         await _check_hub_delivery(
             db, node, pins, 2510, "canary_resume_delivery_unverified"
+        )
+    if spec.incident_order_id == after_rescue.ORDER:
+        await _check_hub_delivery(
+            db, node, pins, 2516, "canary_submission_preview_delivery_unverified"
         )
 
 
@@ -366,13 +380,16 @@ def _runtime_blocker(target: CanaryTarget, snapshot: PlanSnapshot) -> str:
     if (
         target.control
         and target.control.incident_order_id
-        in (control.REPAIR_ORDER, after_android.ORDER)
+        in (control.REPAIR_ORDER, after_android.ORDER, after_rescue.ORDER)
         and target.control.hub_pair_start_sha256 != INSTALLED_PAIR_START_DIGEST
     ):
         return "canary_pair_start_source_not_verified"
     if target.control and (readiness := target.control.android_readiness):
         if readiness.hub_resume_sha256 != after_android.INSTALLED_RESUME_DIGEST:
             return "canary_resume_source_not_verified"
+    if target.control and target.control.incident_order_id == after_rescue.ORDER:
+        if reason := after_rescue.readiness_refusal(target):
+            return reason
     dispatch = snapshot.dispatch_authority
     if not dispatch or not epic_plan_subscription.is_subscription_source(
         dispatch.budget_source_fingerprint
@@ -416,6 +433,15 @@ async def _approval_blocker(
 async def _control_approval_refusal(
     db: aiosqlite.Connection, spec: CanaryControl, row, version: str
 ) -> str:
+    if spec.incident_order_id == after_rescue.ORDER:
+        return await successor.link_refusal(
+            db,
+            APPROVAL_TASK,
+            after_rescue.successor_pin(spec),
+            row,
+            version,
+            required_incoming_order=after_rescue.PARENT_ORDER,
+        )
     if spec.incident_order_id == after_android.ORDER:
         return await successor.link_refusal(
             db, APPROVAL_TASK, after_android.successor_pin(spec), row, version
@@ -430,6 +456,10 @@ async def _control_approval_refusal(
 async def _record_control(
     db: aiosqlite.Connection, spec: CanaryControl, version: str, previous
 ) -> bool:
+    if spec.incident_order_id == after_rescue.ORDER:
+        return previous is not None and await successor.record_link(
+            db, APPROVAL_TASK, previous, after_rescue.successor_pin(spec), version
+        )
     if spec.incident_order_id == after_android.ORDER:
         return previous is not None and await successor.record_link(
             db, APPROVAL_TASK, previous, after_android.successor_pin(spec), version
@@ -448,6 +478,16 @@ async def _predecessor_refusal(db: aiosqlite.Connection, target: CanaryTarget) -
     if target.control:
         if reason := await control.submission_guard_refusal(db):
             return reason
+        if target.control.incident_order_id == after_rescue.ORDER:
+            readiness = target.control.reported_rescue_readiness
+            if readiness is None:
+                return after_rescue.PROOF_UNVERIFIED
+            history = await after_rescue.history_fingerprint(
+                db, APPROVAL_TASK, target.owner_principal_id
+            )
+            return (
+                "" if history == readiness.history_sha256 else after_rescue.UNVERIFIED
+            )
         if target.control.incident_order_id == after_android.ORDER:
             verified = await after_android.predecessor(
                 db, APPROVAL_TASK, target.owner_principal_id
@@ -610,12 +650,20 @@ async def _approval_snapshot(db, target: CanaryTarget, row) -> PlanSnapshot:
 
 
 async def android_history_blocker(db, task_id: int, spec: CanaryControl | None) -> str:
-    if spec is None or spec.incident_order_id != after_android.ORDER:
+    if spec is None or spec.android_readiness is None:
         return ""
     pin = _configured_delivery_pins(task_id).get(
         after_android.ANDROID_BASELINE_TASK, ""
     )
     return await after_android.android_history_refusal(db, spec.k8_release_sha, pin)
+
+
+async def android_rescue_blocker(db, spec: CanaryControl | None) -> str | None:
+    if spec is None or spec.android_readiness is None:
+        return None
+    if spec.incident_order_id == after_rescue.ORDER:
+        return await after_rescue.remote_rescue_refusal(db)
+    return await after_android.remote_rescue_refusal(db)
 
 
 async def read(db: aiosqlite.Connection, identity: config.TokenIdentity) -> PlanView:
@@ -680,11 +728,7 @@ async def _check_control_head(
         or await epic_plan_dispatch._starting_sha(db, task) != target.starting_sha
     ):
         epic_plan._refuse("canary_starting_sha_changed")
-    if (
-        target.control is not None
-        and target.control.incident_order_id == after_android.ORDER
-        and (rescue_reason := await after_android.remote_rescue_refusal(db)) is not None
-    ):
+    if rescue_reason := await android_rescue_blocker(db, target.control):
         epic_plan._refuse(rescue_reason)
     if reason := await android_history_blocker(db, target.task_id, target.control):
         epic_plan._refuse(reason)
