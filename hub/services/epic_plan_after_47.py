@@ -61,21 +61,30 @@ def successor_pin(spec: CanaryControl) -> CanarySuccessor:
 
 
 async def remote_rescue_refusal(db) -> str | None:
+    return await verify_rescue_ref(
+        db, TASK, REPOSITORY, RESCUE_BRANCH, RESCUE_SHA, ORDER
+    )
+
+
+async def verify_rescue_ref(
+    db, task_id: int, repository: str, branch: str, sha: str, order_id: int
+) -> str | None:
     from hub.services.orchestration import plugins, project_git_context
 
-    project = await repo.resolve_project_for_task(db, TASK)
-    if project is None or project["repo"] != REPOSITORY:
-        return RESCUE_UNVERIFIED
-    workspace = (await project_git_context(db, TASK)).get("repo")
+    prefix = f"canary_order_{order_id}_rescue"
+    project = await repo.resolve_project_for_task(db, task_id)
+    if project is None or project["repo"] != repository:
+        return f"{prefix}_unverified"
+    workspace = (await project_git_context(db, task_id)).get("repo")
     if not workspace:
-        return RESCUE_UNVERIFIED
-    heads = await plugins.git_ops.remote_heads([RESCUE_BRANCH], repo=workspace)
+        return f"{prefix}_unverified"
+    heads = await plugins.git_ops.remote_heads([branch], repo=workspace)
     if heads is None:
-        return RESCUE_UNVERIFIED
-    if RESCUE_BRANCH not in heads:
-        return "canary_order_47_rescue_ref_missing"
-    if heads[RESCUE_BRANCH] != RESCUE_SHA:
-        return "canary_order_47_rescue_sha_changed"
+        return f"{prefix}_unverified"
+    if branch not in heads:
+        return f"{prefix}_ref_missing"
+    if heads[branch] != sha:
+        return f"{prefix}_sha_changed"
     return None
 
 

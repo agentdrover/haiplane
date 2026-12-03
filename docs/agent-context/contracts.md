@@ -225,6 +225,29 @@ put the code into `order_text` instead of `{{PAIR_CODE}}`, redeem it at
 - Allowed side effects (named, not hidden): `first_used_at` of a new `ahcp_` session token (authentication), `git fetch` and the refs cache, the in-process `_observed_tips`, GitHub reads. Sources of `notices`: `surface_note`, `outcome_note`, `rule_lines`, `unchecked_lines`, `contract_alert`, `ci_before_alert`, `risk_alert`, an `alert`-kind red-test record, and `path_notices.compute` (never `record`).
 - Guarantee boundary: a successful dry run does NOT promise that the real submission passes. The real one re-reads the state and the CI standing under the lock (`recheck_in_transaction`, the critic acceptance `critic_orders.accept_in_transaction`), and the world may move between the two calls. The read-only `critic_passed` step (#1953) is part of the dry run like any other step of the pipeline.
 
+### Subscription control after the reported rescue of order 48 (#2517)
+
+- Configure a separate target on the protected product base and set
+  `control.incident_order_id=48`. The control's `reported_rescue_readiness`
+  binds the historical fingerprint, the installed Hub submission-preview
+  source digest, and the digest of the isolated compatibility receipt.
+  The historical fingerprint covers the closed rescue, revoked approval,
+  model effects and trusted Android CI of the saved result.
+- Before offering the plan for signature, run the signed flow on an isolated
+  migrated database with the project CI gate disabled. Pass the successful
+  REST preview and a preview without the signed CI evidence to the validator
+  extracted from the installed k8 launcher. Confirm acceptance and refusal
+  respectively, refusal of untrusted or misbound CI, and idempotent submission
+  through restart with one synthetic submission and one independent synthetic
+  review. The live order and model counters must both be zero.
+- Store the measured Hub and k8 release SHAs, source digests, and exact
+  target task, branch, starting SHA and historical digest with those results
+  in the strict `StandReceipt` JSON. Set
+  `HAIPLANE_EPIC_PLAN_CANARY_AFTER_48_STAND_RECEIPT` to those exact bytes and
+  bind their SHA-256 in the target. Issuance still requires the separate signed
+  decision, a current k8 mapping receipt, and an unused predecessor. The new
+  order must capture the task and session before its single Codex turn.
+
 ### CI contract of a project (#1848)
 
 - `gate_policy.ci_contract = {"workflow_path": ".github/workflows/<file>.yml|yaml", "required_checks": [<subset of lint, format, types, tests>]}`; sorted on write, extra fields refused, project `default` and `policy-schedule` refused, human PATCH only (`models.validated_gate_policy` -> `ci_contract.validated_ci_contract`; reader `project_policy.ci_contract_from`; shown by `effective-policy` as `ci_contract` with `fingerprint`). Storage: `ci_report_attempts.contract_fp` and `ci_run_reports.contract_fp` (migration `add_ci_*_contract_fp`, DEFAULT = the hub contract's fingerprint; `''` = no fingerprint).

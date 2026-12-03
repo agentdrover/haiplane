@@ -21,7 +21,6 @@ from hub.services import (
     admin,
     chat_pair,
     epic_plan,
-    epic_plan_after_47 as after_android,
     epic_plan_canary,
     epic_plan_mapping,
     epic_plan_quota as quota,
@@ -492,11 +491,7 @@ async def start_next(
     if task is None:
         return None, "pilot_no_candidate"
     control = decision.snapshot.canary_control
-    if (
-        control
-        and control.android_readiness
-        and (rescue_reason := await after_android.remote_rescue_refusal(db)) is not None
-    ):
+    if rescue_reason := await epic_plan_canary.android_rescue_blocker(db, control):
         return None, rescue_reason
     if reason := await epic_plan_canary.android_history_blocker(
         db, int(task["id"]), control
