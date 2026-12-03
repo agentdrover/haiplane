@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from hub import repository as repo
+from hub.auth import LoginRateLimiter
 from hub.cli_epic_plan import add_parser
 from hub.db import fetchall
 from hub.services import (
@@ -21,6 +22,7 @@ from hub.services import (
     epic_plan_gates,
     epic_plan_review_only_source as source,
     executor_orders,
+    host_redeem,
     machine_review_intake,
     review_dispatch,
 )
@@ -146,6 +148,9 @@ async def test_review_only_mcp_is_read_only(monkeypatch):
 @pytest.fixture
 def remote_cursor(monkeypatch):
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_WORKER_KEY", "a" * 64)
+    monkeypatch.setattr(
+        host_redeem, "host_redeem_limiter", LoginRateLimiter(max_attempts=60)
+    )
 
 
 @pytest.fixture
