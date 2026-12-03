@@ -58,7 +58,8 @@ class SubmitDryRunView(BaseModel):
     dry_run: bool = True
     would_submit: bool = True
     same_sha_noop: bool = False
-    #: Шаги конвейера в порядке исполнения; шаг в режиме off не входит.
+    #: Выполненные шаги в порядке исполнения. Проверка подписочного CI в конце
+    #: добавляет ci_before_submit, если общий конвейер ещё не перечислил его.
     passed_steps: list[str] = Field(default_factory=list)
     outcome_hint: OutcomeHintView | None = None
     #: Предупреждения warn-гейтов и path_notices (только compute).
