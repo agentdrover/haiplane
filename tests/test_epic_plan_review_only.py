@@ -519,6 +519,40 @@ def _authority(permit, dispatch_id: int) -> bytes:
     )
 
 
+async def test_other_tasks_do_not_read_review_only_approvals(db, monkeypatch):
+    task_id = source.TARGET.task_id + 1
+    binding = epic_plan_cursor.WorkBinding(
+        phase="review",
+        project="receipt-split-calculator",
+        plan_version="b" * 64,
+        task_id=task_id,
+        generation=1,
+        sha="c" * 40,
+        host="local",
+        model="grok-4.7-high",
+        principal_id=2,
+        actor_principal_id=2,
+        attempt=1,
+    )
+    permit = SimpleNamespace(id=11, grant=SimpleNamespace(binding=binding))
+    authority = _authority(permit, 12)
+    review_only_lookup = AsyncMock(
+        side_effect=AssertionError("unexpected review-only lookup")
+    )
+    monkeypatch.setattr(source, "one", review_only_lookup)
+    active = AsyncMock()
+    monkeypatch.setattr(epic_plan, "active_decision", active)
+    monkeypatch.setattr(epic_plan_cursor.subscription, "grant", lambda *_: permit.grant)
+    begin = AsyncMock(return_value=True)
+    monkeypatch.setattr(epic_plan_gates, "begin_review_send", begin)
+
+    assert await epic_plan_cursor.authorize_remote_send(db, authority)
+    assert await epic_plan_cursor.confirm_published_remote_send(db, authority)
+    review_only_lookup.assert_not_awaited()
+    active.assert_awaited_once_with(db, task_id=task_id)
+    begin.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     "drift", ["expired", "ci", "plan_revoked", "original_started", "reviewer"]
 )

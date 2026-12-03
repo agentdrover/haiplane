@@ -37,7 +37,9 @@ async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> b
         binding = request.binding
         if binding.phase != "review" or binding.host != "local":
             return False
-        if await epic_plan_review_only.is_replacement(db, request.work_id):
+        if await epic_plan_review_only.is_replacement(
+            db, binding.task_id, request.work_id
+        ):
             return await epic_plan_review_only.begin_send(
                 db, request.work_id, request.dispatch_id, binding
             )
@@ -63,7 +65,9 @@ async def confirm_published_remote_send(
         request = RemoteAuthority.model_validate_json(authority)
     except ValidationError:
         return False
-    if not await epic_plan_review_only.is_replacement(db, request.work_id):
+    if not await epic_plan_review_only.is_replacement(
+        db, request.binding.task_id, request.work_id
+    ):
         return True
     return await epic_plan_review_only.confirm_published(
         db, request.work_id, request.dispatch_id

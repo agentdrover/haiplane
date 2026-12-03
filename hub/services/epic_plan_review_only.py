@@ -331,7 +331,9 @@ async def owns_slot(db, task_id: int, generation: int, sha: str) -> bool:
     )
 
 
-async def is_replacement(db, work_id: int) -> bool:
+async def is_replacement(db, task_id: int, work_id: int) -> bool:
+    if task_id != source.TARGET.task_id:
+        return False
     return bool(
         await source.one(
             db,
