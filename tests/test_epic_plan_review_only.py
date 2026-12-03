@@ -47,6 +47,7 @@ from tests.test_epic_plan_control_after_47 import (
 )
 from tests.test_epic_plan_control_after_48 import (
     control_candidate as control_candidate,
+    control_case_task_id as control_case_task_id,
     signed_flow_after_48 as signed_flow_after_48,
     spent_reported_rescue as spent_reported_rescue,
 )
