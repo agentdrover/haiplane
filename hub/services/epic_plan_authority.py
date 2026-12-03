@@ -30,6 +30,17 @@ class WorkBinding(BaseModel):
     attempt: int = Field(gt=0, le=2)
 
 
+class ReviewOnlySuccessorBinding(WorkBinding):
+    """Private wire identity for the separately signed #2518 review."""
+
+    phase: Literal["review"]
+    task_id: Literal[2518]
+    generation: Literal[1]
+    host: Literal["local"]
+    model: Literal["grok-4.7-high"]
+    attempt: Literal[3]
+
+
 class SpendingGrant(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -64,6 +75,12 @@ class SpendingGrant(BaseModel):
             and self.independent_review_ready
             and self.owner_checkpoint_ready
         )
+
+
+class ReviewOnlySuccessorGrant(SpendingGrant):
+    binding: ReviewOnlySuccessorBinding
+    authority_kind: Literal["included_subscription"] = "included_subscription"
+    ceiling_cents: Literal[0] = 0
 
 
 class ChargeReceipt(BaseModel):

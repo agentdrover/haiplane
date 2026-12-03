@@ -274,6 +274,34 @@ class ReviewOnlyView(BaseModel):
     published_at: str | None = None
 
 
+class ReviewOnlySuccessorSnapshot(BaseModel):
+    """A distinct owner decision for the existing submission and revoked predecessor."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    schema_version: Literal["1"] = "1"
+    action: Literal["review_only_successor"] = "review_only_successor"
+    submission: ReviewOnlySnapshot
+    predecessor_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    predecessor_dispatch_id: Literal[1606] = 1606
+    predecessor_pre_send_evidence: ReviewOnlyPreSendEvidence
+    predecessor_receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    runtime: ReviewOnlyPreSendEvidence
+    runtime_receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def check_runtime_release(self) -> "ReviewOnlySuccessorSnapshot":
+        if self.runtime.hub_release_sha != self.submission.hub_release_sha:
+            raise ValueError(
+                "the delivered runtime must match the signed submission route"
+            )
+        return self
+
+    @property
+    def version(self) -> str:
+        return sha256(self.model_dump_json().encode()).hexdigest()
+
+
 class CanaryTarget(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
