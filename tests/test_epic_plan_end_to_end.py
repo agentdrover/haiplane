@@ -20,6 +20,7 @@ from hub.services import (
     ci_trust,
     epic_plan_canary,
     epic_plan_cursor,
+    epic_plan_cursor_remote,
     epic_plan_dispatch,
     epic_plan_k8,
     epic_plan_subscription,
@@ -44,6 +45,15 @@ _STARTING_SHA = epic_plan_dispatch._starting_sha
 async def approved_flow(
     client, db, keys, production_canary, prepared, tmp_path, monkeypatch
 ):
+    target, owner, _ = production_canary
+    return await build_approved_flow(
+        client, db, keys, target, owner, prepared[2], tmp_path, monkeypatch
+    )
+
+
+async def build_approved_flow(
+    client, db, keys, target, owner, reviewer, tmp_path, monkeypatch
+):
     def no_network(*args, **kwargs):
         raise AssertionError("The isolated scenario attempted external networking")
 
@@ -52,7 +62,6 @@ async def approved_flow(
     monkeypatch.setattr(socket, "getaddrinfo", no_network)
     monkeypatch.setattr(config, "AUTO_APPROVE_MAX_CLASS", "off")
 
-    target, owner, _ = production_canary
     task_id = target["task_id"]
     project = await repo.resolve_project_for_task(db, task_id)
     policy = json.loads(project["gate_policy"])
@@ -79,7 +88,6 @@ async def approved_flow(
     # This scenario exercises the production gate with a synthetic forge.
     monkeypatch.setattr(epic_plan_dispatch, "_starting_sha", _STARTING_SHA)
 
-    reviewer = prepared[2]
     profile = epic_plan_subscription.configured_profiles().review
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", str(tmp_path))
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEWER_PRINCIPAL_ID", str(reviewer))
@@ -90,6 +98,8 @@ async def approved_flow(
                 "capabilities": {
                     "job_versions": [local_reviewer.JOB_VERSION_SUBSCRIPTION],
                     "subscription_terms_fingerprint": profile.evidence().terms_fingerprint,
+                    "subscription_remote": epic_plan_cursor_remote.configured_key()
+                    is not None,
                 }
             }
         )
@@ -118,6 +128,14 @@ async def approved_flow(
         )
 
     async def synthetic_review(prompt, timeout, archive, **kwargs):
+        subscription = kwargs["subscription"]
+        if subscription.authority is not None:
+            assert await epic_plan_cursor.authorize_remote_send(
+                db, subscription.authority
+            )
+            assert not await epic_plan_cursor.authorize_remote_send(
+                db, subscription.authority
+            )
         code = re.search(r'"code":"([^"]+)"', prompt).group(1)
         redeemed = await client.post("/api/auth/chat-pair/redeem", json={"code": code})
         assert redeemed.status_code == 200
@@ -277,14 +295,19 @@ async def _run_to_submit(client, db, flow):
         json={
             "session_id": session_id,
             "git_mode": "remote",
-            "branch_slug": "verification",
+            "branch_slug": flow.target["branch"].split("/", 1)[1],
             "plan": "Execute the signed fixture and submit its exact result",
         },
     )
     if response.status_code != 200:
         flow.codex.assert_not_awaited()
         flow.grok.assert_not_awaited()
-        assert not await fetchall(db, "SELECT action FROM epic_plan_k8_effects")
+        assert not await fetchall(
+            db,
+            "SELECT e.action FROM epic_plan_k8_effects e JOIN epic_plan_work w ON w.id=e.work_id "
+            "WHERE w.executor_order_id=?",
+            (flow.order_id,),
+        )
         assert not await fetchall(
             db, "SELECT sha FROM submissions WHERE task_id=?", (flow.task_id,)
         )

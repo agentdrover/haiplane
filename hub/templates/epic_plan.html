@@ -40,10 +40,15 @@
     {% if plan.snapshot.canary_control %}
     {% set control = plan.snapshot.canary_control %}
     {% set mapping = control.project_mapping %}
-    <dt>Контроль после инцидента</dt><dd>{% if control.incident_order_id == 46 %}Закрытый заказ №46 · <a href="/tasks/2503">#2503</a>{% elif control.incident_order_id == 45 %}Закрытый заказ №45 · <a href="/tasks/2499">#2499</a>{% else %}Закрытый заказ №44 · <a href="/tasks/2492">#2492</a>{% endif %}. Один новый заказ без повторных вызовов.</dd>
+    {% set incident = control.incident_order_id or 44 %}
+    {% set predecessor_task = {44: 2492, 45: 2499, 46: 2503, 47: 2508}[incident] %}
+    <dt>Контроль после инцидента</dt><dd>Закрытый заказ №{{ incident }} · <a href="/tasks/{{ predecessor_task }}">#{{ predecessor_task }}</a>. Один новый заказ без повторных вызовов.</dd>
     <dt>Привязка проекта на k8</dt><dd>{{ mapping.repository }} · {{ mapping.base_branch }} · поколение <code>{{ mapping.generation }}</code></dd>
     <dt>SHA-256 привязки</dt><dd><code style="overflow-wrap:anywhere">{{ mapping.file_sha256 }}</code></dd>
     <dt>Версия исходников на k8</dt><dd><code>{{ control.k8_release_sha }}</code></dd>
+    {% if control.android_readiness %}
+    <dt>SHA-256 Android-профиля</dt><dd><code style="overflow-wrap:anywhere">{{ control.android_readiness.k8_profile_sha256 }}</code></dd>
+    {% endif %}
     {% endif %}
     <dt>Допуск</dt><dd>Один заказ Codex на k8 и одно независимое Grok-ревью.</dd>
     {% endif %}

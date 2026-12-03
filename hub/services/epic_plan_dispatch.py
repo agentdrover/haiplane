@@ -21,6 +21,7 @@ from hub.services import (
     admin,
     chat_pair,
     epic_plan,
+    epic_plan_after_47 as after_android,
     epic_plan_canary,
     epic_plan_mapping,
     epic_plan_quota as quota,
@@ -490,6 +491,13 @@ async def start_next(
     )
     if task is None:
         return None, "pilot_no_candidate"
+    control = decision.snapshot.canary_control
+    if (
+        control
+        and control.android_readiness
+        and (rescue_reason := await after_android.remote_rescue_refusal(db)) is not None
+    ):
+        return None, rescue_reason
     return await _prepare_order(db, decision, task, mapping_lease)
 
 
@@ -515,6 +523,16 @@ async def _mapping_refusal(
     if transition:
         if lease.receipt.k8_release_sha != transition.k8_release_sha:
             return "canary_k8_release_sha_changed"
+        control = decision.snapshot.canary_control
+        if (
+            control
+            and (readiness := control.android_readiness)
+            and (
+                lease.receipt.k8_launcher_sha256 != readiness.k8_launcher_sha256
+                or lease.receipt.k8_profile_sha256 != readiness.k8_profile_sha256
+            )
+        ):
+            return "canary_k8_android_profile_not_verified"
         return await lease.blocker(db)
     retry = decision.snapshot.canary_retry
     if retry != epic_plan_canary._configured_project_retry():
