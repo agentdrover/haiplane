@@ -24,6 +24,7 @@ from hub.services import (
     epic_plan_cursor_remote,
     epic_plan_dispatch,
     epic_plan_gates,
+    epic_plan_review_only as review_only,
     epic_plan_review_only_source as source,
     executor_orders,
     host_redeem,
@@ -336,7 +337,7 @@ async def test_review_only_preview_and_approval_preserve_the_original_plan(
 
 
 async def test_review_only_start_fences_original_dispatch_and_duplicate_approvals(
-    client, db, db_dsn, past_review
+    client, db, db_dsn, past_review, monkeypatch
 ):
     case = past_review
     version = (await _preview(client, case))["version"]
@@ -344,10 +345,24 @@ async def test_review_only_start_fences_original_dispatch_and_duplicate_approval
         _approve(client, case, version), _approve(client, case, version)
     )
     assert [r.status_code for r in approvals] == [200, 200]
-    dispatched = await asyncio.gather(
-        _action(client, case, version, "dispatch"),
-        _action(client, case, version, "dispatch"),
-    )
+    initial_read = asyncio.Event()
+    continue_replay = asyncio.Event()
+    original = review_only._live_source
+
+    async def order_after_first_signature_read(connection, approval):
+        if not connection.in_transaction and not initial_read.is_set():
+            initial_read.set()
+            await asyncio.wait_for(continue_replay.wait(), timeout=10)
+        return await original(connection, approval)
+
+    monkeypatch.setattr(review_only, "_live_source", order_after_first_signature_read)
+    delayed = asyncio.create_task(_action(client, case, version, "dispatch"))
+    try:
+        await asyncio.wait_for(initial_read.wait(), timeout=10)
+        winner = await _action(client, case, version, "dispatch")
+    finally:
+        continue_replay.set()
+    dispatched = [await delayed, winner]
     assert [r.status_code for r in dispatched] == [200, 200], [
         r.text for r in dispatched
     ]

@@ -460,12 +460,27 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
         ).model_dump_json(),
     )
 
+    initial_read = asyncio.Event()
+    continue_replay = asyncio.Event()
+
     async def read_source(
-        _db, task_id, expires_at, *, replacement_dispatch_id, successor_dispatch_id
+        connection,
+        task_id,
+        expires_at,
+        *,
+        replacement_dispatch_id,
+        successor_dispatch_id,
     ):
         assert (task_id, expires_at) == (2518, expires)
         assert replacement_dispatch_id == 1606
         assert successor_dispatch_id in {None, 1607}
+        if not connection.in_transaction and not initial_read.is_set():
+            initial_read.set()
+            await asyncio.wait_for(continue_replay.wait(), timeout=10)
+        if await recovery.source._has_conflicting_review(
+            connection, replacement_dispatch_id, successor_dispatch_id
+        ):
+            raise recovery.epic_plan.PlanRefusal("review_only_pre_send_unproven")
         return SimpleNamespace(
             snapshot=snapshot.submission,
             task={"id": 2518, "branch": "task-synthetic"},
@@ -526,7 +541,13 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
         finally:
             await conn.close()
 
-    assert await asyncio.gather(dispatch(), dispatch()) == [1607, 1607]
+    delayed = asyncio.create_task(dispatch())
+    try:
+        await asyncio.wait_for(initial_read.wait(), timeout=10)
+        assert await dispatch() == 1607
+    finally:
+        continue_replay.set()
+    assert await delayed == 1607
     assert await dispatch() == 1607
     worker.assert_awaited_once()
     assert await database.fetchall(db, history_query) == history

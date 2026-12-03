@@ -160,9 +160,13 @@ async def preview(
     if candidate.version != row["version"]:
         raise epic_plan.PlanRefusal("review_only_signature_mismatch")
     return ReviewOnlySuccessorView(
-        version=candidate.version, snapshot=candidate, approved_at=row["approved_at"],
-        revoked_at=row["revoked_at"], dispatch_id=row["dispatch_id"],
-        dispatch_status=row["dispatch_status"], started_at=row["started_at"],
+        version=candidate.version,
+        snapshot=candidate,
+        approved_at=row["approved_at"],
+        revoked_at=row["revoked_at"],
+        dispatch_id=row["dispatch_id"],
+        dispatch_status=row["dispatch_status"],
+        started_at=row["started_at"],
         published_at=row["published_at"],
     )
 
@@ -368,19 +372,25 @@ async def dispatch(
     row = await _owned_signature(db, task_id, version, identity)
     if row["dispatch_id"] is not None:
         return int(row["dispatch_id"])
-    signed, context = await _dispatch_source(db, row, task_id)
-    submission = signed.submission
-    order = await cursor.prepare_bound_order(
-        db,
-        context.task,
-        context.task["branch"],
-        submission.generation,
-        context.dispatch["profile"],
-        submission.reviewer_principal_id,
-        submission.model,
-    )
-    if order is None or db.in_transaction:
-        raise epic_plan.PlanRefusal("review_only_snapshot_unavailable")
+    try:
+        signed, context = await _dispatch_source(db, row, task_id)
+        submission = signed.submission
+        order = await cursor.prepare_bound_order(
+            db,
+            context.task,
+            context.task["branch"],
+            submission.generation,
+            context.dispatch["profile"],
+            submission.reviewer_principal_id,
+            submission.model,
+        )
+        if order is None or db.in_transaction:
+            raise epic_plan.PlanRefusal("review_only_snapshot_unavailable")
+    except epic_plan.PlanRefusal:
+        current = await _owned_signature(db, task_id, version, identity)
+        if current["dispatch_id"] is None:
+            raise
+        return int(current["dispatch_id"])
     async with write_transaction(db):
         row = await _owned_signature(db, task_id, version, identity)
         if row["dispatch_id"] is not None:
