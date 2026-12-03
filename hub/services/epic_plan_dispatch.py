@@ -515,6 +515,16 @@ async def _mapping_refusal(
     if transition:
         if lease.receipt.k8_release_sha != transition.k8_release_sha:
             return "canary_k8_release_sha_changed"
+        control = decision.snapshot.canary_control
+        if (
+            control
+            and (readiness := control.android_readiness)
+            and (
+                lease.receipt.k8_launcher_sha256 != readiness.k8_launcher_sha256
+                or lease.receipt.k8_profile_sha256 != readiness.k8_profile_sha256
+            )
+        ):
+            return "canary_k8_android_profile_not_verified"
         return await lease.blocker(db)
     retry = decision.snapshot.canary_retry
     if retry != epic_plan_canary._configured_project_retry():

@@ -1,0 +1,351 @@
+"""Verify the exact, read-only preparation for a control after the spent order."""
+
+import asyncio
+import json
+from dataclasses import replace
+
+import pytest
+
+from hub import repository as repo
+from hub.db import connect, fetchall
+from hub.epic_plan_view import CanaryControl
+from hub.services import epic_plan
+from hub.services import epic_plan_after_47 as after_android
+from hub.services import epic_plan_canary as canary
+from hub.services import epic_plan_dispatch as dispatch
+from tests.test_epic_plan_control_after_45 import (
+    independent as independent,
+)
+from tests.test_epic_plan_control_after_45 import (
+    keys as keys,
+)
+from tests.test_epic_plan_control_after_45 import (
+    no_network as no_network,
+)
+from tests.test_epic_plan_control_after_45 import (
+    pilot as pilot,
+)
+from tests.test_epic_plan_control_after_45 import (
+    prepared as prepared,
+)
+from tests.test_epic_plan_control_after_45 import (
+    production_canary as production_canary,
+)
+from tests.test_epic_plan_control_after_45 import (
+    spent_control as spent_control,
+)
+from tests.test_epic_plan_control_after_45 import (
+    successor as successor,
+)
+from tests.test_epic_plan_control_after_46 import INFRA_MERGE, _lease
+from tests.test_epic_plan_control_after_46 import spent_46 as spent_46
+from tests.test_epic_plan_control_order import _verified_ci
+from tests.test_epic_plan_end_to_end import (
+    build_approved_flow,
+    test_subscription_order_delivers_one_review as _verify_full_delivery,
+)
+
+ANDROID_LEAF = 24703
+ANDROID_HEAD = "6" * 40
+ANDROID_INFRA = "7" * 40
+ANDROID_HUB = "8" * 40
+RESCUE = "9" * 40
+READINESS = {
+    "hub_resume_sha256": "1" * 64,
+    "k8_launcher_sha256": "2" * 64,
+    "k8_profile_sha256": "3" * 64,
+}
+
+
+@pytest.mark.parametrize("incident", [46, 47])
+def test_order_47_control_requires_distinct_runtime_pins(incident):
+    spec = CanaryControl.model_validate(
+        {
+            "incident_order_id": incident,
+            "project_mapping": {
+                "repository": "agentdrover/receipt-split-calculator",
+                "base_branch": "main",
+                "generation": "20261202T223131Z-6fa6",
+                "file_sha256": "a" * 64,
+            },
+            "k8_release_sha": "b" * 40,
+            "hub_pair_start_sha256": "c" * 64,
+            **({"android_readiness": READINESS} if incident == 47 else {}),
+        }
+    )
+    expected = {"android_readiness": READINESS} if incident == 47 else {}
+    assert {
+        key: value
+        for key, value in spec.model_dump().items()
+        if key == "android_readiness"
+    } == expected
+
+
+@pytest.fixture
+async def spent_android(db, spent_46, monkeypatch):
+    owner, _, _, _, mapping = spent_46
+    before = await canary.read(db, owner)
+    signed = await canary.approve(db, before.version, owner)
+    old_target = canary.configured_target().model_dump()
+    await db.execute("UPDATE sqlite_sequence SET seq=4700 WHERE name='executor_orders'")
+    await db.commit()
+    lease = await _lease(
+        db, signed.version, mapping, INFRA_MERGE, key_name="fixture old Android"
+    )
+    order_id, refusal = await dispatch.start_next(db, mapping_lease=lease)
+    assert order_id == 4701, refusal
+    [binding] = await fetchall(
+        db,
+        "SELECT task_id,executor_run_id FROM executor_orders WHERE id=?",
+        (order_id,),
+    )
+    [work] = await fetchall(
+        db, "SELECT id FROM epic_plan_work WHERE executor_order_id=?", (order_id,)
+    )
+    rescue_branch = f"task-{binding['task_id']}/rescue-20261203000100"
+    await close_fixture_order(db, binding, order_id, work["id"])
+    await _verified_ci(db, RESCUE, task_id=binding["task_id"])
+    await db.execute(
+        """INSERT INTO ci_report_attempts
+           (task_id,head_sha,run_id,run_attempt,validation_status,trust,trust_reason,trust_final)
+           VALUES (?,?,'62000','1','pass','verified','',1)""",
+        (binding["task_id"], RESCUE),
+    )
+    for key, value in {
+        "PREVIOUS_ORDER": order_id,
+        "TASK": binding["task_id"],
+        "WORK": work["id"],
+        "RUN": binding["executor_run_id"],
+        "VERSION": signed.version,
+        "STARTING_SHA": old_target["starting_sha"],
+        "RESCUE_SHA": RESCUE,
+        "RESCUE_BRANCH": rescue_branch,
+        "REPOSITORY": old_target["repository"],
+        "COMPLETED_THREAD": "5" * 64,
+        "CI_RUN": "62000",
+        "INSTALLED_RESUME_DIGEST": READINESS["hub_resume_sha256"],
+    }.items():
+        monkeypatch.setattr(after_android, key, value)
+    new_target = await prepare_android_successor(db, old_target, mapping, monkeypatch)
+    return owner, order_id, signed, new_target
+
+
+async def close_fixture_order(db, binding, order_id, work_id):
+    await db.execute(
+        """UPDATE executor_orders SET state='closed',close_reason='session_gone',session_id=999,
+           first_redeemed_at=datetime('now'),closed_at=datetime('now'),code_ciphertext=''
+           WHERE id=?""",
+        (order_id,),
+    )
+    await db.execute(
+        "UPDATE executor_runs SET outcome='aborted',finished_at=datetime('now') WHERE id=?",
+        (binding["executor_run_id"],),
+    )
+    await repo.update_task(db, binding["task_id"], status="open", executor_run_id=None)
+    await db.executemany(
+        "INSERT INTO epic_plan_k8_effects(work_id,action,thread_fingerprint) VALUES(?,?,?)",
+        [(work_id, "exec", None), (work_id, "completed", "5" * 64)],
+    )
+    await db.execute("UPDATE epic_plan_work SET send_count=1 WHERE id=?", (work_id,))
+    await db.commit()
+
+
+async def prepare_android_successor(db, old_target, mapping, monkeypatch):
+    project = await repo.resolve_project_for_task(db, old_target["task_id"])
+    await repo.update_project(db, project["id"], default_branch="main")
+    mapping = {**mapping, "base_branch": "main"}
+    infra = await repo.get_project_by_slug(db, "home-infra")
+    hub = await repo.get_project_by_slug(db, "default")
+    await db.execute(
+        """INSERT INTO tasks(id,parent_id,task_type,status,project_id,title,dor_passed)
+           VALUES (?,?,'task','open',?,'Android control',1)""",
+        (ANDROID_LEAF, 2488, project["id"]),
+    )
+    old_pins = json.loads(canary.config.env_get("EPIC_PLAN_CANARY_DELIVERY_PINS", ""))
+    pins = [pin for pin in old_pins["dependencies"] if pin["task_id"] == 2504]
+    await repo.add_task_dependency(db, ANDROID_LEAF, 2504)
+    for task, pid, remote, base, head in (
+        (2509, infra["id"], "agentdrover/home-infra", "main", ANDROID_INFRA),
+        (2510, hub["id"], "agentdrover/haiplane", "develop", ANDROID_HUB),
+    ):
+        await db.execute(
+            "INSERT INTO tasks(id,title,status,project_id) VALUES(?,'Fix','completed',?)",
+            (task, pid),
+        )
+        await repo.add_task_dependency(db, ANDROID_LEAF, task)
+        await repo.record_pipeline_merge(
+            db, task_id=task, project_id=pid, pr_number=task, merge_sha=head
+        )
+        pins.append(
+            {
+                "task_id": task,
+                "project_id": pid,
+                "repository": remote,
+                "base": base,
+                "merge_sha": head,
+            }
+        )
+    await db.commit()
+    target = {
+        **old_target,
+        "task_id": ANDROID_LEAF,
+        "branch": f"task-{ANDROID_LEAF}/android-control",
+        "starting_sha": ANDROID_HEAD,
+        "control": {
+            "incident_order_id": 47,
+            "project_mapping": mapping,
+            "k8_release_sha": ANDROID_INFRA,
+            "hub_pair_start_sha256": canary.INSTALLED_PAIR_START_DIGEST,
+            "android_readiness": READINESS,
+        },
+    }
+
+    async def origin(connection, task):
+        assert not connection.in_transaction
+        return task["submission_sha"] or ANDROID_HEAD
+
+    async def verified_rescue(connection):
+        assert not connection.in_transaction
+        return True
+
+    monkeypatch.setattr(dispatch, "_starting_sha", origin)
+    monkeypatch.setattr(after_android, "remote_rescue_matches", verified_rescue)
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET", json.dumps(target))
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_CANARY_DELIVERY_PINS",
+        json.dumps({"canary_task_id": ANDROID_LEAF, "dependencies": pins}),
+    )
+    return target
+
+
+async def android_lease(db, version, target):
+    lease = await _lease(
+        db,
+        version,
+        target["control"]["project_mapping"],
+        ANDROID_INFRA,
+        key_name="fixture Android pins",
+    )
+    pins = {
+        "k8_launcher_sha256": READINESS["k8_launcher_sha256"],
+        "k8_profile_sha256": READINESS["k8_profile_sha256"],
+    }
+    return replace(lease, receipt=lease.receipt.model_copy(update=pins))
+
+
+async def test_order_47_control_is_single_use(db, db_dsn, spent_android):
+    owner, predecessor_id, predecessor, target = spent_android
+    before = await canary.read(db, owner)
+    assert not before.dispatch_blocker
+    other = await connect(db_dsn)
+    try:
+        signed, replay = await asyncio.gather(
+            canary.approve(db, before.version, owner),
+            canary.approve(other, before.version, owner),
+        )
+        assert signed.version == replay.version
+        lease = await android_lease(db, signed.version, target)
+        orders = await asyncio.gather(
+            dispatch.start_next(db, mapping_lease=lease),
+            dispatch.start_next(other, mapping_lease=lease),
+        )
+        assert sum(order_id is not None for order_id, _ in orders) == 1
+        assert (
+            await canary.approve(other, signed.version, owner)
+        ).version == signed.version
+        assert (await dispatch.start_next(other, mapping_lease=lease))[0] is None
+    finally:
+        await other.close()
+    links = await fetchall(
+        db,
+        "SELECT previous_order_id FROM epic_plan_canary_successors WHERE previous_order_id=?",
+        (predecessor_id,),
+    )
+    assert len(links) == 1
+    previous = await fetchall(
+        db,
+        "SELECT snapshot FROM epic_plan_decisions WHERE version=?",
+        (predecessor.version,),
+    )
+    assert previous[0]["snapshot"] == predecessor.snapshot.model_dump_json()
+    [old] = await fetchall(
+        db,
+        "SELECT state,close_reason,report_sha FROM executor_orders WHERE id=?",
+        (predecessor_id,),
+    )
+    assert tuple(old) == ("closed", "session_gone", "")
+
+
+async def test_order_47_control_refuses_unverified_evidence(
+    db, spent_android, monkeypatch
+):
+    owner, predecessor_id, _, target = spent_android
+    before = await canary.read(db, owner)
+    monkeypatch.setattr(after_android, "INSTALLED_RESUME_DIGEST", "d" * 64)
+    assert (
+        await canary.read(db, owner)
+    ).dispatch_blocker == "canary_resume_source_not_verified"
+    monkeypatch.setattr(
+        after_android, "INSTALLED_RESUME_DIGEST", READINESS["hub_resume_sha256"]
+    )
+    await db.execute(
+        "UPDATE executor_orders SET state='redeemed' WHERE id=?", (predecessor_id,)
+    )
+    await db.commit()
+    assert (await canary.read(db, owner)).dispatch_blocker == after_android.UNVERIFIED
+    await db.execute(
+        "UPDATE executor_orders SET state='closed' WHERE id=?", (predecessor_id,)
+    )
+    await db.commit()
+    await db.execute(
+        "UPDATE ci_report_attempts SET trust='unverified' WHERE task_id=?",
+        (after_android.TASK,),
+    )
+    await db.commit()
+    assert (await canary.read(db, owner)).dispatch_blocker == after_android.UNVERIFIED
+    await db.execute(
+        "UPDATE ci_report_attempts SET trust='verified' WHERE task_id=?",
+        (after_android.TASK,),
+    )
+    await db.commit()
+
+    async def wrong_rescue(_):
+        return False
+
+    verify_rescue = after_android.remote_rescue_matches
+    monkeypatch.setattr(after_android, "remote_rescue_matches", wrong_rescue)
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="canary_order_47_rescue_sha_changed"
+    ):
+        await canary.approve(db, before.version, owner)
+    monkeypatch.setattr(after_android, "remote_rescue_matches", verify_rescue)
+    signed = await canary.approve(db, before.version, owner)
+    lease = await android_lease(db, signed.version, target)
+    for profile_hash in (None, "d" * 64):
+        stale = replace(
+            lease,
+            receipt=lease.receipt.model_copy(
+                update={"k8_profile_sha256": profile_hash}
+            ),
+        )
+        assert await dispatch.start_next(db, mapping_lease=stale) == (
+            None,
+            "canary_k8_android_profile_not_verified",
+        )
+    assert not await fetchall(
+        db, "SELECT 1 FROM executor_orders WHERE task_id=?", (ANDROID_LEAF,)
+    )
+
+
+async def test_order_47_control_full_fixture(
+    client, db, db_dsn, keys, prepared, tmp_path, spent_android, monkeypatch
+):
+    owner, previous_order, _, target = spent_android
+    flow = await build_approved_flow(
+        client, db, keys, target, owner, prepared[2], tmp_path, monkeypatch
+    )
+    lease = await android_lease(db, flow.decision.version, target)
+    flow.order_id, refusal = await dispatch.start_next(db, mapping_lease=lease)
+    assert flow.order_id is not None, refusal
+    assert flow.order_id != previous_order
+    await _verify_full_delivery(client, db, db_dsn, flow)

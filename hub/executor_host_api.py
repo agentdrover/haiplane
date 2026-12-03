@@ -262,7 +262,7 @@ async def api_canary_retry(
     request: Request,
     response: Response,
 ) -> dict:
-    """Reserve the signed linked or replacement order under the k8 apply lock."""
+    """Reserve the signed order under the k8 apply lock with its required runtime pins."""
     from hub.services import epic_plan_dispatch
 
     who = await _canary_k8_caller(request, name)

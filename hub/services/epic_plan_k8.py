@@ -409,7 +409,7 @@ async def authorize(
         control = decision.snapshot.canary_control
         if (
             control
-            and control.incident_order_id == 46
+            and control.incident_order_id in (46, 47)
             and use.action == "exec"
             and not await has_live_capture(db, host, order_id)
         ):
