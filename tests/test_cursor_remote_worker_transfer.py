@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import io
 import json
+import urllib.error
 
 import pytest
 
@@ -47,6 +48,12 @@ class FixtureOpener:
         payload = json.loads(request.data)
         action, part = payload["action"], payload.get("part")
         self.requests.append((action, part))
+        if action == "start" and self.fault == "refused":
+            raise urllib.error.HTTPError(request.full_url, 409, "refused", None, None)
+        if part == "snapshot" and self.fault == "unavailable":
+            raise urllib.error.HTTPError(
+                request.full_url, 503, "unavailable", None, None
+            )
         body = {
             "next": json.dumps({"job": JOB}).encode(),
             "input": {"job": b"job", "prompt": b"prompt", "snapshot": SNAPSHOT}.get(
@@ -66,9 +73,13 @@ class FixtureOpener:
         if action == "start" and self.fault == "invalid_ack":
             body = b"private-ack-body-canary"
             expected = len(body)
+        framing = f"Content-Length: {expected}"
+        if part == "snapshot" and self.fault in {"chunked", "chunked_incomplete"}:
+            framing = "Transfer-Encoding: chunked"
+            chunk = f"{len(body):x}\r\n".encode() + body
+            body = chunk + b"\r\n0\r\n\r\n" if self.fault == "chunked" else chunk[:-1]
         headers = (
-            f"HTTP/1.1 200 OK\r\nContent-Length: {expected}\r\n"
-            f"X-Content-SHA256: {digest}\r\n\r\n"
+            f"HTTP/1.1 200 OK\r\n{framing}\r\nX-Content-SHA256: {digest}\r\n\r\n"
         ).encode()
         stream = FixtureSocket(
             headers + body, part == "snapshot" and self.fault == "timeout_read"
@@ -84,10 +95,12 @@ class FixtureOpener:
     [
         ("timeout_read", "timeout_read", 0),
         ("incomplete", "incomplete", 0),
+        ("chunked_incomplete", "incomplete", 0),
         ("digest_mismatch", "digest_mismatch", 0),
         ("oversize", "oversize", 0),
         ("lost_ack", "incomplete", 1),
         ("invalid_ack", "invalid_ack", 1),
+        ("unavailable", "http_status", 0),
     ],
 )
 async def test_snapshot_faults_keep_start_fence(
@@ -110,6 +123,8 @@ async def test_snapshot_faults_keep_start_fence(
     phase = "action=start part=-" if expected_start else "action=input part=snapshot"
     assert phase in caplog.text
     assert f"reason={reason}" in caplog.text
+    if fault == "unavailable":
+        assert "status=503" in caplog.text
     if expected_start:
         await subject.tick()
         assert (job / "terminal").read_text() == "start_unconfirmed"
@@ -134,14 +149,27 @@ async def test_wire_failure_diagnostics_are_redacted(tmp_path, caplog, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_full_snapshot_has_one_confirmed_start(tmp_path):
+@pytest.mark.parametrize("framing", ["", "chunked"])
+async def test_full_snapshot_has_one_confirmed_start(tmp_path, framing):
     hub = worker_module.Hub(CREDENTIAL)
-    hub._opener = FixtureOpener("")
+    hub._opener = FixtureOpener(framing)
     runner = Runner()
     await worker(tmp_path, hub, runner).tick()
     assert len(runner.calls) == 1
     assert (tmp_path / JOB / "start-confirmed").is_file()
     assert hub._opener.requests.count(("start", None)) == 1
+
+
+@pytest.mark.asyncio
+async def test_refused_start_keeps_known_terminal_state(tmp_path, caplog):
+    hub = worker_module.Hub(CREDENTIAL)
+    hub._opener = FixtureOpener("refused")
+    runner = Runner()
+    await worker(tmp_path, hub, runner).tick()
+    assert (tmp_path / JOB / "terminal").read_text() == "refused"
+    assert hub._opener.requests.count(("start", None)) == 1
+    assert "cursor_review_wire" not in caplog.text
+    assert not runner.calls
 
 
 @pytest.mark.asyncio
