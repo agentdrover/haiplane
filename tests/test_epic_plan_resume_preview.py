@@ -80,6 +80,41 @@ async def test_subscription_resume_preview_records_no_effect(
 
     await epic_plan_k8.authorize(db, "k8", order_id, resume)
     assert (await client.get(path, headers=headers)).json()["status"] == "wait"
+    await epic_plan_k8.authorize(
+        db,
+        "k8",
+        order_id,
+        resume.model_copy(update={"action": "quota_rejected_before_effect"}),
+    )
+    assert (await client.get(path, headers=headers)).json()[
+        "reason"
+    ] == "quota_exhausted"
+    await epic_plan_k8.authorize(
+        db,
+        "k8",
+        order_id,
+        resume.model_copy(update={"action": "quota_recovered"}),
+    )
+    [work] = await fetchall(
+        db,
+        "SELECT id,send_count FROM epic_plan_work WHERE executor_order_id=?",
+        (order_id,),
+    )
+    [receipt] = await fetchall(
+        db,
+        "SELECT effect,thread_fingerprint,recovered_at,retry_started_at FROM epic_plan_k8_quota_receipts WHERE work_id=?",
+        (work["id"],),
+    )
+    assert receipt["recovered_at"] and receipt["retry_started_at"] is None
+    assert (await client.get(path, headers=headers)).json()["status"] == "ready"
+    [after] = await fetchall(
+        db,
+        "SELECT effect,thread_fingerprint,recovered_at,retry_started_at FROM epic_plan_k8_quota_receipts WHERE work_id=?",
+        (work["id"],),
+    )
+    assert dict(after) == dict(receipt)
+    await epic_plan_k8.authorize(db, "k8", order_id, resume)
+    assert (await client.get(path, headers=headers)).json()["status"] == "wait"
     revoked = await client.post(
         PLAN + "/terminate",
         headers=owner,
@@ -90,6 +125,7 @@ async def test_subscription_resume_preview_records_no_effect(
         },
     )
     assert revoked.status_code == 200
-    assert (await client.get(path, headers=headers)).status_code == 409
+    denied = await client.get(path, headers=headers)
+    assert denied.status_code == 409 and denied.headers["Cache-Control"] == "no-store"
     with pytest.raises(orders.HostError):
         await epic_plan_k8.authorize(db, "k8", order_id, resume)
