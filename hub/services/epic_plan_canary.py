@@ -205,7 +205,7 @@ async def _check_followup_delivery(
         return
     repair = spec.incident_order_id == control.REPAIR_ORDER
     android = spec.incident_order_id == after_android.ORDER
-    infra_task = 2509 if android else 2507 if repair else control.FOLLOWUP_DEPENDENCY
+    infra_task = 2513 if android else 2507 if repair else control.FOLLOWUP_DEPENDENCY
     project = await repo.resolve_project_for_task(db, infra_task)
     if (
         infra_task not in node.blocked_by
@@ -222,6 +222,15 @@ async def _check_followup_delivery(
             db, node, pins, 2504, "canary_pair_start_delivery_unverified"
         )
     if android:
+        # _node checks the independent baseline pin against its recorded merge.
+        baseline = await repo.resolve_project_for_task(db, 2509)
+        if (
+            2509 not in node.blocked_by
+            or 2509 not in pins
+            or baseline is None
+            or baseline["id"] != project["id"]
+        ):
+            epic_plan._refuse("canary_android_baseline_delivery_unverified")
         await _check_hub_delivery(
             db, node, pins, 2510, "canary_resume_delivery_unverified"
         )

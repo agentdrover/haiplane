@@ -49,6 +49,7 @@ from tests.test_epic_plan_end_to_end import (
 
 ANDROID_LEAF = 24703
 ANDROID_HEAD = "6" * 40
+ANDROID_BASE_INFRA = "4" * 40
 ANDROID_INFRA = "7" * 40
 ANDROID_HUB = "8" * 40
 RESCUE = "9" * 40
@@ -175,7 +176,8 @@ async def prepare_android_successor(db, old_target, mapping, monkeypatch):
     pins = [pin for pin in old_pins["dependencies"] if pin["task_id"] == 2504]
     await repo.add_task_dependency(db, ANDROID_LEAF, 2504)
     for task, pid, remote, base, head in (
-        (2509, infra["id"], "agentdrover/home-infra", "main", ANDROID_INFRA),
+        (2509, infra["id"], "agentdrover/home-infra", "main", ANDROID_BASE_INFRA),
+        (2513, infra["id"], "agentdrover/home-infra", "main", ANDROID_INFRA),
         (2510, hub["id"], "agentdrover/haiplane", "develop", ANDROID_HUB),
     ):
         await db.execute(
@@ -241,6 +243,101 @@ async def android_lease(db, version, target):
         "k8_profile_sha256": READINESS["k8_profile_sha256"],
     }
     return replace(lease, receipt=lease.receipt.model_copy(update=pins))
+
+
+async def test_order_47_control_requires_exact_repaired_k8_delivery(
+    db, spent_android, monkeypatch
+):
+    owner, _, _, target = spent_android
+    ready = await canary.read(db, owner)
+    assert not ready.dispatch_blocker
+
+    stale = {
+        **target,
+        "control": {**target["control"], "k8_release_sha": ANDROID_BASE_INFRA},
+    }
+    with monkeypatch.context() as override:
+        override.setenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET", json.dumps(stale))
+        with pytest.raises(
+            epic_plan.PlanRefusal, match="canary_followup_delivery_unverified"
+        ):
+            await canary.approve(db, ready.version, owner)
+
+    infra = await repo.get_project_by_slug(db, "home-infra")
+    for missing, merge in ((2509, ANDROID_BASE_INFRA), (2513, ANDROID_INFRA)):
+        await db.execute("DELETE FROM pipeline_merges WHERE task_id=?", (missing,))
+        await db.commit()
+        with pytest.raises(
+            epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+        ):
+            await canary.read(db, owner)
+        await repo.record_pipeline_merge(
+            db,
+            task_id=missing,
+            project_id=infra["id"],
+            pr_number=missing,
+            merge_sha=merge,
+        )
+        await db.commit()
+        assert not (await canary.read(db, owner)).dispatch_blocker
+
+    await repo.remove_task_dependency(db, ANDROID_LEAF, 2509)
+    await db.commit()
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="canary_android_baseline_delivery_unverified"
+    ):
+        await canary.read(db, owner)
+    await repo.add_task_dependency(db, ANDROID_LEAF, 2509)
+    await db.commit()
+    await repo.remove_task_dependency(db, ANDROID_LEAF, 2513)
+    await db.commit()
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="canary_followup_delivery_unverified"
+    ):
+        await canary.read(db, owner)
+    await repo.add_task_dependency(db, ANDROID_LEAF, 2513)
+    await db.commit()
+
+    pins_env = "HAIPLANE_EPIC_PLAN_CANARY_DELIVERY_PINS"
+    pins = json.loads(canary.config.env_get("EPIC_PLAN_CANARY_DELIVERY_PINS", ""))
+    with monkeypatch.context() as override:
+        incomplete = {
+            **pins,
+            "dependencies": [
+                pin for pin in pins["dependencies"] if pin["task_id"] != 2509
+            ],
+        }
+        override.setenv(pins_env, json.dumps(incomplete))
+        with pytest.raises(
+            epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+        ):
+            await canary.read(db, owner)
+
+    hub = await repo.get_project_by_slug(db, "default")
+    actual_project = repo.resolve_project_for_task
+
+    async def project_with_moved_baseline(connection, task_id):
+        return hub if task_id == 2509 else await actual_project(connection, task_id)
+
+    with monkeypatch.context() as override:
+        signed_pins = canary._configured_delivery_pins(ANDROID_LEAF)
+        override.setattr(repo, "resolve_project_for_task", project_with_moved_baseline)
+        with pytest.raises(
+            epic_plan.PlanRefusal, match="canary_android_baseline_delivery_unverified"
+        ):
+            await canary._check_followup_delivery(
+                db, canary.configured_target(), ready.snapshot.nodes[0], signed_pins
+            )
+
+    await repo.update_project(db, infra["id"], repo="example/foreign")
+    await db.commit()
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="plan_dependency_delivery_unverified"
+    ):
+        await canary.read(db, owner)
+    assert not await fetchall(
+        db, "SELECT id FROM executor_orders WHERE task_id=?", (ANDROID_LEAF,)
+    )
 
 
 async def test_order_47_control_is_single_use(db, db_dsn, spent_android):
