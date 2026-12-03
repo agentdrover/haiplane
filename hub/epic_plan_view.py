@@ -115,12 +115,20 @@ class CanaryAndroidReadiness(BaseModel):
     k8_profile_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class CanaryReportedRescueReadiness(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    history_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    hub_submission_preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    stand_receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class CanaryControl(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     project_mapping: CanaryProjectMapping
     k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
-    incident_order_id: Literal[45, 46, 47] | None = Field(
+    incident_order_id: Literal[45, 46, 47, 48] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     hub_pair_start_sha256: str | None = Field(
@@ -129,12 +137,21 @@ class CanaryControl(BaseModel):
     android_readiness: CanaryAndroidReadiness | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    reported_rescue_readiness: CanaryReportedRescueReadiness | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def require_scoped_android_readiness(self):
-        if (self.incident_order_id == 47) != (self.android_readiness is not None):
+        if (self.incident_order_id in (47, 48)) != (self.android_readiness is not None):
             raise ValueError(
-                "Android readiness is required only for the control after order 47"
+                "Android readiness is required only for controls after orders 47 and 48"
+            )
+        if (self.incident_order_id == 48) != (
+            self.reported_rescue_readiness is not None
+        ):
+            raise ValueError(
+                "Reported rescue readiness is required only after order 48"
             )
         return self
 
