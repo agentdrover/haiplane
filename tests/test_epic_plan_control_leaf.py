@@ -4,35 +4,18 @@ from unittest.mock import AsyncMock
 from fastapi import HTTPException
 import pytest
 
-from hub import repository as repo
+from hub.models import TaskReviewVerdict
 from hub.services import epic_plan, epic_plan_canary, lifecycle
 from tests.test_epic_plan_approval import PLAN, _approved
 from tests.test_epic_plan_approval import pilot as pilot
-
-
-@pytest.fixture
-async def control_leaf(db, pilot):
-    infrastructure_id = await repo.create_project(
-        db, slug="home-infra", name="Infrastructure"
-    )
-    default = await repo.get_project_by_slug(db, "default")
-    await db.executemany(
-        "INSERT INTO tasks(id,parent_id,task_type,status,project_id,title) "
-        "VALUES (?,?,'task',?,?,?)",
-        [
-            (2465, None, "completed", infrastructure_id, "Executor route"),
-            (2471, None, "completed", default["id"], "Control order"),
-            (2472, None, "completed", default["id"], "Control review"),
-            (2468, 2376, "open", None, "Separate control leaf"),
-        ],
-    )
-    for dependency in (2465, 2471, 2472):
-        await repo.add_task_dependency(db, 2468, dependency)
-    await db.commit()
+from tests.test_epic_plan_dispatch import _put_submission
+from tests.test_epic_plan_historical_control import (
+    historical_control as historical_control,
+)
 
 
 async def test_product_plan_omits_only_the_control_leaf(
-    client, db, pilot, control_leaf
+    client, db, pilot, historical_control
 ):
     _, actors = pilot
     _, owner = actors["plan-owner"]
@@ -49,7 +32,6 @@ async def test_product_plan_omits_only_the_control_leaf(
     }
 
     await db.execute("UPDATE tasks SET title='Updated control leaf' WHERE id=2468")
-    await repo.remove_task_dependency(db, 2468, 2471)
     await db.commit()
     current = await client.get(PLAN, headers=owner)
     assert current.status_code == 200, current.text
@@ -59,12 +41,12 @@ async def test_product_plan_omits_only_the_control_leaf(
 @pytest.mark.parametrize(
     ("statement", "reason"),
     [
-        ("UPDATE tasks SET parent_id=2374 WHERE id=2468", "plan_scope_changed"),
-        ("UPDATE tasks SET task_type='feature' WHERE id=2468", "plan_scope_changed"),
+        ("UPDATE tasks SET parent_id=2374 WHERE id=2468", "plan_cross_project"),
+        ("UPDATE tasks SET task_type='feature' WHERE id=2468", "plan_cross_project"),
         (
             "INSERT INTO tasks(id,parent_id,task_type,title) "
             "VALUES (2489,2468,'subtask','Outside the control leaf')",
-            "plan_scope_changed",
+            "plan_cross_project",
         ),
         (
             "UPDATE tasks SET project_id=(SELECT id FROM projects WHERE slug='default') "
@@ -84,7 +66,7 @@ async def test_product_plan_omits_only_the_control_leaf(
     ],
 )
 async def test_product_plan_keeps_foreign_or_changed_scope_closed(
-    client, db, pilot, control_leaf, statement, reason
+    client, db, pilot, historical_control, statement, reason
 ):
     _, actors = pilot
     _, owner = actors["plan-owner"]
@@ -125,3 +107,29 @@ async def test_verdict_checks_the_owner_of_the_tasks_plan(
         await verdict(2377, canary_owner)
     assert wrong_product_actor.value.status_code == 403
     assert active.await_count == 2
+
+
+async def test_missing_control_approval_stays_closed_with_signed_product_plan(
+    client, db, pilot, historical_control, monkeypatch
+):
+    _, actors = pilot
+    product_owner, _ = actors["plan-owner"]
+    await _approved(client, pilot)
+    monkeypatch.setattr(
+        epic_plan_canary, "configured_target", lambda: SimpleNamespace(task_id=2468)
+    )
+    task = await _put_submission(db, 2468, 1, "1" * 40)
+    state = lifecycle.VerdictContext(
+        db=db,
+        task_id=2468,
+        task=dict(task),
+        body=TaskReviewVerdict(verdict="approved", agent="test"),
+        human_caller=True,
+        principal_id=product_owner,
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await lifecycle._vstep_pilot_approval(state)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail == {"reason": "canary_not_approved", "task_id": 2468}
