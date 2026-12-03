@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from hub import repository as repo
 from hub.db import connect, fetchall
 from hub.epic_plan_view import CanaryControl
+from hub.integrations.forge.github import GitHubForge
 from hub.services import admin, epic_plan, executor_orders
 from hub.services import epic_plan_after_47 as after_android
 from hub.services import epic_plan_canary as canary
@@ -167,6 +168,7 @@ async def prepare_android_successor(db, old_target, mapping, monkeypatch):
     mapping = {**mapping, "base_branch": "main"}
     infra = await repo.get_project_by_slug(db, "home-infra")
     hub = await repo.get_project_by_slug(db, "default")
+    await repo.update_project(db, infra["id"], workspace_path="/fixture/home-infra")
     await db.execute(
         """INSERT INTO tasks(id,parent_id,task_type,status,project_id,title,dor_passed)
            VALUES (?,?,'task','open',?,'Android control',1)""",
@@ -220,6 +222,13 @@ async def prepare_android_successor(db, old_target, mapping, monkeypatch):
         assert not connection.in_transaction
         return None
 
+    async def verified_history(adapter, branch, sha, *, repo, gh_repo):
+        assert (branch, sha) == (ANDROID_INFRA, ANDROID_BASE_INFRA)
+        assert repo == "/fixture/home-infra"
+        assert gh_repo == "agentdrover/home-infra"
+        return True
+
+    monkeypatch.setattr(GitHubForge, "branch_contains", verified_history)
     monkeypatch.setattr(dispatch, "_starting_sha", origin)
     monkeypatch.setattr(after_android, "remote_rescue_refusal", verified_rescue)
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CANARY_TARGET", json.dumps(target))
@@ -496,6 +505,40 @@ async def test_order_47_reports_unread_or_missing_rescue_ref(
     assert await dispatch.start_next(db, mapping_lease=lease) == (None, reason)
     assert not await fetchall(
         db, "SELECT 1 FROM executor_orders WHERE task_id=?", (ANDROID_LEAF,)
+    )
+
+
+@pytest.mark.parametrize(
+    ("contains", "reason"),
+    [
+        (False, "canary_android_history_not_linear"),
+        (None, "canary_android_history_unverified"),
+    ],
+)
+async def test_order_47_checks_immutable_k8_history_at_each_gate(
+    db, spent_android, monkeypatch, contains, reason
+):
+    owner, _, _, target = spent_android
+    verified_history = GitHubForge.branch_contains
+
+    async def compare(*args, **kwargs):
+        assert not db.in_transaction
+        await verified_history(*args, **kwargs)
+        return contains
+
+    monkeypatch.setattr(GitHubForge, "branch_contains", compare)
+    draft = await canary.read(db, owner)
+    assert draft.dispatch_blocker == reason
+    with pytest.raises(epic_plan.PlanRefusal, match=reason):
+        await canary.approve(db, draft.version, owner)
+
+    monkeypatch.setattr(GitHubForge, "branch_contains", verified_history)
+    signed = await canary.approve(db, draft.version, owner)
+    lease = await android_lease(db, signed.version, target)
+    monkeypatch.setattr(GitHubForge, "branch_contains", compare)
+    assert await dispatch.start_next(db, mapping_lease=lease) == (None, reason)
+    assert not await fetchall(
+        db, "SELECT id FROM executor_orders WHERE task_id=?", (ANDROID_LEAF,)
     )
 
 
