@@ -177,7 +177,8 @@ async def _start(request: Request, path: Path, terms: str, op: _Start) -> Respon
     )
     if not published:
         log.warning("Cursor review start not published after approval: %s", op.job)
-    return _checked(published)
+        return _checked(False)
+    return _checked(await cursor.confirm_published_remote_send(db, authority))
 
 
 @router.post(config.CURSOR_REVIEW_WORKER_PATH, include_in_schema=False)

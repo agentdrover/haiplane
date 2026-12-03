@@ -295,6 +295,8 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
     monkeypatch.setattr(config, "CSRF_MODE", "require")
     authorize = AsyncMock(side_effect=[False, True])
     monkeypatch.setattr(cursor, "authorize_remote_send", authorize)
+    published = AsyncMock(return_value=True)
+    monkeypatch.setattr(cursor, "confirm_published_remote_send", published)
     job = submit(tmp_path, authority=b"fixture bound authority")
     holder = {"job": job, "nonce": FIRST}
 
@@ -335,6 +337,8 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
     assert (await call("start", **holder)).status_code == 409
     assert (await call("start", **holder)).status_code == 200
     assert authorize.await_args.args[1] == b"fixture bound authority"
+    published.assert_awaited_once()
+    assert published.await_args.args[1] == b"fixture bound authority"
     assert (await call("start", **holder)).status_code == 409
     assert authorize.await_count == 2
     assert (await call("state", **holder)).status_code == 200
