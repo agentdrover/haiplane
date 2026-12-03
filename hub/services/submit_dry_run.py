@@ -41,13 +41,14 @@ from hub.services.result_kind import is_state
 
 #: Шаги этого пути, чья причина «не здесь» — запись или публикация.
 SKIPPED_STEPS = frozenset({"delivery_pr"})
+CI_BEFORE_SUBMIT_STEP = "ci_before_submit"
 
 #: Шаги, которые сами читают режим из политики проекта и в режиме off ничего не
 #: проверяют. Конвейер видит их как «always», поэтому режим спрашивается здесь.
 _PROJECT_MODES = {
     "submission_contract": policy.submission_contract_of,
     "bug_red_test": policy.bug_red_test_of,
-    "ci_before_submit": policy.ci_before_submit_of,
+    CI_BEFORE_SUBMIT_STEP: policy.ci_before_submit_of,
 }
 
 
@@ -205,6 +206,10 @@ async def dry_run_submit(
     else:
         await _run(state, lifecycle.SUBMIT_STEPS_AFTER_SAME_SHA_CHECK, passed)
         await epic_plan_submission.prepare_ci(state)
+        # A bound order verifies the current final CI attempt even when the
+        # project's optional CI check is disabled. k8 consumes this step name.
+        if state.signed_ci_attempt and CI_BEFORE_SUBMIT_STEP not in passed:
+            passed.append(CI_BEFORE_SUBMIT_STEP)
     generation = int(task.get("submission_generation") or 0)
     return SubmitDryRunView(
         same_sha_noop=state.same_sha_noop,
