@@ -21,6 +21,7 @@ from hub.epic_plan_view import (
     PlanTerminate,
     PlanView,
 )
+from hub.integrations import git_ops
 from hub.models import ACTIVE_STATUSES, QUEUED_STATUSES
 from hub.services import policy_change, project_policy
 from hub.services.delivery_state import with_cached_delivery
@@ -32,6 +33,29 @@ PROJECT: Literal["receipt-split-calculator"] = "receipt-split-calculator"
 GROUPS = frozenset({2374, 2375, 2376})
 LEAVES = frozenset({2377, 2378, 2379, 2380})
 INCLUDED = GROUPS | LEAVES | {EPIC_ID}
+HISTORICAL_CONTROL = 2468
+_HISTORICAL_BLOCKERS = {
+    # These are the recorded GitHub merges of home-infra #260 and Hub #1456/#1459.
+    2465: (
+        "home-infra",
+        "agentdrover/home-infra",
+        "main",
+        "7064a164b3b36cfa2ed46493fd1cf0e1c26d0433",  # pragma: allowlist secret
+    ),
+    2471: (
+        "default",
+        "agentdrover/haiplane",
+        "develop",
+        "12230803da45ef8a5d87eb8edd12d044dd29cfa9",  # pragma: allowlist secret
+    ),
+    2472: (
+        "default",
+        "agentdrover/haiplane",
+        "develop",
+        "acd6697f53c78722b39d05e950183df612d68dc7",  # pragma: allowlist secret
+    ),
+}
+_HISTORICAL_CONTROL_EXCEPTION = "separate_historical_control_2468"
 TERMS = PlanTerms(
     billing_mode="included_only",
     quota_action="wait_for_reset",
@@ -290,6 +314,67 @@ def _allowed_actions(
     return actions
 
 
+async def _check_historical_control(
+    db: aiosqlite.Connection, rows: list[aiosqlite.Row], project_id: int
+) -> bool:
+    """Keep the original canary history out of the signed product graph."""
+    control = await repo.get_task(db, HISTORICAL_CONTROL)
+    if control is None:
+        return False
+    from hub.services import epic_plan_canary
+
+    active_target = epic_plan_canary.configured_target()
+    if (
+        control["parent_id"] != 2376
+        or control["task_type"] != "task"
+        or HISTORICAL_CONTROL in INCLUDED
+        or (active_target is not None and active_target.task_id == HISTORICAL_CONTROL)
+        or not any(row["id"] == HISTORICAL_CONTROL for row in rows)
+        or any(row["parent_id"] == HISTORICAL_CONTROL for row in rows)
+    ):
+        _refuse("plan_cross_project")
+    await _check_project(db, HISTORICAL_CONTROL, project_id)
+    edges = await repo.list_task_dependencies(db, HISTORICAL_CONTROL)
+    blockers = edges["blocked_by"]
+    if (
+        edges["unblocks"]
+        or {b["task_id"] for b in blockers} != _HISTORICAL_BLOCKERS.keys()
+        or any(b["status"] != "completed" or not b["delivered"] for b in blockers)
+    ):
+        _refuse("plan_cross_project")
+    for task_id, route in _HISTORICAL_BLOCKERS.items():
+        await _check_historical_blocker_route(db, task_id, *route)
+    return True
+
+
+async def _check_historical_blocker_route(
+    db: aiosqlite.Connection,
+    task_id: int,
+    slug: str,
+    origin: str,
+    base: str,
+    merge_sha: str,
+) -> None:
+    project = await repo.resolve_bound_project(db, task_id)
+    if (
+        project is None
+        or project["archived"]
+        or project["status"] != "active"
+        or project["slug"] != slug
+        or project_policy.forge_of(project) != "github"
+        or project_policy.base_branch_of(project) != base
+        or not project["repo"]
+        or not git_ops.origin_matches_project(
+            "https://github.com/" + origin, project["repo"], "github"
+        )
+    ):
+        _refuse("plan_cross_project")
+    if merge_sha != await repo.merge_sha_for_task(
+        db, task_id, project_id=int(project["id"])
+    ):
+        _refuse("plan_cross_project")
+
+
 async def snapshot(db: aiosqlite.Connection, epic_id: int) -> PlanSnapshot:
     if epic_id != EPIC_ID:
         _refuse("pilot_not_found", 404)
@@ -311,6 +396,10 @@ async def snapshot(db: aiosqlite.Connection, epic_id: int) -> PlanSnapshot:
     rows = await fetchall(db, _TREE_QUERY, (epic_id,))
     if not rows:
         _refuse("pilot_not_found", 404)
+    exceptions = EXCEPTIONS
+    if await _check_historical_control(db, rows, int(project["id"])):
+        rows = [row for row in rows if row["id"] != HISTORICAL_CONTROL]
+        exceptions = [*exceptions, _HISTORICAL_CONTROL_EXCEPTION]
     leaf_ceiling, wip_limit = _project_caps(project)
     dispatch = _dispatch_authority()
     return PlanSnapshot(
@@ -325,7 +414,7 @@ async def snapshot(db: aiosqlite.Connection, epic_id: int) -> PlanSnapshot:
         terms=TERMS,
         allowed_actions=_allowed_actions(project, dispatch),
         dispatch_authority=dispatch,
-        exceptions=EXCEPTIONS,
+        exceptions=exceptions,
         nodes=[await _node(db, row, int(project["id"])) for row in rows],
     )
 
