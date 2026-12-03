@@ -345,6 +345,8 @@ async def _reviewer_still_independent(
 
 
 def _review_retry_limit(decision: PlanDecision) -> int:
+    if decision.snapshot.canary_successor or decision.snapshot.canary_control:
+        return 0
     if (
         decision.snapshot.epic_id == epic_plan_canary.APPROVAL_TASK
         and subscription.is_subscription_decision(decision)

@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from hub.models import AcceptanceCriterion
 
@@ -79,6 +79,66 @@ class CanaryRetry(BaseModel):
     )
 
 
+class CanaryPredecessorOrder(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    order_id: int = Field(gt=0)
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CanaryReplacement(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    previous_task_id: int = Field(gt=0)
+    previous_starting_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    previous_orders: tuple[CanaryPredecessorOrder, CanaryPredecessorOrder]
+    project_mapping: CanaryProjectMapping
+    k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+class CanarySuccessor(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    previous_task_id: int = Field(gt=0)
+    previous_starting_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    previous_order: CanaryPredecessorOrder
+    previous_rescue_branch: str = Field(pattern=r"^task-[0-9]+/rescue-[0-9]{14}$")
+    project_mapping: CanaryProjectMapping
+    k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+class CanaryAndroidReadiness(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    hub_resume_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    k8_launcher_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    k8_profile_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CanaryControl(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    project_mapping: CanaryProjectMapping
+    k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    incident_order_id: Literal[45, 46, 47] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    hub_pair_start_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
+    android_readiness: CanaryAndroidReadiness | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def require_scoped_android_readiness(self):
+        if (self.incident_order_id == 47) != (self.android_readiness is not None):
+            raise ValueError(
+                "Android readiness is required only for the control after order 47"
+            )
+        return self
+
+
 class PlanSnapshot(BaseModel):
     schema_version: Literal["1", "2", "3"] = "1"
     epic_id: int
@@ -93,6 +153,15 @@ class PlanSnapshot(BaseModel):
     exceptions: list[str]
     dispatch_authority: PlanDispatchAuthority | None = None
     canary_retry: CanaryRetry | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    canary_replacement: CanaryReplacement | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    canary_successor: CanarySuccessor | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    canary_control: CanaryControl | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     nodes: list[PlanNode]
@@ -119,6 +188,15 @@ class CanaryTarget(BaseModel):
     branch: str = Field(pattern=r"^task-[0-9]+/[a-z0-9][a-z0-9-]{0,80}$")
     starting_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     hub_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    replacement: CanaryReplacement | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    successor: CanarySuccessor | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    control: CanaryControl | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class PlanView(BaseModel):

@@ -21,6 +21,17 @@ class MappingReceipt(BaseModel):
     plan_version: str = Field(pattern=r"^[0-9a-f]{64}$")
     mapping: CanaryProjectMapping
     held_until: int = Field(gt=0, le=2**53 - 1)
+    k8_release_sha: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{40}$",
+        exclude_if=lambda value: value is None,
+    )
+    k8_launcher_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
+    k8_profile_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
 
 
 @dataclass(frozen=True)

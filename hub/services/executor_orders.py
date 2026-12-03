@@ -477,9 +477,12 @@ async def close_order(
         "WHERE id = ? AND outcome = 'running'",
         (run_outcome, f"заказ хосту закрыт: {reason}", int(order["executor_run_id"])),
     )
+    if order.get("signed_subscription"):
+        from hub.services.epic_plan_submission_receipt import close_sessions
+
+        await close_sessions(db, int(order["id"]))
     if reason == CLOSE_SUBMITTED:
-        # #1783: принятая сдача слота снимает захват её прогона в этой же
-        # транзакции — сессии отозваны, слот закрыт, статус review не тронут.
+        # #1783: освобождение захвата не меняет статус review.
         from hub.services import run_claim
 
         await run_claim.release_after_run_closed(
@@ -933,8 +936,8 @@ async def _issue(
     cursor = await db.execute(
         "INSERT INTO executor_orders (host, task_id, generation, executor_run_id, "
         "pair_code_id, code_ciphertext, order_text, expires_at, code_hash, "
-        "run_seconds, statement_generation, project_slug) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "run_seconds, statement_generation, project_slug, signed_subscription) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             host["name"],
             task_id,
@@ -951,6 +954,7 @@ async def _issue(
             int(task.get("statement_generation") or 0),
             # #2122: проект запуска фиксируется при выпуске и не пересчитывается.
             str(project["slug"]),
+            int(pilot_start is not None),
         ),
     )
     order_id = int(cursor.lastrowid or 0)

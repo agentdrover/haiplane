@@ -2822,24 +2822,20 @@ async def api_submit_for_review(
     dry_run: bool = False,
     identity=Depends(current_identity),
 ):
-    """Submit the current work of a pair task for client-driven review (#307).
+    """Submit pair work or state evidence using the authenticated principal.
 
-    Canonical REST operation behind hub_submit_for_review and the
-    ``oc-hub submit-review`` CLI: running pair task → status=review with a
-    bumped submission generation.
-
-    State tasks (#1647) are submitted with ``evidence`` — one record per AC —
-    and their author is the authenticated principal: ``agent`` in the body is
-    only a signature.
-
-    ``?dry_run=1`` (#1975) runs the same checks in the same order and answers
-    with the same refusal, but writes nothing: the 200 body is
-    ``SubmitDryRunView``. A success does not promise the real submission's.
+    Dry-run uses the same checks and returns SubmitDryRunView without a write.
     """
     if dry_run:
-        return await dry_run_submit(_db(request), task_id, body)
+        return await dry_run_submit(
+            _db(request), task_id, body, submission_identity=identity
+        )
     return await services.submit_for_review(
-        _db(request), task_id, body, principal_id=identity.principal_id
+        _db(request),
+        task_id,
+        body,
+        principal_id=identity.principal_id,
+        submission_identity=identity,
     )
 
 

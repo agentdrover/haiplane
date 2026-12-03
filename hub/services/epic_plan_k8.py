@@ -21,7 +21,7 @@ from hub.services import (
 )
 from hub.services.epic_plan_authority import SpendingGrant, WorkBinding
 
-Phase = Literal["before_redeem", "before_exec"]
+Phase = Literal["before_redeem", "before_exec", "before_resume"]
 _HASH = r"^[0-9a-f]{64}$"
 
 
@@ -109,12 +109,13 @@ async def _work(db: aiosqlite.Connection, order_id: int) -> Any:
 
 
 def _context(work: Any, snapshot: PlanSnapshot | None = None) -> Context:
-    retry = snapshot.canary_retry if snapshot else None
     return Context(
         order_id=work["executor_order_id"],
         binding=spend.binding_of(work),
         authority_ref=work["authority_ref"],
-        project_mapping=retry.project_mapping if retry else None,
+        project_mapping=epic_plan_canary.project_mapping(snapshot)
+        if snapshot
+        else None,
     )
 
 
@@ -126,13 +127,12 @@ async def delivery_fields(
         return {}
     if not subscription_v2:
         return None
-    snapshot = None
-    if work["attempt"] == 2:
-        decision = await epic_plan._decision_row(
-            db, epic_plan_canary.APPROVAL_TASK, work["plan_version"]
-        )
-        if decision is not None:
-            snapshot = PlanSnapshot.model_validate_json(decision["snapshot"])
+    decision = await epic_plan._decision_row(
+        db, epic_plan_canary.APPROVAL_TASK, work["plan_version"]
+    )
+    snapshot = (
+        PlanSnapshot.model_validate_json(decision["snapshot"]) if decision else None
+    )
     return {
         "quota_required": True,
         "quota_context": _context(work, snapshot).model_dump(),
@@ -160,7 +160,7 @@ async def _current_grant(db, host, order_id):
         or order["generation"] != context.binding.generation
     ):
         raise _refused(409, "pilot_subscription_binding_changed")
-    return work, order, grant, context
+    return work, order, grant, context, current
 
 
 def _reply(
@@ -191,7 +191,11 @@ def _reply(
 async def check_phase(
     db: aiosqlite.Connection, host: str, order_id: int, phase: Phase
 ) -> dict:
-    work, order, grant, context = await _current_grant(db, host, order_id)
+    work, order, grant, context, decision = await _current_grant(db, host, order_id)
+    if phase == "before_resume" and _resume_forbidden(decision.snapshot):
+        return _reply(
+            context, grant, phase, ready=False, reason="subscription_resume_forbidden"
+        )
     if await quota.waiting(db, grant.binding):
         return _reply(context, grant, phase, ready=False, reason="quota_exhausted")
     if phase == "before_exec" and await _awaiting_effect_reconciliation(db, work["id"]):
@@ -202,10 +206,45 @@ async def check_phase(
             ready=False,
             reason="subscription_effect_needs_reconciliation",
         )
+    if phase == "before_resume" and order["state"] == orders.STATE_REDEEMED:
+        ready = await _resume_available(db, work["id"])
+        return _reply(
+            context,
+            grant,
+            phase,
+            ready=ready,
+            reason="" if ready else "subscription_resume_not_ready",
+        )
     states = (
         orders._UNREDEEMED if phase == "before_redeem" else (orders.STATE_REDEEMED,)
     )
     return _reply(context, grant, phase, ready=order["state"] in states)
+
+
+def _resume_forbidden(snapshot: PlanSnapshot) -> bool:
+    return bool(snapshot.canary_control or snapshot.canary_successor)
+
+
+async def _resume_available(db: aiosqlite.Connection, work_id: int) -> bool:
+    return bool(
+        await fetchall(
+            db,
+            """SELECT 1 FROM epic_plan_k8_effects completed
+               LEFT JOIN epic_plan_k8_effects resumed
+                 ON resumed.work_id=completed.work_id AND resumed.action='resume'
+               WHERE completed.work_id=? AND completed.action='completed'
+                 AND completed.thread_fingerprint IS NOT NULL AND (
+                   resumed.work_id IS NULL OR EXISTS (
+                     SELECT 1 FROM epic_plan_k8_quota_receipts receipt
+                     WHERE receipt.work_id=completed.work_id AND receipt.effect='resume'
+                       AND receipt.thread_fingerprint=completed.thread_fingerprint
+                       AND receipt.may_retry=1 AND receipt.recovered_at IS NOT NULL
+                       AND receipt.retry_started_at IS NULL
+                   )
+                 ) LIMIT 1""",
+            (work_id,),
+        )
+    )
 
 
 async def _awaiting_effect_reconciliation(db, work_id: int) -> bool:
@@ -224,7 +263,9 @@ async def _awaiting_effect_reconciliation(db, work_id: int) -> bool:
     )
 
 
-async def _quota_receipt(db, work_id: int, use: Use, previous: dict) -> dict:
+async def _quota_receipt(
+    db, work_id: int, use: Use, previous: dict, *, allow_retry: bool
+) -> dict:
     thread = use.thread_fingerprint
     effect = "exec" if thread is None else "resume"
     rows = await fetchall(
@@ -252,7 +293,12 @@ async def _quota_receipt(db, work_id: int, use: Use, previous: dict) -> dict:
     await db.execute(
         """INSERT INTO epic_plan_k8_quota_receipts
            (work_id,effect,thread_fingerprint,may_retry) VALUES (?,?,?,?)""",
-        (work_id, effect, thread, use.action == "quota_rejected_before_effect"),
+        (
+            work_id,
+            effect,
+            thread,
+            allow_retry and use.action == "quota_rejected_before_effect",
+        ),
     )
     await quota.record_wait(db, use.context.binding)
     return {"status": "recorded"}
@@ -273,7 +319,9 @@ async def _retry_effect(db, work_id: int, use: Use) -> bool:
         return change.rowcount == 1
 
 
-async def _record_effect(db, work_id: int, use: Use) -> dict | None:
+async def _record_effect(
+    db, work_id: int, use: Use, *, allow_retry: bool
+) -> dict | None:
     observed = await fetchall(
         db,
         "SELECT action,thread_fingerprint FROM epic_plan_k8_effects WHERE work_id=?",
@@ -286,7 +334,7 @@ async def _record_effect(db, work_id: int, use: Use) -> dict | None:
         "quota_rejected_before_effect",
         "quota_recovered",
     ):
-        return await _quota_receipt(db, work_id, use, previous)
+        return await _quota_receipt(db, work_id, use, previous, allow_retry=allow_retry)
     if use.action == "exec":
         allowed = thread is None and not ({"completed", "resume"} & previous.keys())
     elif use.action == "completed":
@@ -303,7 +351,7 @@ async def _record_effect(db, work_id: int, use: Use) -> dict | None:
     else:
         allowed = thread is not None and previous.get("completed") == thread
     if allowed and use.action in ("exec", "resume") and use.action in previous:
-        if await _retry_effect(db, work_id, use):
+        if allow_retry and await _retry_effect(db, work_id, use):
             return None
         allowed = False
     if not allowed or use.action in previous:
@@ -315,11 +363,42 @@ async def _record_effect(db, work_id: int, use: Use) -> dict | None:
     return {"status": "recorded"} if use.action == "completed" else None
 
 
+async def has_live_capture(db: aiosqlite.Connection, host: str, order_id: int) -> bool:
+    """Prove that the running task belongs to the exact redeemed slot session."""
+    return bool(
+        await fetchall(
+            db,
+            """SELECT 1 FROM executor_orders o
+               JOIN epic_plan_work w ON w.executor_order_id=o.id
+               JOIN tasks t ON t.id=o.task_id
+               JOIN executor_runs r ON r.id=o.executor_run_id
+               JOIN chat_pair_sessions s ON s.id=o.session_id
+               JOIN agent_sessions a ON a.session_id=t.claim_session_id
+               WHERE o.id=? AND o.host=? AND o.state='redeemed'
+                 AND o.signed_subscription=1
+                 AND w.phase='executor' AND w.task_id=t.id AND w.generation=o.generation
+                 AND t.status='running' AND t.executor_run_id=r.id
+                 AND r.task_id=t.id AND r.submission_generation=o.generation
+                 AND r.slot=o.host AND r.outcome='running' AND r.finished_at IS NULL
+                 AND r.cost_wait_since IS NULL
+                 AND t.implementer_principal_id=w.actor_principal_id
+                 AND coalesce(t.claim_nonce,'') <> '' AND t.claim_nonce=s.claimed_session
+                 AND s.executor_run_id=r.id AND s.code_id=o.pair_code_id
+                 AND s.bound_task_id=t.id AND s.bound_generation=o.generation
+                 AND s.kind='implementer' AND s.channel='slot' AND s.slot=o.host
+                 AND s.acting_principal_id=w.actor_principal_id
+                 AND s.revoked_at IS NULL AND datetime(s.expires_at)>datetime('now')
+                 AND a.principal_id=w.actor_principal_id AND a.current_task_id=t.id""",
+            (order_id, host),
+        )
+    )
+
+
 async def authorize(
     db: aiosqlite.Connection, host: str, order_id: int, use: Use
 ) -> dict:
     async with write_transaction(db):
-        work, order, grant, context = await _current_grant(db, host, order_id)
+        work, order, grant, context, decision = await _current_grant(db, host, order_id)
         if (
             order["state"] != orders.STATE_REDEEMED
             or use.context != context
@@ -327,7 +406,20 @@ async def authorize(
             or use.terms_fingerprint != grant.subscription_terms_fingerprint
         ):
             raise _refused(409, "subscription_effect_binding_changed")
+        control = decision.snapshot.canary_control
+        if (
+            control
+            and control.incident_order_id in (46, 47)
+            and use.action == "exec"
+            and not await has_live_capture(db, host, order_id)
+        ):
+            raise _refused(409, "subscription_capture_not_verified")
+        single_turn = bool(decision.snapshot.canary_control)
+        if use.action == "resume" and _resume_forbidden(decision.snapshot):
+            raise _refused(409, "subscription_effect_not_available")
         if use.action in ("exec", "resume") and await quota.waiting(db, grant.binding):
             raise _refused(409, quota.WAITING)
-        recorded = await _record_effect(db, work["id"], use)
+        recorded = await _record_effect(
+            db, work["id"], use, allow_retry=not single_turn
+        )
         return recorded or _reply(context, grant, "before_exec", ready=True)
