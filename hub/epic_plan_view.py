@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from hub.models import AcceptanceCriterion
 
@@ -107,17 +107,36 @@ class CanarySuccessor(BaseModel):
     k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
+class CanaryAndroidReadiness(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    hub_resume_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    k8_launcher_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    k8_profile_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class CanaryControl(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     project_mapping: CanaryProjectMapping
     k8_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
-    incident_order_id: Literal[45, 46] | None = Field(
+    incident_order_id: Literal[45, 46, 47] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     hub_pair_start_sha256: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
+    android_readiness: CanaryAndroidReadiness | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def require_scoped_android_readiness(self):
+        if (self.incident_order_id == 47) != (self.android_readiness is not None):
+            raise ValueError(
+                "Android readiness is required only for the control after order 47"
+            )
+        return self
 
 
 class PlanSnapshot(BaseModel):
