@@ -16,10 +16,12 @@ import os
 import re
 import secrets
 import signal
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -46,6 +48,10 @@ class HubUnavailable(Exception):
     """Transport failure or an unverifiable response."""
 
 
+class WireFailure(HubUnavailable):
+    """A failed request already recorded with bounded diagnostics."""
+
+
 class JobRefused(Exception):
     """Hub positively refused the requested operation."""
 
@@ -53,6 +59,45 @@ class JobRefused(Exception):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: Any) -> None:
         return None
+
+
+def _transport_reason(error: BaseException) -> str:
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, TimeoutError):
+        return "timeout"
+    if isinstance(reason, ssl.SSLError):
+        return "tls"
+    if isinstance(reason, ConnectionError):
+        return "connection"
+    return "transport"
+
+
+class _WireTrace:
+    def __init__(self, action: str, payload: dict[str, Any]):
+        self.action = action
+        part = payload.get("part")
+        self.part = part if isinstance(part, str) and part in PARTS else "-"
+        job = payload.get("job")
+        self.job = job if isinstance(job, str) and JOB.fullmatch(job) else "-"
+        self.started = time.monotonic()
+        self.status: int | None = None
+        self.expected: int | None = None
+        self.received: int | None = None
+
+    def failure(self, reason: str) -> WireFailure:
+        LOG.warning(
+            "cursor_review_wire action=%s part=%s job=%s reason=%s "
+            "status=%s expected_bytes=%s received_bytes=%s elapsed_ms=%d",
+            self.action,
+            self.part,
+            self.job,
+            reason,
+            self.status,
+            self.expected,
+            self.received,
+            int((time.monotonic() - self.started) * 1000),
+        )
+        return WireFailure(reason)
 
 
 class Hub:
@@ -64,7 +109,8 @@ class Hub:
 
     def _request(
         self, action: str, payload: dict[str, Any], limit: int
-    ) -> tuple[bytes, str]:
+    ) -> tuple[bytes, str, _WireTrace]:
+        trace = _WireTrace(action, payload)
         request = urllib.request.Request(
             ENDPOINT,
             data=json.dumps({"action": action, **payload}, ensure_ascii=False).encode(),
@@ -76,38 +122,65 @@ class Hub:
         )
         try:
             with self._opener.open(request, timeout=REMOTE_TIMEOUT) as response:
+                trace.status = response.status
+                trace.expected = response.length
                 if response.status != 200:
-                    raise HubUnavailable
+                    raise trace.failure("http_status")
                 result = response.read(limit + 1)
                 digest = response.headers.get("X-Content-SHA256", "")
+                trace.received = len(result)
         except urllib.error.HTTPError as exc:
             with exc:
+                trace.status = exc.code
                 if exc.code == 409:
                     raise JobRefused from None
-            raise HubUnavailable from None
-        except (OSError, http.client.HTTPException):
-            raise HubUnavailable from None
+            raise trace.failure("http_status") from None
+        except http.client.IncompleteRead as exc:
+            trace.received = len(exc.partial)
+            raise trace.failure("incomplete") from None
+        except (OSError, http.client.HTTPException) as exc:
+            reason = _transport_reason(exc)
+            if reason == "timeout":
+                reason = "timeout_open" if trace.status is None else "timeout_read"
+            raise trace.failure(reason) from None
         if len(result) > limit:
-            raise HubUnavailable
-        return result, digest
+            raise trace.failure("oversize")
+        # A capped HTTPResponse.read can return a short body without raising.
+        if trace.expected is not None and trace.received != trace.expected:
+            raise trace.failure("incomplete")
+        return result, digest, trace
 
     def call(self, action: str, **payload: Any) -> dict[str, Any]:
-        raw, _ = self._request(action, payload, 4096)
+        raw, _, trace = self._request(action, payload, 4096)
         try:
             result = json.loads(raw)
         except (ValueError, UnicodeError):
-            raise HubUnavailable from None
+            raise trace.failure("invalid_ack") from None
         if not isinstance(result, dict):
-            raise HubUnavailable
+            raise trace.failure("invalid_ack")
         if action != "next" and result != {"ok": True}:
-            raise HubUnavailable
+            raise trace.failure("invalid_ack")
         return result
 
     def input(self, *, part: str, **identity: str) -> bytes:
-        raw, digest = self._request("input", {"part": part, **identity}, PARTS[part][1])
+        raw, digest, trace = self._request(
+            "input", {"part": part, **identity}, PARTS[part][1]
+        )
         if hashlib.sha256(raw).hexdigest() != digest:
-            raise HubUnavailable
+            raise trace.failure("digest_mismatch")
         return raw
+
+
+def _write_preparation(job: Path, name: str, data: bytes) -> None:
+    try:
+        _durable_write(job / name, data)
+    except OSError:
+        LOG.warning(
+            "cursor_review_wire action=local_write part=%s job=%s reason=local_io",
+            name,
+            job.name,
+        )
+        raise
 
 
 def _durable_write(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -180,14 +253,14 @@ class Worker:
     def _prepare(self, job: Path, identity: dict[str, str]) -> None:
         self.hub.call("claim", **identity)
         for part, (name, _limit) in PARTS.items():
-            _durable_write(job / name, self.hub.input(part=part, **identity))
+            _write_preparation(job, name, self.hub.input(part=part, **identity))
         try:
             self._deadline(job)
         except self.runner.JobRejected:
             raise JobRefused from None
-        _durable_write(job / "start-requested", b"")
+        _write_preparation(job, "start-requested", b"")
         self.hub.call("start", **identity)
-        _durable_write(job / "start-confirmed", b"")
+        _write_preparation(job, "start-confirmed", b"")
 
     async def _monitor(self, job: Path, identity: dict[str, str]) -> None:
         while True:
@@ -331,6 +404,8 @@ async def _serve(worker: Worker) -> None:
     while True:
         try:
             await worker.tick()
+        except WireFailure:
+            pass
         except (HubUnavailable, JobRefused):
             LOG.warning("Hub review transport is temporarily unavailable")
         await asyncio.sleep(HEARTBEAT_INTERVAL)
