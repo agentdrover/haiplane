@@ -310,6 +310,9 @@ async def run_review(
             spool=run.route.spool,
             subscription=local_reviewer.SubscriptionJob(
                 terms_fingerprint=run.route.profile.evidence().terms_fingerprint,
+                dispatch_id=dispatch_id,
+                sha=run.permit.grant.binding.sha,
+                generation=run.permit.grant.binding.generation,
                 start_before=int(
                     min(run.permit.grant.expires_at.timestamp(), time.time() + 120)
                 ),
