@@ -189,10 +189,12 @@ def test_public_snapshot_http_failure_never_follows_location(monkeypatch, status
     [
         b"not-gzip",
         gzip.compress(
-            _tar([(f"{ROOT}/../elsewhere", b"unsafe")], kind=tarfile.PAX_FORMAT)
+            _tar([(f"{ROOT}/../elsewhere", b"unsafe")], kind=tarfile.PAX_FORMAT),
+            mtime=0,
         ),
-        gzip.compress(_tar([("other-repo/path", b"wrong root")])),
+        gzip.compress(_tar([("other-repo/path", b"wrong root")]), mtime=0),
     ],
+    ids=("bad-gzip", "parent-traversal", "wrong-root"),
 )
 def test_public_snapshot_archive_policy(monkeypatch, raw):
     _fake_codeload(monkeypatch, raw=raw)
@@ -348,8 +350,12 @@ async def test_negotiated_bad_digest_never_writes_start(tmp_path, monkeypatch):
 
     monkeypatch.setattr(wire, "_public_snapshot", wrong)
     runner = Runner()
-    with pytest.raises(wire.HubUnavailable):
-        await worker(tmp_path, hub, runner).tick()
+    subject = worker(tmp_path, hub, runner)
+    await subject.tick()
+    assert (tmp_path / JOB / "terminal").read_text() == "refused"
+    hub.public_snapshot = False
+    with pytest.raises(RuntimeError, match="Hub republished a review job identifier"):
+        await subject.tick()
     assert "start" not in hub._opener.actions
     assert not (tmp_path / JOB / "start-requested").exists()
     assert not runner.calls

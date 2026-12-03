@@ -86,7 +86,7 @@ async def public_snapshot_commit(
                 raise PublicSnapshotRefused
             return binding.sha
         decision = await epic_plan.active_decision(db, task_id=binding.task_id)
-    except epic_plan.PlanRefusal:
+    except (epic_plan.PlanRefusal, ValidationError):
         raise PublicSnapshotRefused from None
     grant = subscription.grant(decision, binding)
     work = await gates._one(

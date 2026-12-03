@@ -265,7 +265,14 @@ class Hub:
                     if not accept_public:
                         raise HubUnavailable
                     limit = min(limit, 4096)
-                result = response.read(limit + 1)
+                    try:
+                        result = response.read(limit + 1)
+                    except (OSError, http.client.HTTPException):
+                        raise JobRefused from None
+                    if len(result) > limit:
+                        raise JobRefused
+                else:
+                    result = response.read(limit + 1)
                 digest = response.headers.get("X-Content-SHA256", "")
         except urllib.error.HTTPError as exc:
             with exc:
@@ -299,12 +306,16 @@ class Hub:
             PARTS[part][1],
             accept_public=part == "snapshot" and self.public_snapshot,
         )
-        if hashlib.sha256(raw).hexdigest() != digest:
-            raise HubUnavailable
+        valid_digest = hashlib.sha256(raw).hexdigest() == digest
         if media == PUBLIC_SNAPSHOT_MEDIA_TYPE:
-            if start_before is None:
-                raise HubUnavailable
-            return _public_snapshot(raw, start_before)
+            if not valid_digest or start_before is None:
+                raise JobRefused
+            try:
+                return _public_snapshot(raw, start_before)
+            except HubUnavailable:
+                raise JobRefused from None
+        if not valid_digest:
+            raise HubUnavailable
         return raw
 
 
