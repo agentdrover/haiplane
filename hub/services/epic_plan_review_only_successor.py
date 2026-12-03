@@ -386,7 +386,9 @@ async def dispatch(
         )
         if order is None or db.in_transaction:
             raise epic_plan.PlanRefusal("review_only_snapshot_unavailable")
-    except epic_plan.PlanRefusal:
+    except epic_plan.PlanRefusal as exc:
+        if exc.reason != "review_only_pre_send_unproven" or db.in_transaction:
+            raise
         current = await _owned_signature(db, task_id, version, identity)
         if current["dispatch_id"] is None:
             raise

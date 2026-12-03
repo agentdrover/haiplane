@@ -292,7 +292,9 @@ async def dispatch(
         )
         if order is None or db.in_transaction:
             raise epic_plan.PlanRefusal("review_only_snapshot_unavailable")
-    except epic_plan.PlanRefusal:
+    except epic_plan.PlanRefusal as exc:
+        if exc.reason != "review_only_pre_send_unproven" or db.in_transaction:
+            raise
         # Another request may have linked its order during the preflight.
         current = await _require_approval(db, task_id, version)
         _check_owner(current, owner)
