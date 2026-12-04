@@ -438,10 +438,13 @@ async def run_review(
                 "маршрут подписочного ревью изменился или недоступен"
             )
             return None
-        fresh_prompt = await prompt_at_slot(prompt)
-        if fresh_prompt == prompt:
-            local_reviewer._REFUSAL.set("не удалось обновить код доставки отчёта")
-            return None
+        # A successor publishes the exact report code bound to its reservation.
+        fresh_prompt = prompt
+        if not isinstance(run.permit.grant.binding, ReviewOnlySuccessorBinding):
+            fresh_prompt = await prompt_at_slot(prompt)
+            if fresh_prompt == prompt:
+                local_reviewer._REFUSAL.set("не удалось обновить код доставки отчёта")
+                return None
         if configured_route() != run.route:
             local_reviewer._REFUSAL.set(
                 "маршрут подписочного ревью изменился или недоступен"

@@ -3,6 +3,7 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
@@ -13,6 +14,7 @@ from hub.epic_plan_view import ReviewOnlyPreSendEvidence
 from hub.services import epic_plan_canary as canary
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_review_only_successor as recovery
+from hub.services import review_dispatch
 from tests.test_auto_verdict import _CLEAN_REVIEW
 from tests.test_epic_plan_review_only import (
     _action,
@@ -189,6 +191,7 @@ async def exercise_second_successor(client, db, case, monkeypatch):
     assert (
         reservation.grant.binding.attempt == 4 and reservation.grant.ceiling_cents == 0
     )
+    await assert_worker_publishes_reserved_code(db, case, monkeypatch)
     start, prompt = await _worker_job(client, case, 1613, public_commit=case.flow.tip)
     starts = await asyncio.gather(start(), start())
     assert sorted(result.status_code for result in starts) == [200, 409]
@@ -217,6 +220,78 @@ async def exercise_second_successor(client, db, case, monkeypatch):
     assert [await fetchall(db, query) for query in history_queries] == history
     case.flow.codex.assert_awaited_once()
     case.flow.grok.assert_not_called()
+
+
+async def assert_worker_publishes_reserved_code(db, case, monkeypatch):
+    args = case.worker.await_args
+    _, dispatch_id, task_id, generation, prompt, code, principal_id, snapshot = (
+        args.args
+    )
+    run = args.kwargs["subscription_run"]
+    runner = AsyncMock(return_value=None)
+    monkeypatch.setattr(cursor.local_reviewer, "_run_via_runner", runner)
+
+    async def prompt_at_slot(ready):
+        return await review_dispatch._prompt_at_slot(
+            "",
+            db,
+            prompt=ready,
+            code=code,
+            task_id=task_id,
+            generation=generation,
+            principal_id=principal_id,
+            dispatch_id=dispatch_id,
+        )
+
+    await cursor.run_review(
+        run,
+        prompt,
+        snapshot=snapshot,
+        prompt_at_slot=prompt_at_slot,
+        db_path="",
+        live_db=db,
+        dispatch_id=dispatch_id,
+    )
+    runner.assert_awaited_once()
+    kept_reserved_code = code in runner.await_args.args[0]
+    assert kept_reserved_code, "worker replaced the reserved report code"
+    [stored] = await fetchall(
+        db,
+        "SELECT id,dispatch_id FROM chat_pair_codes WHERE id=?",
+        (run.permit.code_id,),
+    )
+    assert tuple(stored) == (run.permit.code_id, dispatch_id)
+
+
+async def test_second_successor_keeps_signature_usable_when_dispatch_repository_changes(
+    client, db, successor_case, monkeypatch
+):
+    case = successor_case
+    _, path, expiry = await prepare_closed_successor(client, db, case, monkeypatch)
+    candidate = await client.get(path, headers=case.owner, params=expiry)
+    assert candidate.status_code == 200, candidate.text
+    version = {"version": candidate.json()["version"]}
+    signed = await client.post(
+        path + "/approve", headers=case.owner, json={**version, **expiry}
+    )
+    assert signed.status_code == 200, signed.text
+    project = await repo.resolve_project_for_task(db, case.flow.task_id)
+    await repo.update_project(db, project["id"], repo="someone/another-repo")
+    await db.commit()
+    refused = await client.post(path + "/dispatch", headers=case.owner, json=version)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["reason"] == "review_only_public_project_changed"
+    [still_pending] = await fetchall(
+        db, "SELECT dispatch_id,work_id FROM epic_plan_review_only_recoveries"
+    )
+    assert tuple(still_pending) == (None, None)
+    assert case.worker.await_count == 3
+    await repo.update_project(db, project["id"], repo=cursor.PUBLIC_SNAPSHOT_REPOSITORY)
+    await db.commit()
+    issued = await client.post(path + "/dispatch", headers=case.owner, json=version)
+    assert issued.status_code == 200 and issued.json()["dispatch_id"] == 1613, (
+        issued.text
+    )
 
 
 @pytest.mark.parametrize(
@@ -266,7 +341,18 @@ async def test_second_successor_refuses_changed_evidence(
     assert case.worker.await_count == 3
 
 
-@pytest.mark.parametrize("drift", ["late_send", "flag_disabled", "project_read_error"])
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "late_send",
+        "flag_disabled",
+        "project_read_error",
+        "descriptor_drift",
+        "revoked",
+        "expired_code",
+        "lost_spool",
+    ],
+)
 async def test_second_successor_rechecks_at_start(
     client, db, successor_case, monkeypatch, drift
 ):
@@ -284,6 +370,27 @@ async def test_second_successor_rechecks_at_start(
     dispatched = await client.post(path + "/dispatch", headers=case.owner, json=version)
     assert dispatched.status_code == 200, dispatched.text
     dispatch_id = dispatched.json()["dispatch_id"]
+    if drift == "descriptor_drift":
+        check_grant = recovery._checked_grant
+
+        async def change_after_grant(connection, *args):
+            permit = await check_grant(connection, *args)
+            project = await repo.resolve_project_for_task(connection, case.flow.task_id)
+            await repo.update_project(connection, project["id"], forge="gitverse")
+            await connection.commit()
+            return permit
+
+        with monkeypatch.context() as patch:
+            patch.setattr(recovery, "_checked_grant", change_after_grant)
+            start, _ = await _worker_job(
+                client,
+                case,
+                dispatch_id,
+                public_commit=case.flow.tip,
+                snapshot_status=409,
+            )
+        assert (await start()).status_code == 409
+        return
     start, _ = await _worker_job(client, case, dispatch_id, public_commit=case.flow.tip)
     if drift == "late_send":
         await db.execute(
@@ -295,6 +402,24 @@ async def test_second_successor_rechecks_at_start(
     elif drift == "flag_disabled":
         monkeypatch.delenv("HAIPLANE_EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT")
         assert (await start()).status_code == 409
+    elif drift == "revoked":
+        revoked = await client.post(path + "/revoke", headers=case.owner, json=version)
+        assert revoked.status_code == 200 and revoked.json()["revoked_at"]
+        assert (await start()).status_code == 409
+    elif drift == "expired_code":
+        await db.execute(
+            "UPDATE chat_pair_codes SET expires_at='2000-01-01' WHERE dispatch_id=?",
+            (dispatch_id,),
+        )
+        await db.commit()
+        assert (await start()).status_code == 409
+    elif drift == "lost_spool":
+        with monkeypatch.context() as patch:
+            patch.setattr(cursor.remote, "start", lambda *_args: False)
+            assert (await start()).status_code == 409
+        assert (await start()).status_code == 409
+        refused = await client.post(path + "/revoke", headers=case.owner, json=version)
+        assert refused.status_code == 409, refused.text
     else:
 
         async def fail_read(*_args):
@@ -317,7 +442,9 @@ async def test_second_successor_rechecks_at_start(
         db,
         "SELECT started_at, published_at, revoked_at FROM epic_plan_review_only_recoveries",
     )
-    assert tuple(effect) == (None, None, None)
+    assert bool(effect["started_at"]) == (drift == "lost_spool")
+    assert bool(effect["revoked_at"]) == (drift == "revoked")
+    assert effect["published_at"] is None
     case.flow.grok.assert_not_called()
 
 

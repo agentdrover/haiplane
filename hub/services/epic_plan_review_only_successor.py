@@ -343,6 +343,10 @@ async def _current(
     )
     if proof.runtime.hub_release_sha != context.snapshot.hub_release_sha:
         raise epic_plan.PlanRefusal("review_only_successor_runtime_unverified")
+    if is_recovery and not await _matches_public_project(
+        db, task_id, context.snapshot.project
+    ):
+        raise epic_plan.PlanRefusal("review_only_public_project_changed")
     candidate = ReviewOnlySuccessorSnapshot(
         submission=context.snapshot,
         predecessor_version=predecessor.version,
@@ -611,14 +615,25 @@ async def _linked_work(
              FROM epic_plan_review_only_successor_history s
              JOIN epic_plan_work w ON w.id=s.work_id AND w.review_dispatch_id=s.dispatch_id
              JOIN review_dispatches r ON r.id=s.dispatch_id
+             JOIN chat_pair_codes c ON c.id=w.reviewer_code_id AND c.dispatch_id=r.id
             WHERE s.work_id=? AND s.dispatch_id=? AND s.revoked_at IS NULL
               AND s.published_at IS NULL
               AND r.status='active' AND r.channel='local' AND r.model=w.model
               AND r.task_id=w.task_id AND r.submission_generation=w.generation
               AND r.reviewer_principal_id=w.principal_id
-              AND r.replaces_dispatch_id=s.predecessor_dispatch_id""",
+              AND r.replaces_dispatch_id=s.predecessor_dispatch_id
+              AND c.kind='reviewer' AND c.principal_id=w.principal_id
+              AND c.bound_task_id=w.task_id AND c.bound_generation=w.generation
+              AND c.redeemed_at IS NULL AND c.expires_at > datetime('now')""",
         (work_id, dispatch_id),
     )
+
+
+async def _matches_public_project(
+    db: aiosqlite.Connection, task_id: int, slug: str
+) -> bool:
+    project = await repo.resolve_project_for_task(db, task_id)
+    return project is not None and cursor._is_public_project(project, slug)
 
 
 async def _checked_grant(
@@ -634,8 +649,7 @@ async def _checked_grant(
         signed.submission.expires_at,
         successor_dispatch_id=dispatch_id,
     )
-    project = await repo.resolve_project_for_task(db, binding.task_id)
-    if project is None or not cursor._is_public_project(project, binding.project):
+    if not await _matches_public_project(db, binding.task_id, binding.project):
         raise epic_plan.PlanRefusal("review_only_public_project_changed")
     permit = grant(current)
     if (
@@ -681,7 +695,10 @@ async def allows_public_snapshot(
     binding: ReviewOnlySuccessorBinding,
 ) -> bool:
     """Check the same signed reservation before sending its source descriptor."""
-    return await _unsent_work(db, work_id, dispatch_id, binding) is not None
+    work = await _unsent_work(db, work_id, dispatch_id, binding)
+    return work is not None and await _matches_public_project(
+        db, binding.task_id, binding.project
+    )
 
 
 async def begin_send(

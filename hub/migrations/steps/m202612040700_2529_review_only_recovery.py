@@ -22,6 +22,9 @@ MIGRATIONS = [
             CHECK(published_at IS NULL OR started_at IS NOT NULL)
         )""",
     ),
+    # The service checks work and dispatch rows in the signature transaction.
+    # Older replayable migrations rebuild work, so the trigger only reads the
+    # stable predecessor signature table.
     (
         "review_only_recovery_predecessor_2529",
         """CREATE TRIGGER IF NOT EXISTS review_only_recovery_predecessor
@@ -30,18 +33,11 @@ MIGRATIONS = [
              OR NEW.published_at IS NOT NULL OR NEW.dispatch_id IS NOT NULL
              OR NEW.work_id IS NOT NULL OR NOT EXISTS (
                SELECT 1 FROM epic_plan_review_only_successors s
-               JOIN review_dispatches r ON r.id=s.dispatch_id
-               JOIN epic_plan_work w ON w.id=s.work_id AND w.review_dispatch_id=r.id
                 WHERE s.version=NEW.predecessor_version
                   AND s.dispatch_id=NEW.predecessor_dispatch_id
                   AND s.owner_principal_id=NEW.owner_principal_id
                   AND NULLIF(s.revoked_at, '') IS NOT NULL AND s.started_at IS NULL
-                  AND s.published_at IS NULL AND w.review_send_started_at IS NULL
-                  AND r.status='failed' AND w.attempt=3 AND w.ceiling_cents=0
-                  AND NOT EXISTS (
-                    SELECT 1 FROM machine_reviews m
-                    WHERE m.task_id=r.task_id AND m.submission_generation=r.submission_generation
-                  )
+                  AND s.published_at IS NULL
            ) OR EXISTS (
                SELECT 1 FROM epic_plan_review_only_recoveries s
                 WHERE s.version=NEW.version OR s.predecessor_version=NEW.predecessor_version
