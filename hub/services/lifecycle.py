@@ -4500,7 +4500,7 @@ async def _require_pilot_verdict_actor(state: VerdictContext) -> None:
 
     if state.human_caller:
         try:
-            decision = await epic_plan.active_decision(state.db)
+            decision = await epic_plan.active_decision(state.db, task_id=state.task_id)
         except epic_plan.PlanRefusal:
             return  # The plan gate returns the more specific blocking cause.
         if state.principal_id == decision.approved_principal_id:
