@@ -1,6 +1,9 @@
 import asyncio
+import time
 from argparse import ArgumentParser
 from datetime import UTC, datetime, timedelta, timezone
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,12 +13,14 @@ from pydantic import ValidationError
 
 from hub import config
 from hub import db as database
+from hub import repository as repo
 from hub.cli_epic_plan import add_parser
 from hub.epic_plan_view import (
     ReviewOnlyPreSendEvidence,
     ReviewOnlySnapshot,
     ReviewOnlySuccessorSnapshot,
 )
+from hub.integrations import local_reviewer as local
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_review_only_successor as recovery
 from hub.services import epic_plan_spend as spend
@@ -24,6 +29,8 @@ from hub.services.epic_plan_authority import (
     SpendingGrant,
     WorkBinding,
 )
+from tests import test_cursor_remote_worker_public_snapshot as public_wire
+from tests.epic_plan_review_successor_wire_support import run_worker_code
 
 
 @pytest.fixture
@@ -433,9 +440,21 @@ async def test_successor_signature_replays_one_immutable_record(
         await sign()
 
 
-@pytest.mark.parametrize("revoke_first", [False, True])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "complete",
+        "revoked",
+        "revoke-during-snapshot-grant",
+        "late-predecessor-evidence",
+        "lost-spool-publication",
+        "worker-complete",
+        "worker-lost-ack",
+        "worker-corrupt",
+    ],
+)
 async def test_successor_start_is_exclusive_and_checks_exact_link(
-    db, db_dsn, snapshot, monkeypatch, revoke_first
+    client, db, db_dsn, snapshot, monkeypatch, tmp_path, mode
 ):
     expires = datetime.now(UTC) + timedelta(hours=1)
     snapshot = snapshot.model_copy(
@@ -444,6 +463,15 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
         }
     )
     snapshot = await _seed_closed_predecessor(db, snapshot)
+    project = await repo.create_project(
+        db, slug="receipt-split-calculator", name="Synthetic calculator"
+    )
+    await repo.update_project(db, project, repo="agentdrover/receipt-split-calculator")
+    await db.execute(
+        """UPDATE tasks SET status='review',submission_generation=1,submission_sha=?,project_id=?
+            WHERE id=2518""",
+        (snapshot.submission.sha, project),
+    )
     monkeypatch.setattr(recovery, "PREDECESSOR_VERSION", snapshot.predecessor_version)
     monkeypatch.setattr(
         recovery, "PREDECESSOR_RECEIPT_SHA256", snapshot.predecessor_receipt_sha256
@@ -577,20 +605,134 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
         disabled.delenv("HAIPLANE_EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT")
         assert not await recovery.begin_send(db, work_id, 1607, permit.binding)
 
-    async def start():
-        conn = await database.connect(db_dsn)
-        try:
-            return await cursor.authorize_remote_send(conn, request)
-        finally:
-            await conn.close()
+    secret = "e" * 64
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_WORKER_KEY", secret)
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", str(tmp_path))
+    terms = snapshot.submission.terms_fingerprint
+    account = snapshot.submission.account_fingerprint
+    profile = SimpleNamespace(
+        account_fingerprint=account,
+        evidence=lambda: SimpleNamespace(terms_fingerprint=terms),
+    )
+    monkeypatch.setattr(
+        cursor.subscription,
+        "configured_profiles",
+        lambda: SimpleNamespace(review=profile),
+    )
+    monkeypatch.setattr(public_wire, "COMMIT", snapshot.submission.sha)
+    monkeypatch.setattr(
+        public_wire, "ROOT", f"receipt-split-calculator-{snapshot.submission.sha}"
+    )
+    _, archive = public_wire._descriptor()
+    job = Path(
+        local._submit_job_unless_draining(
+            str(tmp_path),
+            "Synthetic review",
+            60,
+            archive,
+            subscription=local.SubscriptionJob(
+                terms, int(time.time()) + 90, authority=request
+            ),
+        )
+    ).name
+    headers = {"Authorization": f"Bearer {secret}"}
+    holder = {"job": job, "nonce": "1" * 32}
 
-    if revoke_first:
+    async def call(action, *, accept=None, **fields):
+        extra_headers = {"Accept": accept} if accept else {}
+        return await client.post(
+            config.CURSOR_REVIEW_WORKER_PATH,
+            headers={**headers, **extra_headers},
+            json={"action": action, **holder, **fields},
+        )
+
+    if mode.startswith("worker-"):
+        await run_worker_code(
+            client,
+            db,
+            tmp_path,
+            monkeypatch,
+            account,
+            terms,
+            secret,
+            job,
+            archive,
+            mode,
+        )
+        return
+
+    assert (await call("claim")).status_code == 200
+    assert (await call("input", part="snapshot")).status_code == 409
+    if mode == "revoke-during-snapshot-grant":
+        original = recovery._checked_grant
+
+        async def revoke_after_grant(*args, **kwargs):
+            permit = await original(*args, **kwargs)
+            await recovery.revoke(db, 2518, snapshot.version, identity)
+            return permit
+
+        with monkeypatch.context() as race:
+            race.setattr(recovery, "_checked_grant", revoke_after_grant)
+            refused = await call(
+                "input", part="snapshot", accept=cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
+            )
+        assert refused.status_code == 409, refused.text
+        assert (await call("start")).status_code == 409
+        return
+    descriptor = await call(
+        "input", part="snapshot", accept=cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
+    )
+    assert descriptor.status_code == 200, descriptor.text
+    assert descriptor.headers["content-type"] == cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
+    assert descriptor.headers["cache-control"] == "no-store"
+    assert descriptor.json() == {
+        "commit": snapshot.submission.sha,
+        "repository": "agentdrover/receipt-split-calculator",
+        "sha256": sha256(archive).hexdigest(),
+        "size": len(archive),
+    }
+
+    async def start():
+        return (await call("start")).status_code
+
+    if mode == "revoked":
         await recovery.revoke(db, 2518, snapshot.version, identity)
-        assert not await start()
+        await db.commit()
+        assert (
+            await call(
+                "input", part="snapshot", accept=cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
+            )
+        ).status_code == 409
+        assert await start() == 409
         assert not await cursor.confirm_published_remote_send(db, request)
         return
-    assert sorted(await asyncio.gather(start(), start())) == [False, True]
-    assert not await start()
+    if mode == "late-predecessor-evidence":
+        await db.execute(
+            "UPDATE epic_plan_work SET review_send_started_at=? WHERE review_dispatch_id=1606",
+            (datetime.now(UTC).isoformat(),),
+        )
+        await db.commit()
+        assert await start() == 409
+        assert not await cursor.confirm_published_remote_send(db, request)
+        current = await recovery.preview(db, 2518, None)
+        assert current.started_at is None and current.published_at is None
+        return
+    if mode == "lost-spool-publication":
+        from hub.services import epic_plan_cursor_remote as remote
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(remote, "start", lambda *_: False)
+            assert await start() == 409
+        assert await start() == 409
+        started = await database.fetchall(
+            db, "SELECT started_at,published_at FROM epic_plan_review_only_successors"
+        )
+        assert started[0]["started_at"] and started[0]["published_at"] is None
+        with pytest.raises(recovery.epic_plan.PlanRefusal, match="report_refused"):
+            await recovery.require_report_binding(db, task, report, 11, 1607)
+        return
+    assert sorted(await asyncio.gather(start(), start())) == [200, 409]
+    assert await start() == 409
     with pytest.raises(recovery.epic_plan.PlanRefusal, match="send_already_started"):
         await recovery.revoke(db, 2518, snapshot.version, identity)
     started = await database.fetchall(
@@ -601,7 +743,7 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
     )
     assert started[0]["started_at"] == started[0]["review_send_started_at"]
     assert started[0]["started_at"] is not None
-    assert started[0]["published_at"] is None
+    assert started[0]["published_at"] is not None
     wrong_request = (
         cursor.RemoteAuthority(
             work_id=work_id, dispatch_id=1606, binding=permit.binding
@@ -610,7 +752,6 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
         .encode()
     )
     assert not await cursor.confirm_published_remote_send(db, wrong_request)
-    assert await cursor.confirm_published_remote_send(db, request)
     assert not await cursor.confirm_published_remote_send(db, request)
     with pytest.raises(recovery.epic_plan.PlanRefusal, match="report_refused"):
         await recovery.require_report_binding(db, task, report, 11, 1606)

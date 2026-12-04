@@ -479,6 +479,41 @@ async def _checked_grant(
     return permit
 
 
+async def _unsent_work(
+    db: aiosqlite.Connection,
+    work_id: int,
+    dispatch_id: int,
+    binding: ReviewOnlySuccessorBinding,
+) -> aiosqlite.Row | None:
+    work = await _linked_work(db, work_id, dispatch_id)
+    if work is None or work["signed_started"] is not None:
+        return None
+    permit = await _checked_grant(db, work, dispatch_id, binding)
+    fresh = await _linked_work(db, work_id, dispatch_id)
+    if (
+        fresh is None
+        or fresh["signed_started"] is not None
+        or fresh["signed_version"] != work["signed_version"]
+        or fresh["signed_snapshot"] != work["signed_snapshot"]
+        or fresh["signed_owner"] != work["signed_owner"]
+        or not gates._matches_unsent_review(
+            fresh, permit, dispatch_id, binding_type=ReviewOnlySuccessorBinding
+        )
+    ):
+        return None
+    return fresh
+
+
+async def allows_public_snapshot(
+    db: aiosqlite.Connection,
+    work_id: int,
+    dispatch_id: int,
+    binding: ReviewOnlySuccessorBinding,
+) -> bool:
+    """Check the same signed reservation before sending its source descriptor."""
+    return await _unsent_work(db, work_id, dispatch_id, binding) is not None
+
+
 async def begin_send(
     db: aiosqlite.Connection,
     work_id: int,
@@ -490,16 +525,11 @@ async def begin_send(
         return False
     try:
         async with write_transaction(db):
-            work = await _linked_work(db, work_id, dispatch_id)
-            if work is None or work["signed_started"] is not None:
-                return False
-            permit = await _checked_grant(db, work, dispatch_id, binding)
-            if not gates._matches_unsent_review(
-                work, permit, dispatch_id, binding_type=ReviewOnlySuccessorBinding
-            ):
+            work = await _unsent_work(db, work_id, dispatch_id, binding)
+            if work is None:
                 return False
             now = epic_plan._now()
-            if permit.expires_at <= now:
+            if datetime.fromisoformat(work["grant_expires_at"]) <= now:
                 return False
             stamp = now.isoformat()
             marked = await db.execute(
