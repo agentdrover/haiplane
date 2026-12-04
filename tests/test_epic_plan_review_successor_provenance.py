@@ -9,6 +9,7 @@ from hub import repository as repo
 from hub.db import fetchall
 from hub.epic_plan_view import ReviewOnlyPreSendEvidence
 from hub.services import epic_plan_canary as canary
+from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_review_only_successor as recovery
 from tests.test_auto_verdict import _CLEAN_REVIEW
 from tests.test_epic_plan_review_only import (
@@ -228,5 +229,50 @@ async def test_successor_start_is_once_and_uncertain_outcome_stays_closed(
         "SELECT dispatch_id,reviewed_sha FROM machine_reviews WHERE task_id=2518",
     )
     assert tuple(stored) == (1607, case.flow.tip)
+    case.flow.codex.assert_awaited_once()
+    case.flow.grok.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE tasks SET submission_sha='' WHERE id=2518",
+        "UPDATE tasks SET submission_generation=2 WHERE id=2518",
+    ],
+    ids=("sha", "generation"),
+)
+async def test_successor_rechecks_submission_after_snapshot(
+    client, db, successor_case, statement
+):
+    case = successor_case
+    task = await repo.get_task(db, case.flow.task_id)
+    await repo.update_project(
+        db, task["project_id"], repo=cursor.PUBLIC_SNAPSHOT_REPOSITORY
+    )
+    await db.commit()
+    path = case.path + "/successor"
+    payload = {"expires_at": case.expires}
+    preview = await client.get(path, headers=case.owner, params=payload)
+    assert preview.status_code == 200, preview.text
+    version = preview.json()["version"]
+    signed = await client.post(
+        path + "/approve", headers=case.owner, json={**payload, "version": version}
+    )
+    assert signed.status_code == 200, signed.text
+    dispatched = await client.post(
+        path + "/dispatch", headers=case.owner, json={"version": version}
+    )
+    assert dispatched.status_code == 200, dispatched.text
+    start, _ = await _worker_job(
+        client, case, dispatched.json()["dispatch_id"], public_commit=case.flow.tip
+    )
+    await db.execute(statement)
+    await db.commit()
+    refused = await start()
+    assert refused.status_code == 409, refused.text
+    [effect] = await fetchall(
+        db, "SELECT started_at, published_at FROM epic_plan_review_only_successors"
+    )
+    assert tuple(effect) == (None, None)
     case.flow.codex.assert_awaited_once()
     case.flow.grok.assert_not_called()

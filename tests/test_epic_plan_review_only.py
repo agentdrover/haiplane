@@ -245,7 +245,9 @@ async def _action(client, case, version, action):
     )
 
 
-async def _worker_job(client, case, dispatch_id: int):
+async def _worker_job(
+    client, case, dispatch_id: int, *, public_commit: str | None = None
+):
     run = case.worker.await_args.kwargs["subscription_run"]
     prompt = case.worker.await_args.args[4]
     key = epic_plan_cursor_remote.configured_key()
@@ -269,17 +271,29 @@ async def _worker_job(client, case, dispatch_id: int):
         "nonce": "1" * 32,
     }
 
-    async def call(action, **fields):
+    async def call(action, *, accept: str | None = None, **fields):
+        headers = {"Authorization": f"Bearer {key}"}
+        if accept:
+            headers["Accept"] = accept
         return await client.post(
             config.CURSOR_REVIEW_WORKER_PATH,
             json={"action": action, **fields},
-            headers={"Authorization": f"Bearer {key}"},
+            headers=headers,
         )
 
     assert (await call("next")).json() == {"job": holder["job"]}
     assert (await call("claim", **holder)).status_code == 200
     result = await call("input", part="prompt", **holder)
     assert result.status_code == 200 and result.text == prompt
+    if public_commit is not None:
+        descriptor = await call(
+            "input",
+            part="snapshot",
+            accept=epic_plan_cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE,
+            **holder,
+        )
+        assert descriptor.status_code == 200, descriptor.text
+        assert descriptor.json()["commit"] == public_commit
 
     async def start():
         return await call("start", **holder)
