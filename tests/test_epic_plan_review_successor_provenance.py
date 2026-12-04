@@ -294,8 +294,9 @@ async def test_second_successor_keeps_signature_usable_when_dispatch_repository_
     )
 
 
+@pytest.mark.parametrize("drift", ["forge", "ci"])
 async def test_second_successor_retries_only_snapshot_input_for_the_existing_dispatch(
-    client, db, successor_case, monkeypatch
+    client, db, successor_case, monkeypatch, drift
 ):
     case = successor_case
     _, path, expiry = await prepare_closed_successor(client, db, case, monkeypatch)
@@ -309,8 +310,20 @@ async def test_second_successor_retries_only_snapshot_input_for_the_existing_dis
     issued = await client.post(path + "/dispatch", headers=case.owner, json=version)
     assert issued.status_code == 200 and issued.json()["dispatch_id"] == 1613
     project = await repo.resolve_project_for_task(db, case.flow.task_id)
-    await repo.update_project(db, project["id"], forge="gitverse")
-    await db.commit()
+
+    async def set_drift(value):
+        if drift == "forge":
+            await repo.update_project(
+                db, project["id"], forge="gitverse" if value else "github"
+            )
+        else:
+            await db.execute(
+                "UPDATE ci_report_attempts SET trust=? WHERE task_id=2518",
+                ("unverified" if value else "verified",),
+            )
+        await db.commit()
+
+    await set_drift(True)
 
     async def restore_snapshot_route():
         [still_waiting] = await fetchall(
@@ -318,8 +331,7 @@ async def test_second_successor_retries_only_snapshot_input_for_the_existing_dis
             "SELECT started_at,published_at,revoked_at FROM epic_plan_review_only_recoveries",
         )
         assert tuple(still_waiting) == (None, None, None)
-        await repo.update_project(db, project["id"], forge="github")
-        await db.commit()
+        await set_drift(False)
         reused = await client.post(path + "/dispatch", headers=case.owner, json=version)
         assert reused.status_code == 200 and reused.json()["dispatch_id"] == 1613
         assert case.worker.await_count == 4

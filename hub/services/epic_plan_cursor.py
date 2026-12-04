@@ -40,7 +40,7 @@ class PublicSnapshotRefused(Exception):
 
 
 class PublicSnapshotDeferred(Exception):
-    """The existing recovery awaits its pinned project before requesting start."""
+    """The existing recovery awaits its pinned source evidence before start."""
 
 
 def needs_public_snapshot(authority: bytes | None) -> bool:
@@ -63,7 +63,10 @@ async def _successor_snapshot_commit(
             db, request.work_id, request.dispatch_id, binding
         )
     except epic_plan.PlanRefusal as exc:
-        if binding.attempt == 4 and exc.reason == "review_only_public_project_changed":
+        if binding.attempt == 4 and exc.reason in {
+            "review_only_public_project_changed",
+            "review_only_ci_unverified",
+        }:
             raise PublicSnapshotDeferred from None
         raise PublicSnapshotRefused from None
     except ValidationError:

@@ -214,7 +214,7 @@ async def _snapshot_offer(
     try:
         commit = await cursor.public_snapshot_commit(db, authority)
     except cursor.PublicSnapshotDeferred:
-        raise _failure(503, "cursor_worker_public_snapshot_waiting_project") from None
+        raise _failure(503, "cursor_worker_public_snapshot_waiting_evidence") from None
     except cursor.PublicSnapshotRefused:
         raise _failure(409, "cursor_worker_public_snapshot_refused") from None
     if commit is None:
