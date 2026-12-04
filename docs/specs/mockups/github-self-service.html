@@ -2,111 +2,221 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
   <title>GitHub и личные проекты · Haiplane Hub</title>
   <style>
+    /* Токены из hub/static/style.css. Встроены для автономного просмотра. */
     :root {
-      color-scheme: light;
-      --canvas: #f3f5f2;
-      --paper: #fff;
-      --ink: #172923;
-      --muted: #465c53;
-      --border: #d7e2db;
-      --accent: #185b48;
-      --accent-dark: #104537;
-      --mint: #e6f4ec;
-      --nav: #14332a;
-      --nav-fg: #c9ded4;
-      --focus: #1466b9;
-      font: 16px/1.5 system-ui, sans-serif;
+      color-scheme: dark;
+      --bg: #0c0e14;
+      --surface: #171a24;
+      --surface-hover: #1e2130;
+      --surface-active: #252838;
+      --border: #252838;
+      --border-subtle: #1e2130;
+      --text: #e4e7f0;
+      --text-secondary: #a0a5b8;
+      --accent: #6c5ce7;
+      --accent-light: #a29bfe;
+      --accent-dim: rgba(108, 92, 231, 0.12);
+      --c2-red: #f0605d;
+      --c2-red-bg: rgba(240, 96, 93, 0.14);
+      --c2-red-ink: #ffb3b0;
+      --c2-amber: #f0a73a;
+      --c2-amber-bg: rgba(240, 167, 58, 0.14);
+      --c2-amber-ink: #ffd48a;
+      --c2-green-bg: rgba(63, 191, 122, 0.14);
+      --c2-green-ink: #9be3bd;
+      --sp-1: 4px;
+      --sp-2: 8px;
+      --sp-3: 12px;
+      --sp-4: 16px;
+      --sp-5: 20px;
+      --sp-6: 24px;
+      --sp-8: 32px;
+      --sidebar-w: 232px;
+      --radius: 8px;
+      --radius-lg: 12px;
+      --radius-pill: 100px;
+      --font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      --shadow-glow: 0 0 16px rgba(108, 92, 231, 0.15);
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        color-scheme: light;
+        --bg: #f4f5f8;
+        --surface: #ffffff;
+        --surface-hover: #f1f2f6;
+        --surface-active: #e6e8ef;
+        --border: #d5d9e2;
+        --border-subtle: #e6e8ee;
+        --text: #14171c;
+        --text-secondary: #4a525c;
+        --accent: #5b4bd6;
+        --accent-light: #4637b8;
+        --accent-dim: rgba(91, 75, 214, 0.10);
+        --c2-red: #c62828;
+        --c2-red-bg: #fdeceb;
+        --c2-red-ink: #8a1a1a;
+        --c2-amber: #b06a00;
+        --c2-amber-bg: #fff2d4;
+        --c2-amber-ink: #683e00;
+        --c2-green-bg: #e1f4e7;
+        --c2-green-ink: #114f28;
+        --shadow-glow: 0 0 16px rgba(91, 75, 214, 0.12);
+      }
     }
     *, *::before, *::after { box-sizing: border-box; }
-    body { margin: 0; color: var(--ink); background: var(--canvas); }
-    button, input, select { font: inherit; }
+    html { font-size: 14px; -webkit-font-smoothing: antialiased; }
+    body { margin: 0; color: var(--text); background: var(--bg); font: 1rem/1.6 var(--font); }
     button, input, select {
+      font: inherit;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg);
+      color: var(--text);
       min-height: 44px;
-      border-radius: 9px;
-      border: 1px solid #aebfb5;
-      color: var(--ink);
-      background: var(--paper);
+      min-width: 0;
     }
-    button { padding: .5rem .85rem; font-weight: 650; cursor: pointer; }
-    button:hover:not(:disabled) { background: #eaf3ed; }
-    button:disabled { cursor: default; color: #53675c; background: #e7ece8; }
-    button.primary { background: var(--accent); color: white; border-color: var(--accent); }
-    button.primary:hover:not(:disabled) { background: var(--accent-dark); }
-    button.danger { background: #9c362e; color: white; border-color: #9c362e; }
-    button.danger:hover:not(:disabled) { background: #7d2c25; }
-    a { color: inherit; }
-    :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
-    input, select { padding: .5rem .65rem; width: 100%; }
-    label { display: grid; gap: .3rem; font-weight: 650; min-width: 0; }
-    h1, h2, h3, p { margin: 0; }
-    h1 { font-size: clamp(1.9rem, 3.8vw, 3rem); line-height: 1.08; letter-spacing: -.05em; }
-    h2 { font-size: 1.28rem; line-height: 1.25; letter-spacing: -.025em; }
-    h3 { font-size: 1rem; line-height: 1.3; }
+    button {
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: var(--sp-2) var(--sp-4);
+      background: transparent; color: var(--text-secondary);
+      font-weight: 600; cursor: pointer; touch-action: manipulation;
+    }
+    button:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
+    button:disabled { cursor: default; color: var(--text-secondary); background: var(--surface-active); }
+    button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    button.primary:hover:not(:disabled) { background: var(--accent); box-shadow: var(--shadow-glow); color: #fff; }
+    button.danger { background: var(--c2-red-bg); color: var(--c2-red-ink); border-color: var(--c2-red); }
+    button.danger:hover:not(:disabled) { background: var(--surface-hover); color: var(--c2-red-ink); }
+    :focus-visible { outline: 2px solid var(--accent-light); outline-offset: 3px; }
+    a { color: var(--accent-light); }
+    input, select { padding: var(--sp-2) var(--sp-3); width: 100%; }
+    select {
+      -webkit-appearance: none; appearance: none; padding-right: var(--sp-8);
+      background-image: linear-gradient(45deg, transparent 50%, var(--text-secondary) 50%),
+        linear-gradient(135deg, var(--text-secondary) 50%, transparent 50%);
+      background-position: right 17px center, right 12px center;
+      background-size: 5px 5px; background-repeat: no-repeat;
+    }
+    label { display: grid; gap: var(--sp-1); font-weight: 600; min-width: 0; color: var(--text-secondary); }
+    h1, h2, h3, p, dl, ul, dd, form { margin: 0; }
+    h1 { font-size: 24px; font-weight: 700; line-height: 1.3; letter-spacing: -.5px; }
+    h2 { font-size: 17px; font-weight: 700; line-height: 1.35; }
+    h3 { font-size: 14px; font-weight: 600; line-height: 1.35; }
     p { max-inline-size: 70ch; }
-    dl, ul { margin: 0; }
-    dd { margin: 0; }
-    form { margin: 0; }
-    .skip { position: absolute; top: .5rem; left: .5rem; z-index: 3; background: white; padding: .5rem; transform: translateY(-160%); }
+    .skip {
+      position: absolute; top: var(--sp-2); left: var(--sp-2); z-index: 110;
+      background: var(--surface); padding: var(--sp-2); transform: translateY(-160%);
+    }
     .skip:focus { transform: none; }
-    .frame { display: grid; grid-template-columns: 252px minmax(0, 1fr); min-height: 100svh; }
-    .rail { display: flex; flex-direction: column; gap: 1.55rem; background: var(--nav); color: white; padding: 1.75rem 1.25rem; }
-    .brand { display: flex; align-items: center; gap: .63rem; font-size: 1.15rem; font-weight: 760; }
-    .mark { display: grid; place-items: center; width: 35px; height: 35px; border-radius: 10px; background: #c6edd5; color: #14332a; font-weight: 850; }
-    .rail nav { display: grid; gap: .3rem; }
-    .rail nav button { text-align: left; background: transparent; color: var(--nav-fg); border-color: transparent; font-weight: 550; }
-    .rail nav button:hover { background: #255142; color: white; }
-    .rail nav button[aria-current="page"] { color: white; border-color: #527a66; background: #255142; }
-    .rail .muted { color: var(--nav-fg); }
-    .layout { max-width: 1220px; margin-inline: auto; padding: 2rem clamp(1rem, 3.8vw, 3.4rem) 2.8rem; width: 100%; min-width: 0; }
-    .preview { margin-bottom: 2.1rem; padding: .8rem 1rem; border: 1px solid #c9dbc9; border-radius: 12px; background: #edf5e9; }
-    .preview summary { cursor: pointer; min-height: 44px; align-content: center; font-weight: 700; }
-    .preview .fields { margin: .25rem 0 .45rem; }
-    .section-heading { display: grid; gap: .65rem; margin-bottom: 1.35rem; }
-    .location { font-size: .86rem; font-weight: 700; color: var(--accent); }
-    .muted { color: var(--muted); }
-    .small { font-size: .88rem; }
-    .stack { display: grid; gap: 1rem; align-content: start; min-width: 0; }
-    .panel, .notice { border: 1px solid var(--border); border-radius: 15px; padding: clamp(1rem, 2.3vw, 1.55rem); background: var(--paper); overflow-wrap: anywhere; }
-    .notice { border-left: 4px solid var(--accent); background: var(--mint); }
-    .notice.warn { border-color: #ddbd77; border-left-color: #86560d; background: #fff6e3; }
-    .notice.error { border-color: #e0b0aa; border-left-color: #9c362e; background: #fff0ed; }
-    .notice p { margin-top: .35rem; }
-    .notice .actions { margin-top: .8rem; }
-    .grid { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); align-items: start; }
-    .fields { display: grid; gap: .8rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
-    .tag { border-radius: 6px; background: var(--mint); color: #174e3c; padding: .21rem .55rem; font-weight: 700; font-size: .81rem; max-width: 100%; width: fit-content; }
-    .tag.warn { background: #fff1d2; color: #75490c; }
-    .tag.error { background: #fae7e4; color: #8d3028; }
-    .tag.neutral { background: #edf1ee; color: #40554a; }
-    .records { padding: 0; list-style: none; margin: 0; }
-    .record { padding: .75rem 0; display: flex; flex-wrap: wrap; justify-content: space-between; gap: .45rem .8rem; align-items: center; }
-    .record + .record { border-top: 1px solid var(--border); }
+    .frame { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); min-height: 100vh; }
+    .rail {
+      display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; overflow-y: auto;
+      background: var(--surface); border-right: 1px solid var(--border); padding: var(--sp-6) 0;
+    }
+    .brand {
+      display: flex; align-items: baseline; gap: var(--sp-2);
+      padding: 0 var(--sp-6) var(--sp-8); font-size: 17px; letter-spacing: -.3px;
+    }
+    .brand strong { font-weight: 700; }
+    .brand span { color: var(--accent-light); }
+    .rail nav { display: grid; gap: var(--sp-1); padding: 0 var(--sp-2); }
+    .rail nav button {
+      justify-content: flex-start; gap: var(--sp-3); padding: var(--sp-2) var(--sp-4);
+      text-align: left; border: 0; font-size: 13px; font-weight: 500;
+    }
+    .rail nav button[aria-current="page"] { color: var(--accent-light); background: var(--accent-dim); }
+    .nav-icon { width: 20px; text-align: center; font-size: 14px; }
+    .nav-short { display: none; }
+    .layout { padding: var(--sp-6) var(--sp-8); min-width: 0; }
+    .preview {
+      display: block; width: min(100%, 560px); margin-bottom: var(--sp-4); padding: 0 var(--sp-4);
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    }
+    .preview summary { cursor: pointer; min-height: 44px; align-content: center; font-weight: 600; color: var(--accent-light); }
+    .preview[open] { padding-bottom: var(--sp-4); }
+    .preview .fields, .preview .actions { margin-bottom: var(--sp-2); }
+    .section-heading { display: grid; gap: var(--sp-1); margin-bottom: var(--sp-6); }
+    .location { font-size: 13px; color: var(--text-secondary); }
+    .muted, #intro { color: var(--text-secondary); }
+    .small { font-size: 13px; }
+    .stack { display: grid; gap: var(--sp-4); align-content: start; min-width: 0; }
+    .panel, .notice {
+      border: 1px solid var(--border); border-radius: var(--radius-lg);
+      padding: var(--sp-5); background: var(--surface); overflow-wrap: anywhere;
+    }
+    .notice { border-left: 3px solid var(--accent-light); }
+    .notice.warn { border-left-color: var(--c2-amber); }
+    .notice.error { border-left-color: var(--c2-red); }
+    .notice p { margin-top: var(--sp-1); color: var(--text-secondary); }
+    .notice .actions { margin-top: var(--sp-3); }
+    .grid { display: grid; gap: var(--sp-4); grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); align-items: start; }
+    .fields { display: grid; gap: var(--sp-3); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+    .tag {
+      display: inline-block; border-radius: var(--radius-pill); padding: 3px var(--sp-2);
+      background: var(--c2-green-bg); color: var(--c2-green-ink);
+      font-weight: 600; font-size: 12px; max-width: 100%; width: fit-content;
+    }
+    .tag.warn { background: var(--c2-amber-bg); color: var(--c2-amber-ink); }
+    .tag.error { background: var(--c2-red-bg); color: var(--c2-red-ink); }
+    .tag.neutral { background: var(--surface-hover); color: var(--text-secondary); }
+    .records { padding: 0; list-style: none; }
+    .record {
+      padding: var(--sp-3) 0; display: flex; flex-wrap: wrap; justify-content: space-between;
+      gap: var(--sp-2) var(--sp-3); align-items: center; border-top: 1px solid var(--border-subtle);
+    }
     .record:last-child { padding-bottom: 0; }
     #search-action:empty, #preview-actions:empty { display: none; }
     .record > div { min-width: 0; }
-    .identity { display: flex; align-items: center; gap: .8rem; }
-    .avatar { display: grid; place-items: center; flex: 0 0 42px; height: 42px; color: white; background: #2e6957; border-radius: 50%; font-weight: 750; }
-    dialog { border: 1px solid var(--border); border-radius: 17px; width: min(30rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem); color: var(--ink); padding: 1.3rem; overflow: auto; }
-    dialog::backdrop { background: #102b24a1; }
-    dialog h2, dialog p { margin-bottom: .75rem; }
-    dialog ul { padding-inline-start: 1.15rem; margin-bottom: 1rem; }
-    @media (max-width: 790px) {
+    .identity { display: flex; align-items: center; gap: var(--sp-3); }
+    .avatar {
+      display: grid; place-items: center; flex: 0 0 42px; height: 42px; border-radius: 50%;
+      color: var(--accent-light); background: var(--accent-dim); font-weight: 700;
+    }
+    dialog {
+      border: 1px solid var(--border); border-radius: var(--radius-lg); width: min(476px, calc(100% - 32px));
+      max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px);
+      background: var(--surface); color: var(--text); padding: var(--sp-5); overflow: auto;
+    }
+    dialog::backdrop { background: rgba(8, 10, 16, .7); }
+    dialog h2, dialog p { margin-bottom: var(--sp-3); }
+    dialog ul { padding-inline-start: var(--sp-5); margin-bottom: var(--sp-4); }
+    @media (max-width: 1100px) { .layout { padding: var(--sp-6); } }
+    @media (max-width: 768px) {
       .frame { display: block; }
-      .rail { padding: .8rem 1rem; gap: .55rem; }
-      .rail nav { display: flex; flex-wrap: wrap; gap: .2rem; }
-      .rail nav button { padding-inline: .5rem; font-size: .85rem; }
-      .layout { padding-top: 1rem; }
-      .preview { margin-bottom: 1.25rem; }
+      .rail {
+        position: fixed; inset: auto 0 0; height: auto; overflow: visible;
+        border-right: 0; border-top: 1px solid var(--border); z-index: 100;
+        padding: 0 0 env(safe-area-inset-bottom, 0px);
+        padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+      }
+      .brand, .nav-long { display: none; }
+      .rail nav { width: 100%; padding: 0; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0; }
+      .rail nav button {
+        justify-content: center; flex-direction: column; gap: 2px; min-height: 48px;
+        border-radius: 0; padding: 3px 1px; font-size: 11px; line-height: 1.2;
+      }
+      .rail nav button:focus-visible { outline-offset: -3px; }
+      .nav-short { display: inline; }
+      .nav-icon { font-size: 16px; }
+      .layout {
+        padding: var(--sp-4);
+        padding-top: max(var(--sp-4), env(safe-area-inset-top, 0px));
+        padding-left: max(var(--sp-4), env(safe-area-inset-left, 0px));
+        padding-right: max(var(--sp-4), env(safe-area-inset-right, 0px));
+        padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+      }
+      h1 { font-size: 20px; }
       .grid { grid-template-columns: minmax(0, 1fr); }
+      input, select { font-size: 16px; }
     }
     @media (max-width: 420px) {
       .fields { grid-template-columns: minmax(0, 1fr); }
-      .panel { padding: 1rem; }
+      .panel { padding: var(--sp-4); }
     }
   </style>
 </head>
@@ -114,7 +224,7 @@
   <a class="skip" href="#screen-title">К содержанию</a>
   <div class="frame">
     <aside class="rail">
-      <div class="brand"><span class="mark" aria-hidden="true">H</span> Haiplane Hub</div>
+      <div class="brand"><strong>Haiplane</strong><span>Hub</span></div>
       <nav id="navigation" aria-label="Разделы макета"></nav>
     </aside>
     <main class="layout" id="main">
@@ -133,6 +243,7 @@
         <p class="muted" id="intro"></p>
       </div>
       <div id="body" class="stack"></div>
+      <noscript><p>Для интерактивного просмотра откройте веб-ссылку на макет в браузере с JavaScript.</p></noscript>
     </main>
   </div>
   <dialog id="dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description">
@@ -176,7 +287,7 @@
         intro: 'Проверьте выбранный репозиторий, имя проекта и базовую ветку.',
         initial: 'form', states: {
           form: 'Параметры проекта', loading: 'Подготовка', error: 'Ошибка Git', conflict: 'Конфликт повторного импорта',
-          partial: 'Проект создан, готовность частичная', ready: 'Готово к работе',
+          partial: 'Проект создан, готовность частичная', ready: 'Готово к работе', reused: 'Возвращён существующий проект',
         },
       },
       members: {
@@ -200,6 +311,10 @@
         },
       },
     };
+    const navigationItems = {
+      admin: ['⚙', 'App'], account: ['✉', 'GitHub'], repos: ['◆', 'Репо'],
+      project: ['＋', 'Импорт'], members: ['★', 'Доступ'], connection: ['▶', 'Связь'],
+    };
     const repositories = [
       { name: 'atlas-lab/receipt-tools', description: 'Расчёт и проверка чеков', branches: ['main', 'develop'], allowed: true },
       { name: 'atlas-lab/team-notes', description: 'Рабочие заметки команды', branches: ['main', 'preview'], allowed: true },
@@ -218,8 +333,8 @@
     let repository = repositories[0];
     let installation = 'atlas';
     let project = { name: 'Расчёт чеков', branch: 'main' };
-    let invitation = { login: 'mira-demo', role: 'member', accepted: false };
-    let projectCreated = false;
+    let invitation = { login: 'mira-demo', role: 'member', accepted: false, checked: false };
+    const importedProjects = new Map();
     let workProfile = 'automation';
     let orgApproved = false;
     let orgChecked = 'сегодня в 10:42';
@@ -258,7 +373,7 @@
         : screens[nextScreen].initial;
       screen = nextScreen;
       state = nextState ?? initial;
-      if (screen === 'project' && ['partial', 'ready'].includes(state)) projectCreated = true;
+      if (screen !== 'account' || !['authorize', 'checking'].includes(state)) recoveryTarget = 'account';
       render();
       if (focus) $('screen-title').focus();
     }
@@ -267,7 +382,7 @@
       show(screen, nextState);
     }
 
-    function confirmAction(title, description, details, label, callback, danger = false) {
+    function confirmAction(title, description, details, label, callback, danger = false, trigger = document.activeElement) {
       $('dialog-title').textContent = title;
       $('dialog-description').textContent = description;
       $('dialog-details').replaceChildren(...details.map((text) => {
@@ -279,7 +394,7 @@
       const submit = $('dialog-confirm');
       submit.textContent = label;
       submit.className = danger ? 'danger' : 'primary';
-      dialogTrigger = document.activeElement;
+      dialogTrigger = trigger;
       dialog.returnValue = 'cancel';
       onConfirm = callback;
       dialog.showModal();
@@ -310,8 +425,12 @@
       $('screen-title').textContent = title;
       $('intro').textContent = isPrivateDenied || isInvitationView || isAgent ? '' : current.intro;
       $('intro').hidden = !$('intro').textContent;
-      $('navigation').innerHTML = Object.entries(screens).map(([key, info]) =>
-        `<button type="button" data-action="screen-${key}"${key === screen ? ' aria-current="page"' : ''}>${info.label}</button>`).join('');
+      $('navigation').innerHTML = Object.entries(screens).map(([key, info]) => {
+        const [icon, short] = navigationItems[key];
+        return `<button type="button" data-action="screen-${key}" aria-label="${info.label}"${key === screen ? ' aria-current="page"' : ''}>
+          <span class="nav-icon" aria-hidden="true">${icon}</span><span class="nav-long">${info.label}</span><span class="nav-short">${short}</span>
+        </button>`;
+      }).join('');
       $('view-screen').innerHTML = options(Object.entries(screens).map(([key, info]) => [key, info.label]), screen);
       $('view-state').innerHTML = options(Object.entries(current.states), state);
       pageBody.innerHTML = renderers[screen]();
@@ -366,15 +485,19 @@
     }
 
     function renderAccount() {
+      const returningToProject = recoveryTarget === 'connection';
+      const returnText = returningToProject
+        ? 'После подтверждения вернитесь к связи этого проекта с GitHub.'
+        : 'После подтверждения вернитесь к своему подключению в Хабе.';
       const linked = () => panel('Ваш аккаунт GitHub',
         '<div class="identity"><span class="avatar" aria-hidden="true">V</span><div><h3>violet-demo</h3><p class="small muted">Аккаунт подтверждён GitHub</p></div></div>' +
         actions(button('Выбрать репозиторий', 'screen-repos', 'primary'), button('Отключить аккаунт', 'disconnect')));
       const variants = {
         empty: () => notice('GitHub ещё не подключён', 'Хаб откроет GitHub для подтверждения вашего аккаунта, затем покажет доступные установки.',
           actions(button('Подключить GitHub', 'authorize-account', 'primary'))),
-        authorize: () => notice('Подтвердите аккаунт на GitHub', 'После подтверждения вернитесь к своему подключению в Хабе.',
-          actions(button('Разрешить доступ на GitHub', 'state-checking', 'primary'), button('Отменить', 'state-empty'))),
-        checking: () => notice('Проверяем аккаунт', 'Хаб подтверждает GitHub-личность и проверяет возврат в текущую сессию.',
+        authorize: () => notice('Подтвердите аккаунт на GitHub', returnText,
+          actions(button('Разрешить доступ на GitHub', 'state-checking', 'primary'), button('Отменить', 'cancel-authorization'))),
+        checking: () => notice('Проверяем аккаунт', 'Хаб подтверждает GitHub-личность и проверяет текущую сессию. ' + returnText,
           actions(button('Посмотреть результат проверки', 'finish-account', 'primary'))),
         ready: linked,
         reauth: () => notice('Нужно подключить аккаунт повторно', 'GitHub запросил новое подтверждение вашего аккаунта. ' + updated,
@@ -430,6 +553,7 @@
     }
 
     function renderProject() {
+      const existing = importedProjects.get(repository.name) ?? project;
       const readiness = (gitReady, allReady) => panel('Готовность к работе', records([
         ['GitHub API', 'Права приложения и делегирующего пользователя подтверждены.', tag('Готово')],
         ['Git', gitReady ? 'Рабочая копия доступна.' : 'Создание рабочей копии прервано.', tag(gitReady ? 'Готово' : 'Ошибка', gitReady ? '' : 'error')],
@@ -448,11 +572,14 @@
       const variants = {
         form,
         loading: () => notice('Готовим проект', 'Сверяем доступ и подготавливаем рабочую копию.',
-          actions(button('Посмотреть готовность проекта', 'state-partial', 'primary'))),
+          actions(button('Посмотреть готовность проекта', 'finish-import', 'primary'))),
         error: () => notice('Рабочая копия не готова', 'Git завершился с ошибкой. Повтор использует тот же запрос импорта.',
           actions(button('Повторить подготовку', 'state-loading', 'primary')), 'error') + readiness(false, false),
         conflict: () => notice('Параметры повторного импорта отличаются', 'Сверьте имя и базовую ветку исходного запроса или откройте свой существующий проект.',
-          actions(button('Сверить параметры', 'state-form', 'primary'), button('Открыть свой проект', 'screen-connection')), 'warn'),
+          actions(button('Сверить параметры', 'state-form', 'primary'), button('Открыть свой проект', 'open-existing')), 'warn'),
+        reused: () => notice('Проект уже существует',
+          `Используется ваш проект «${escapeHTML(existing.name)}», ${repository.name}, ветка ${escapeHTML(existing.branch)}.`,
+          actions(button('Открыть свой проект', 'open-existing', 'primary'))),
         partial: () => {
           const canWork = workProfile === 'git';
           return notice('Проект создан', canWork ? 'Для работы с репозиторием GitHub API и Git готовы.' : 'Для выбранного сценария нужно подключить CI и исполнителя.',
@@ -489,7 +616,9 @@
         invite: inviteForm,
         inviteError: () => notice('Не удалось отправить приглашение', 'Проверьте точное имя учётной записи и право приглашать в этот проект.',
           actions(button('Вернуться к приглашению', 'state-invite', 'primary')), 'error'),
-        pending: () => memberList([login, role + ' · действует 7 суток, доступ после принятия', tag('Ждёт ответа', 'warn')]) +
+        pending: () => memberList([login,
+          `Роль проекта: ${role}. ${invitation.checked ? `При принятии: ${roleNames[effectiveRole()]}.` : 'Эффективные права уточняются.'} Срок — 7 суток.`,
+          tag('Ждёт ответа', 'warn')]) +
           panel('Приглашение', actions(button('Проверить статус', 'check-invitation', 'primary'), button('Отозвать приглашение', 'revoke-invitation'))),
         accepted: () => memberList([login,
           effectiveRole() === invitation.role ? memberRights[effectiveRole()] : `Роль проекта: ${role}. ${memberRights[effectiveRole()]}`,
@@ -514,7 +643,7 @@
         transferForm,
         transfer: () => panel('Передача ожидает принятия', records([
           [escapeHTML(transferLogin), 'Адресат должен подтвердить своё право делегирования репозитория.', tag('Ждёт принятия', 'warn')],
-        ]) + '<p>После принятия прежний владелец теряет доступ. Незавершённые приглашения и прежние заказы отзываются.</p>' +
+        ]) + '<p>После принятия прежний владелец теряет доступ. Непринятые приглашения отзываются. Остальные участники сохраняют доступ.</p>' +
         actions(button('Отменить передачу', 'state-empty'))),
         transferRecipient: () => panel('Запрос на передачу владения', records([
           [projectTitle, 'Передаёт владелец violet-demo', tag('Личный проект')],
@@ -562,9 +691,13 @@
     }
 
     function requestDisconnect() {
+      const affected = Array.from(importedProjects, ([repo, entry]) => `«${entry.name}» · ${repo}`);
+      if (screen === 'connection' && !importedProjects.has(repository.name)) {
+        affected.push(`«${project.name}» · ${repository.name}`);
+      }
       confirmAction('Отключить аккаунт GitHub?',
         'Операции GitHub будут приостановлены для ваших проектов, использующих эту связь.',
-        [projectCreated || screen === 'connection' ? `«${project.name}» · ${repository.name}` : 'У этой связи пока нет ваших проектов.',
+        [...(affected.length ? affected : ['У этой связи пока нет ваших проектов.']),
           'Для восстановления подключите аккаунт и подтвердите доступ к репозиторию.'],
         'Отключить аккаунт',
         () => screen === 'connection' ? move('paused') : move('disconnected'), true);
@@ -574,6 +707,15 @@
       'authorize-account': () => { recoveryTarget = 'account'; move('authorize'); },
       'authorize-recovery': () => { recoveryTarget = 'connection'; show('account', 'authorize'); },
       'finish-account': () => show(recoveryTarget, recoveryTarget === 'account' ? 'ready' : 'active'),
+      'cancel-authorization': () => show(recoveryTarget, recoveryTarget === 'account' ? 'empty' : 'recovery'),
+      'finish-import': () => {
+        if (!importedProjects.has(repository.name)) importedProjects.set(repository.name, project);
+        move('partial');
+      },
+      'open-existing': () => {
+        project = importedProjects.get(repository.name) ?? project;
+        show('connection', 'active');
+      },
       'install-app': () => confirmAction('Установить приложение GitHub?',
         'На GitHub выберите аккаунт или организацию и укажите разрешённые репозитории.',
         ['Для организации запрос может потребовать согласования её администратором.'],
@@ -628,14 +770,17 @@
         $('invitee').value = 'mira-demo';
         $('invitee').focus();
       },
-      'check-invitation': () => move(invitation.accepted ? 'accepted' : 'pending'),
+      'check-invitation': () => {
+        invitation.checked = true;
+        move(invitation.accepted ? 'accepted' : 'pending');
+      },
       'accept-invitation': () => {
         invitation.accepted = true;
         move(effectiveRole() === 'viewer' ? 'viewer' : 'member');
       },
       'accept-transfer': () => confirmAction('Принять владение проектом?',
         'Связь проекта будет закреплена за вашим проверенным аккаунтом GitHub.',
-        ['Прежний владелец потеряет доступ. Незавершённые приглашения и прежние заказы будут аннулированы.'],
+        ['Прежний владелец потеряет доступ. Непринятые приглашения отзываются. Остальные участники сохраняют доступ.'],
         'Принять владение', () => move('ownerChanged')),
       'transfer-owner': () => move('transferForm'),
       'members-invite': () => show('members', 'invite'),
@@ -644,12 +789,13 @@
     document.addEventListener('click', (event) => {
       const control = event.target.closest('button[data-action]');
       if (!control) return;
+      control.focus({ preventScroll: true });
       const action = control.dataset.action;
       if (action.startsWith('screen-')) show(action.slice(7));
       else if (action.startsWith('state-')) move(action.slice(6));
       else if (action.startsWith('repo-')) {
         repository = repositories[Number(action.slice(5))];
-        project = {
+        project = importedProjects.get(repository.name) ?? {
           name: Number(action.slice(5)) === 0 ? 'Расчёт чеков' : 'Заметки команды',
           branch: repository.branches[0],
         };
@@ -662,6 +808,7 @@
       const field = event.target;
       if (field.id === 'view-screen') show(field.value, undefined, false);
       else if (field.id === 'view-state') {
+        if (screen === 'account') recoveryTarget = 'account';
         if (screen === 'repos') {
           if (field.value === 'waiting') installation = 'requested';
           else if (field.value === 'empty') installation = 'personal';
@@ -703,32 +850,36 @@
       if (form.id === 'project-form') {
         const name = readName('project-name');
         if (!name) return;
-        project = { name, branch: $('branch').value };
-        move('loading');
+        const requested = { name, branch: $('branch').value };
+        const existing = importedProjects.get(repository.name);
+        project = existing ?? requested;
+        if (!existing) move('loading');
+        else if (existing.name === requested.name && existing.branch === requested.branch) move('reused');
+        else move('conflict');
       } else if (form.id === 'invite-form') {
         const login = readName('invitee');
         if (!login) return;
         const role = $('role').value;
         confirmAction('Отправить приглашение?', 'Доступ появится после принятия приглашения этим адресатом.',
-          [`Адресат: ${login}`, `Роль: ${roleNames[role]}`, memberRights[role],
-            'Эффективные права ограничиваются системной ролью адресата. Срок действия: 7 суток.'],
+          [`Адресат: ${login}`, `Роль проекта: ${roleNames[role]}`,
+            'Права при принятии будут показаны после проверки системной роли адресата. Срок действия: 7 суток.'],
           'Отправить приглашение', () => {
             if (!demoUsers.has(login)) {
               move('inviteError');
               return;
             }
-            invitation = { login, role, accepted: false };
+            invitation = { login, role, accepted: false, checked: false };
             move('pending');
-          });
+          }, false, event.submitter ?? document.activeElement);
       } else {
         const login = readName('new-owner');
         if (!login) return;
         confirmAction('Предложить передачу владения?', 'Владение изменится после принятия адресатом и проверки его права делегировать репозиторий.',
-          [`Будущий владелец: ${login}`, 'Прежний владелец потеряет доступ. Непринятые приглашения и предыдущие заказы будут отозваны.'],
+          [`Будущий владелец: ${login}`, 'Прежний владелец потеряет доступ. Непринятые приглашения отзываются. Остальные участники сохраняют доступ.'],
           'Предложить передачу', () => {
             transferLogin = login;
             move('transfer');
-          });
+          }, false, event.submitter ?? document.activeElement);
       }
     });
 
