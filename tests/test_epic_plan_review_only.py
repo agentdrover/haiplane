@@ -599,6 +599,50 @@ async def test_review_only_refuses_drift_before_model(
     case.flow.grok.assert_not_called()
 
 
+@pytest.mark.parametrize("revoke_during_read", [False, True])
+async def test_public_snapshot_reference_requires_live_review_only_approval(
+    client, db, past_review, monkeypatch, revoke_during_read
+):
+    case = past_review
+    version = (await _preview(client, case))["version"]
+    assert (await _approve(client, case, version)).status_code == 200
+    dispatched = await _action(client, case, version, "dispatch")
+    assert dispatched.status_code == 200, dispatched.text
+    binding = case.worker.await_args.kwargs["subscription_run"].permit
+    raw = _authority(binding, dispatched.json()["replacement_dispatch_id"])
+    monkeypatch.setattr(epic_plan_cursor, "_PUBLIC_SNAPSHOT_TASKS", {case.flow.task_id})
+
+    task = await repo.get_task(db, case.flow.task_id)
+    assert task is not None
+    await repo.update_project(
+        db, task["project_id"], repo=epic_plan_cursor.PUBLIC_SNAPSHOT_REPOSITORY
+    )
+    await db.commit()
+    assert await epic_plan_cursor.public_snapshot_commit(db, raw) == case.flow.tip
+    [receipt] = await fetchall(
+        db, "SELECT started_at FROM epic_plan_review_only_approvals"
+    )
+    assert receipt["started_at"] is None
+
+    async def revoke():
+        assert (await _action(client, case, version, "revoke")).status_code == 200
+
+    if revoke_during_read:
+        read_source = source.read_source
+
+        async def revoke_after_read(*args, **kwargs):
+            context = await read_source(*args, **kwargs)
+            await revoke()
+            return context
+
+        monkeypatch.setattr(source, "read_source", revoke_after_read)
+    else:
+        await revoke()
+    with pytest.raises(epic_plan_cursor.PublicSnapshotRefused):
+        await epic_plan_cursor.public_snapshot_commit(db, raw)
+    case.flow.grok.assert_not_called()
+
+
 @pytest.mark.parametrize("first", ["revoke", "start"])
 async def test_review_only_serializes_revocation_and_start(
     client, db_dsn, past_review, monkeypatch, first
