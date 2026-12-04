@@ -246,7 +246,12 @@ async def _action(client, case, version, action):
 
 
 async def _worker_job(
-    client, case, dispatch_id: int, *, public_commit: str | None = None
+    client,
+    case,
+    dispatch_id: int,
+    *,
+    public_commit: str | None = None,
+    snapshot_status: int = 200,
 ):
     run = case.worker.await_args.kwargs["subscription_run"]
     prompt = case.worker.await_args.args[4]
@@ -292,8 +297,9 @@ async def _worker_job(
             accept=epic_plan_cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE,
             **holder,
         )
-        assert descriptor.status_code == 200, descriptor.text
-        assert descriptor.json()["commit"] == public_commit
+        assert descriptor.status_code == snapshot_status, descriptor.text
+        if snapshot_status == 200:
+            assert descriptor.json()["commit"] == public_commit
 
     async def start():
         return await call("start", **holder)
