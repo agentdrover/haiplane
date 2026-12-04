@@ -213,6 +213,8 @@ async def _snapshot_offer(
     # during that I/O must prevent the descriptor from being offered.
     try:
         commit = await cursor.public_snapshot_commit(db, authority)
+    except cursor.PublicSnapshotDeferred:
+        raise _failure(503, "cursor_worker_public_snapshot_waiting_evidence") from None
     except cursor.PublicSnapshotRefused:
         raise _failure(409, "cursor_worker_public_snapshot_refused") from None
     if commit is None:

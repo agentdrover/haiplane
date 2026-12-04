@@ -40,7 +40,7 @@ class ReviewOnlySuccessorBinding(WorkBinding):
     generation: Literal[1]
     host: Literal["local"]
     model: Literal["grok-4.7-high"]
-    attempt: Literal[3]
+    attempt: Literal[3, 4]
 
 
 class SpendingGrant(BaseModel):

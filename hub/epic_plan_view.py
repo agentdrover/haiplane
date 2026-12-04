@@ -283,7 +283,7 @@ class ReviewOnlySuccessorSnapshot(BaseModel):
     action: Literal["review_only_successor"] = "review_only_successor"
     submission: ReviewOnlySnapshot
     predecessor_version: str = Field(pattern=r"^[0-9a-f]{64}$")
-    predecessor_dispatch_id: Literal[1606] = 1606
+    predecessor_dispatch_id: Literal[1606, 1612] = 1606
     predecessor_pre_send_evidence: ReviewOnlyPreSendEvidence
     predecessor_receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     runtime: ReviewOnlyPreSendEvidence

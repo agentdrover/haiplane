@@ -31,6 +31,32 @@ from hub.services.epic_plan_authority import (
 )
 from tests import test_cursor_remote_worker_public_snapshot as public_wire
 from tests.epic_plan_review_successor_wire_support import run_worker_code
+from tests.test_epic_plan_review_successor_provenance import (
+    control_candidate as control_candidate,
+    control_case_task_id as control_case_task_id,
+    exercise_second_successor,
+    independent as independent,
+    keys as keys,
+    no_network as no_network,
+    past_review as past_review,
+    pilot as pilot,
+    prepared as prepared,
+    production_canary as production_canary,
+    remote_cursor as remote_cursor,
+    signed_flow_after_48 as signed_flow_after_48,
+    spent_46 as spent_46,
+    spent_android as spent_android,
+    spent_control as spent_control,
+    spent_reported_rescue as spent_reported_rescue,
+    successor as successor,
+    successor_case as successor_case,
+)
+
+
+async def test_second_successor_requires_closed_unsent_predecessor(
+    client, db, successor_case, monkeypatch
+):
+    await exercise_second_successor(client, db, successor_case, monkeypatch)
 
 
 @pytest.fixture
@@ -362,7 +388,13 @@ async def test_successor_signature_replays_one_immutable_record(
     )
 
     async def read_source(
-        _db, task_id, expires_at, *, replacement_dispatch_id, successor_dispatch_id
+        _db,
+        task_id,
+        expires_at,
+        *,
+        replacement_dispatch_id,
+        successor_dispatch_id,
+        **_unused,
     ):
         assert (task_id, replacement_dispatch_id) == (2518, 1606)
         assert successor_dispatch_id is None
@@ -498,6 +530,7 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
         *,
         replacement_dispatch_id,
         successor_dispatch_id,
+        **_unused,
     ):
         assert (task_id, expires_at) == (2518, expires)
         assert replacement_dispatch_id == 1606
