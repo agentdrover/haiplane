@@ -186,6 +186,9 @@ async def _live_source(db, approval: aiosqlite.Row) -> source.Source:
     )
     if context.snapshot.version != view.version:
         raise epic_plan.PlanRefusal("review_only_signature_mismatch")
+    current = await _require_approval(db, view.snapshot.task_id, view.version)
+    if current["revoked_at"] or current["started_at"]:
+        raise epic_plan.PlanRefusal("review_only_closed")
     _check_expiry(view.snapshot.expires_at)
     return context
 

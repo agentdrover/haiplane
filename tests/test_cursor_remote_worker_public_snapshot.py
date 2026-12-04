@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import io
 import json
+import socket
 import subprocess
 import tarfile
 import time
@@ -16,6 +17,7 @@ from tests.test_cursor_remote_worker import (
     worker,
     worker_module as wire,
 )
+from tests.test_local_reviewer import _load_unpacker
 
 
 COMMIT = "a" * 40
@@ -67,6 +69,9 @@ class GitHubResponse:
     def read1(self, size):
         return self.body.read(size)
 
+    def close(self):
+        self.body.close()
+
 
 def _fake_codeload(monkeypatch, *, status=200, raw=None):
     seen = []
@@ -92,6 +97,12 @@ def _fake_codeload(monkeypatch, *, status=200, raw=None):
             pass
 
     monkeypatch.setattr(wire.http.client, "HTTPSConnection", Connection)
+
+    def download(commit, deadline):
+        wire._public_budget(deadline)
+        return wire._read_public_archive(commit)
+
+    monkeypatch.setattr(wire, "_download_public_archive", download)
     return seen
 
 
@@ -213,61 +224,50 @@ def test_public_snapshot_total_deadline_and_decompression_limit(monkeypatch):
     assert len(seen) == 1
 
 
-def test_slow_trickle_ends_at_the_absolute_deadline(monkeypatch):
-    clock = [0.0]
-    monkeypatch.setattr(wire.time, "monotonic", lambda: clock[0])
-    _fake_codeload(monkeypatch)
-    waits = []
+def test_download_deadline_bounds_the_entire_child(monkeypatch):
+    monkeypatch.setattr(wire.time, "monotonic", lambda: 10.0)
 
-    def slow_chunk(self, size):
-        waits.append(size)
-        clock[0] += 5.0
-        return b"x" if len(waits) <= 4 else b""
+    def timed_out(argv, **kwargs):
+        assert argv[-2:] == ["--fetch-public-snapshot", COMMIT]
+        assert kwargs["timeout"] == 5.0
+        assert kwargs["check"] is True
+        assert set(kwargs["env"]) == {"PATH", "LANG"}
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-    monkeypatch.setattr(GitHubResponse, "read1", slow_chunk)
-    with pytest.raises(TimeoutError, match="public snapshot deadline"):
-        wire._download_public_archive(COMMIT, 11.0)
-    assert len(waits) == 3
+    monkeypatch.setattr(wire.subprocess, "run", timed_out)
+    with pytest.raises(OSError, match="public snapshot transfer failed"):
+        wire._download_public_archive(COMMIT, 15.0)
 
 
-def test_absolute_watchdog_interrupts_blocked_response_parser(monkeypatch):
-    interrupted = []
-    timer = []
+def test_download_reaps_a_blocked_resolver_process(monkeypatch, tmp_path):
+    script = tmp_path / "blocked-fetch.py"
+    script.write_text("import threading\nthreading.Event().wait()\n")
+    monkeypatch.setattr(wire, "__file__", str(script))
+    with pytest.raises(OSError, match="public snapshot transfer failed") as exc:
+        wire._download_public_archive(COMMIT, time.monotonic() + 1)
+    assert isinstance(exc.value.__cause__, subprocess.TimeoutExpired)
 
-    def schedule(seconds, callback, args):
-        assert 12 < seconds <= 30
-        timer.append((callback, args))
-        return SimpleNamespace(
-            start=lambda: None, cancel=lambda: interrupted.append("cancelled")
-        )
 
-    class HungHeaders:
-        def __init__(self, _host, **_kwargs):
-            self.sock = SimpleNamespace(
-                settimeout=lambda _: None,
-                shutdown=lambda mode: interrupted.append(mode),
-            )
+def test_http_connection_close_with_content_length(monkeypatch):
+    body = _codeload()
+    local, remote = socket.socketpair()
+
+    class ClosedConnection(wire.http.client.HTTPConnection):
+        def __init__(self, host, *, timeout, context):
+            super().__init__(host, timeout=timeout)
 
         def connect(self):
-            pass
+            self.sock = local
 
-        def request(self, *_args, **_kwargs):
-            pass
-
-        def getresponse(self):
-            callback, argv = timer[0]
-            callback(*argv)
-            assert interrupted == [wire.socket.SHUT_RDWR]
-            raise wire.http.client.RemoteDisconnected()
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(wire.threading, "Timer", schedule)
-    monkeypatch.setattr(wire.http.client, "HTTPSConnection", HungHeaders)
-    with pytest.raises(wire.HubUnavailable):
-        wire._public_snapshot(_descriptor()[0], int(time.time()) + 59)
-    assert interrupted == [wire.socket.SHUT_RDWR, "cancelled"]
+    monkeypatch.setattr(wire.http.client, "HTTPSConnection", ClosedConnection)
+    with local, remote:
+        remote.sendall(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\n\r\n"
+            + body
+        )
+        assert wire._read_public_archive(COMMIT) == body
 
 
 class WorkerHubResponse(io.BytesIO):
@@ -281,8 +281,9 @@ class WorkerHubResponse(io.BytesIO):
 
 
 class HubOpener:
-    def __init__(self, negotiated):
+    def __init__(self, negotiated, descriptor=None):
         self.negotiated = negotiated
+        self.descriptor = descriptor
         self.actions = []
         self.accept = []
 
@@ -298,7 +299,11 @@ class HubOpener:
             if part == "snapshot":
                 self.accept.append(request.get_header("Accept"))
                 if self.negotiated:
-                    body = _descriptor()[0]
+                    body = (
+                        self.descriptor
+                        if self.descriptor is not None
+                        else _descriptor()[0]
+                    )
                     media = wire.PUBLIC_SNAPSHOT_MEDIA_TYPE
         else:
             body = b'{"ok":true}'
@@ -318,7 +323,9 @@ class HubOpener:
 async def test_worker_negotiation_preserves_start_fence(
     tmp_path, monkeypatch, enabled, negotiated, starts
 ):
-    hub = wire.Hub("fixture-hub-credential", public_snapshot=enabled)
+    hub = wire.Hub(
+        "fixture-hub-credential", public_snapshot=(lambda _: None) if enabled else None
+    )
     hub._opener = HubOpener(negotiated)
     called = []
 
@@ -342,7 +349,7 @@ async def test_worker_negotiation_preserves_start_fence(
 
 @pytest.mark.asyncio
 async def test_negotiated_bad_digest_never_writes_start(tmp_path, monkeypatch):
-    hub = wire.Hub("fixture-hub-credential", public_snapshot=True)
+    hub = wire.Hub("fixture-hub-credential", public_snapshot=lambda _: None)
     hub._opener = HubOpener(True)
 
     def wrong(_descriptor, _deadline):
@@ -353,9 +360,49 @@ async def test_negotiated_bad_digest_never_writes_start(tmp_path, monkeypatch):
     subject = worker(tmp_path, hub, runner)
     await subject.tick()
     assert (tmp_path / JOB / "terminal").read_text() == "refused"
-    hub.public_snapshot = False
+    hub.public_snapshot = None
     with pytest.raises(RuntimeError, match="Hub republished a review job identifier"):
         await subject.tick()
     assert "start" not in hub._opener.actions
     assert not (tmp_path / JOB / "start-requested").exists()
     assert not runner.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("components", "max_bytes"),
+    [(33, wire.PUBLIC_SNAPSHOT_LIMIT), (1, 4096)],
+    ids=("too-deep", "tar-exceeds-limit"),
+)
+async def test_exact_but_invalid_snapshot_never_writes_start(
+    tmp_path, monkeypatch, components, max_bytes
+):
+    runner = SimpleNamespace(
+        load_unpacker=lambda *_: _load_unpacker(), default_unpacker_path=lambda: ""
+    )
+    cfg = SimpleNamespace(
+        snapshot_unpacker="",
+        unpacker_trusted_uid=0,
+        snapshot_max_bytes=max_bytes,
+        snapshot_max_entries=50_000,
+        snapshot_max_depth=32,
+    )
+    hub = wire.Hub(
+        "fixture-hub-credential", public_snapshot=wire._snapshot_validator(runner, cfg)
+    )
+    nested = "/".join(["d"] * components)
+    canonical = _tar([(nested, PAYLOAD)])
+    descriptor, _ = _descriptor(
+        size=len(canonical), sha256=hashlib.sha256(canonical).hexdigest()
+    )
+    hub._opener = HubOpener(True, descriptor)
+    monkeypatch.setattr(
+        wire,
+        "_download_public_archive",
+        lambda *_: gzip.compress(_tar([(f"{ROOT}/{nested}", PAYLOAD)])),
+    )
+    subject = worker(tmp_path, hub, Runner())
+    await subject.tick()
+    assert (tmp_path / JOB / "terminal").read_text() == "refused"
+    assert "start" not in hub._opener.actions
+    assert not (tmp_path / JOB / "start-requested").exists()

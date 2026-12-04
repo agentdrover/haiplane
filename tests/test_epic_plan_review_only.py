@@ -599,8 +599,9 @@ async def test_review_only_refuses_drift_before_model(
     case.flow.grok.assert_not_called()
 
 
+@pytest.mark.parametrize("revoke_during_read", [False, True])
 async def test_public_snapshot_reference_requires_live_review_only_approval(
-    client, db, past_review, monkeypatch
+    client, db, past_review, monkeypatch, revoke_during_read
 ):
     case = past_review
     version = (await _preview(client, case))["version"]
@@ -623,7 +624,20 @@ async def test_public_snapshot_reference_requires_live_review_only_approval(
     )
     assert receipt["started_at"] is None
 
-    assert (await _action(client, case, version, "revoke")).status_code == 200
+    async def revoke():
+        assert (await _action(client, case, version, "revoke")).status_code == 200
+
+    if revoke_during_read:
+        read_source = source.read_source
+
+        async def revoke_after_read(*args, **kwargs):
+            context = await read_source(*args, **kwargs)
+            await revoke()
+            return context
+
+        monkeypatch.setattr(source, "read_source", revoke_after_read)
+    else:
+        await revoke()
     with pytest.raises(epic_plan_cursor.PublicSnapshotRefused):
         await epic_plan_cursor.public_snapshot_commit(db, raw)
     case.flow.grok.assert_not_called()

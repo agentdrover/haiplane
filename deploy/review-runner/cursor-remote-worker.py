@@ -18,18 +18,17 @@ import os
 import re
 import secrets
 import signal
-import socket
 import ssl
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import time
 import urllib.error
 import urllib.request
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -53,6 +52,7 @@ PUBLIC_SNAPSHOT_REPOSITORY = "agentdrover/receipt-split-calculator"
 PUBLIC_SNAPSHOT_HOST = "codeload.github.com"
 PUBLIC_SNAPSHOT_LIMIT = PARTS["snapshot"][1]
 PUBLIC_SNAPSHOT_START_RESERVE = 30
+PUBLIC_SNAPSHOT_FETCH_ARG = "--fetch-public-snapshot"
 
 
 class HubUnavailable(Exception):
@@ -103,57 +103,56 @@ def _public_remaining(deadline: float) -> float:
     return min(_public_budget(deadline), REMOTE_TIMEOUT)
 
 
-def _interrupt_public_socket(transport: socket.socket) -> None:
-    with contextlib.suppress(OSError):
-        transport.shutdown(socket.SHUT_RDWR)
-
-
 def _download_public_archive(commit: str, deadline: float) -> bytes:
-    conn = http.client.HTTPSConnection(
+    # DNS resolution can outlive a socket timeout. Bound the whole transfer
+    # from a separate process so timeout also terminates a blocked resolver.
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(Path(__file__).resolve()),
+                PUBLIC_SNAPSHOT_FETCH_ARG,
+                commit,
+            ],
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_public_budget(deadline),
+            check=True,
+        )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        raise OSError("public snapshot transfer failed") from exc
+    return result.stdout
+
+
+def _read_public_archive(commit: str) -> bytes:
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("invalid public snapshot commit")
+    connection = http.client.HTTPSConnection(
         PUBLIC_SNAPSHOT_HOST,
-        timeout=_public_remaining(deadline),
+        timeout=REMOTE_TIMEOUT,
         context=ssl.create_default_context(),
     )
-    watchdog = None
-    try:
-        conn.connect()
-        transport = conn.sock
-        if transport is None:
-            raise OSError("missing public snapshot transport")
-        # A socket timeout applies to one recv. The watchdog also interrupts
-        # reads of headers or chunk framing that contain multiple recv calls.
-        watchdog = threading.Timer(
-            _public_budget(deadline), _interrupt_public_socket, args=(transport,)
-        )
-        watchdog.daemon = True
-        watchdog.start()
-        transport.settimeout(_public_remaining(deadline))
-        conn.request(
+    with contextlib.closing(connection):
+        connection.request(
             "GET",
             f"/{PUBLIC_SNAPSHOT_REPOSITORY}/tar.gz/{commit}",
-            headers={
-                "Accept-Encoding": "identity",
-            },
+            headers={"Accept-Encoding": "identity"},
         )
-        transport.settimeout(_public_remaining(deadline))
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError("public snapshot HTTP status")
-        packed = io.BytesIO()
-        while True:
-            transport.settimeout(_public_remaining(deadline))
-            block = response.read1(
+        with contextlib.closing(connection.getresponse()) as response:
+            if response.status != 200:
+                raise ValueError("public snapshot HTTP status")
+            packed = io.BytesIO()
+            while block := response.read1(
                 min(65536, PUBLIC_SNAPSHOT_LIMIT + 1 - packed.tell())
-            )
-            if not block:
-                return packed.getvalue()
-            packed.write(block)
-            if packed.tell() > PUBLIC_SNAPSHOT_LIMIT:
-                raise ValueError("compressed public snapshot exceeds limit")
-    finally:
-        if watchdog is not None:
-            watchdog.cancel()
-        conn.close()
+            ):
+                packed.write(block)
+                if packed.tell() > PUBLIC_SNAPSHOT_LIMIT:
+                    raise ValueError("compressed public snapshot exceeds limit")
+            return packed.getvalue()
 
 
 def _repack_public_archive(
@@ -229,7 +228,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Hub:
-    def __init__(self, credential: str, *, public_snapshot: bool = False):
+    def __init__(
+        self, credential: str, *, public_snapshot: Callable[[bytes], None] | None = None
+    ):
         self._credential = credential
         self.public_snapshot = public_snapshot
         self._opener = urllib.request.build_opener(
@@ -304,16 +305,18 @@ class Hub:
             "input",
             {"part": part, **identity},
             PARTS[part][1],
-            accept_public=part == "snapshot" and self.public_snapshot,
+            accept_public=part == "snapshot" and self.public_snapshot is not None,
         )
         valid_digest = hashlib.sha256(raw).hexdigest() == digest
         if media == PUBLIC_SNAPSHOT_MEDIA_TYPE:
-            if not valid_digest or start_before is None:
+            if not valid_digest or start_before is None or self.public_snapshot is None:
                 raise JobRefused
             try:
-                return _public_snapshot(raw, start_before)
+                snapshot = _public_snapshot(raw, start_before)
             except HubUnavailable:
                 raise JobRefused from None
+            self.public_snapshot(snapshot)
+            return snapshot
         if not valid_digest:
             raise HubUnavailable
         return raw
@@ -544,6 +547,30 @@ def _assert_de() -> None:
         raise ValueError("Cursor worker must run inside the Amnezia DE namespace")
 
 
+def _snapshot_validator(runner: Any, cfg: Any) -> Callable[[bytes], None]:
+    unpacker = runner.load_unpacker(
+        cfg.snapshot_unpacker or runner.default_unpacker_path(),
+        cfg.unpacker_trusted_uid,
+    )
+    limits = unpacker.Limits(
+        max_bytes=cfg.snapshot_max_bytes,
+        max_entries=cfg.snapshot_max_entries,
+        max_depth=cfg.snapshot_max_depth,
+    )
+
+    def validate(snapshot: bytes) -> None:
+        if len(snapshot) > limits.max_bytes:
+            LOG.warning("cursor public snapshot exceeds the unpacker size limit")
+            raise JobRefused
+        try:
+            unpacker.scan_archive(io.BytesIO(snapshot), len(snapshot), limits)
+        except unpacker.SnapshotRefused as exc:
+            LOG.warning("cursor public snapshot refused: %s", exc.reason)
+            raise JobRefused from None
+
+    return validate
+
+
 async def _serve(worker: Worker) -> None:
     task = asyncio.current_task()
     if task is not None:
@@ -579,7 +606,8 @@ def main() -> int:
     cfg = runner.load_config(os.environ)
     if not cfg.subscription_terms_fingerprint or cfg.scratch != SCRATCH:
         raise ValueError("dedicated Cursor terms and scratch directory are required")
-    hub = Hub(_credential(args.credential), public_snapshot=args.public_snapshot)
+    validator = _snapshot_validator(runner, cfg) if args.public_snapshot else None
+    hub = Hub(_credential(args.credential), public_snapshot=validator)
     worker = Worker(args.state, hub, runner, cfg, args.account_fingerprint)
     fd = os.open(
         args.state / "worker.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
@@ -593,4 +621,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == PUBLIC_SNAPSHOT_FETCH_ARG:
+        sys.stdout.buffer.write(_read_public_archive(sys.argv[2]))
+        raise SystemExit(0)
     raise SystemExit(main())

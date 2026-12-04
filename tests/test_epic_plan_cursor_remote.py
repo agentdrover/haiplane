@@ -408,6 +408,30 @@ async def test_snapshot_reference_is_opt_in_bound_and_compatible(
     assert revoked.status_code == 409
     assert not (tmp_path / job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
 
+    revoked_during_read = False
+    read_input = remote.read_input
+
+    def read_and_revoke(path, job, nonce, part, terms, now):
+        nonlocal revoked_during_read
+        data = read_input(path, job, nonce, part, terms, now)
+        if part == "snapshot":
+            revoked_during_read = True
+        return data
+
+    async def current_eligibility(_db, _authority):
+        if revoked_during_read:
+            raise cursor.PublicSnapshotRefused
+        return "a" * 40
+
+    monkeypatch.setattr(remote, "read_input", read_and_revoke)
+    monkeypatch.setattr(cursor, "public_snapshot_commit", current_eligibility)
+    raced = await client.post(path, json=payload, headers=offered)
+    assert revoked_during_read
+    assert raced.status_code == 409
+    assert raced.json() == {
+        "detail": {"reason": "cursor_worker_public_snapshot_refused"}
+    }
+
 
 @pytest.mark.asyncio
 async def test_same_hub_review_waits_for_de_and_then_accepts_receipt(
