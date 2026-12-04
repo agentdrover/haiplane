@@ -152,11 +152,16 @@ def _handle(path: Path, profile, op: _Operation) -> Response:
             {"job": spool.next_job(path, terms, now, only_remote=True)},
             headers=_NO_STORE,
         )
-    if isinstance(op, _Start) or not spool.authority_binding(path, op.job):
+    if isinstance(op, _Start):
+        raise _failure(409, "cursor_worker_operation_refused")
+    authority = spool.authority_binding(path, op.job)
+    if not authority:
         raise _failure(409, "cursor_worker_operation_refused")
     if isinstance(op, _Claim):
         return _checked(spool.claim(path, op.job, op.nonce, terms, now))
     if isinstance(op, _Input):
+        if op.part == "snapshot" and cursor.needs_public_snapshot(authority):
+            raise _failure(409, "cursor_worker_public_snapshot_refused")
         raw = spool.read_input(path, op.job, op.nonce, op.part, terms, now)
         if raw is None:
             raise _failure(409, "cursor_worker_input_refused")

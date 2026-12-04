@@ -47,6 +47,8 @@ def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
 def _add_review_only_actions(actions: Any, api: Any) -> None:
     def run(args: Any) -> int:
         path = f"/api/tasks/{args.task_id}/epic-plan/review-only"
+        if args.successor:
+            path += "/successor"
         match args.action.removeprefix("review-only-"):
             case "show":
                 if args.expires_at:
@@ -71,6 +73,7 @@ def _add_review_only_actions(actions: Any, api: Any) -> None:
             f"review-only-{name}", help=f"{name} a review-only grant"
         )
         action.add_argument("task_id", type=int)
+        action.add_argument("--successor", action="store_true")
         if name != "show":
             action.add_argument("--version", required=True)
         if name in {"show", "approve"}:

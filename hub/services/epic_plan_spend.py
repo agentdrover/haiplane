@@ -139,8 +139,10 @@ async def record(
     return int(cursor.lastrowid)
 
 
-def binding_of(row: Any) -> authority.WorkBinding:
-    return authority.WorkBinding(
+def binding_of(
+    row: Any, *, binding_type: type[authority.WorkBinding] = authority.WorkBinding
+) -> authority.WorkBinding:
+    return binding_type(
         task_id=row["task_id"],
         plan_version=row["plan_version"],
         phase=row["phase"],

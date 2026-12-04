@@ -243,7 +243,7 @@ async def _dispatch_of_report(
     поколения, привязки нет. Сбой чтения заказа НЕ выдаётся за «заказа нет»:
     он поднимается, а не отдаёт отчёт чужому заказу с чужим профилем.
     """
-    from hub.services import epic_plan_review_only
+    from hub.services import epic_plan_review_only, epic_plan_review_only_successor
 
     task_id, generation = task["id"], int(task["submission_generation"] or 0)
     if claimed_id is None:  # личность прочитана до привязки кода (#1946)
@@ -252,9 +252,12 @@ async def _dispatch_of_report(
         db, task_id, generation, principal_id, claimed_id
     )
     bound_id = int(accepted["id"]) if accepted is not None else None
-    await epic_plan_review_only.require_report_binding(
+    if not await epic_plan_review_only_successor.require_report_binding(
         db, task, body, principal_id, bound_id
-    )
+    ):
+        await epic_plan_review_only.require_report_binding(
+            db, task, body, principal_id, bound_id
+        )
     if accepted is not None:
         return accepted, bound_id
     latest = await repo.get_review_dispatch_for_generation(db, task_id, generation)

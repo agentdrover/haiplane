@@ -560,7 +560,11 @@ async def _write_review_reservation(
 
 
 async def _issued_review_access(
-    db: aiosqlite.Connection, reservation: int, grant: authority.SpendingGrant
+    db: aiosqlite.Connection,
+    reservation: int,
+    grant: authority.SpendingGrant,
+    *,
+    preserve_history: bool = False,
 ) -> ReviewPermit:
     binding = grant.binding
     code, _ = await chat_pair.issue_code(
@@ -570,6 +574,7 @@ async def _issued_review_access(
         bound_task_id=binding.task_id,
         bound_generation=binding.generation,
         commit=False,
+        preserve_history=preserve_history,
     )
     row = await _one(
         db,
@@ -747,7 +752,11 @@ async def begin_review_send(
 
 
 def _matches_unsent_review(
-    row: Any, grant: authority.SpendingGrant, local_dispatch_id: int | None = None
+    row: Any,
+    grant: authority.SpendingGrant,
+    local_dispatch_id: int | None = None,
+    *,
+    binding_type: type[authority.WorkBinding] = authority.WorkBinding,
 ) -> bool:
     return (
         row["phase"] == "review"
@@ -762,12 +771,18 @@ def _matches_unsent_review(
         and row["authority_source"] == spend.source_for(grant)
         and row["ceiling_cents"] == grant.ceiling_cents
         and datetime.fromisoformat(row["grant_expires_at"]) == grant.expires_at
-        and grant.covers(spend.binding_of(row))
+        and grant.covers(spend.binding_of(row, binding_type=binding_type))
     )
 
 
-async def _mark_review_send_started(db: aiosqlite.Connection, row: Any) -> bool:
-    started_at = datetime.now(UTC).isoformat()
+async def _mark_review_send_started(
+    db: aiosqlite.Connection,
+    row: Any,
+    *,
+    binding_type: type[authority.WorkBinding] = authority.WorkBinding,
+    started_at: str | None = None,
+) -> bool:
+    started_at = started_at or datetime.now(UTC).isoformat()
     marked = await db.execute(
         "UPDATE epic_plan_work SET review_send_started_at=? "
         "WHERE id=? AND review_send_started_at IS NULL",
@@ -781,7 +796,7 @@ async def _mark_review_send_started(db: aiosqlite.Connection, row: Any) -> bool:
         task_id=row["task_id"],
         actor="hub",
         payload={
-            **spend.binding_of(row).model_dump(),
+            **spend.binding_of(row, binding_type=binding_type).model_dump(),
             "reservation_id": row["id"],
             "started_at": started_at,
         },

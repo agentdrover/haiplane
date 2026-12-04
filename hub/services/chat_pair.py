@@ -38,7 +38,7 @@ from hub import repository as repo
 from hub.auth import LoginRateLimiter
 from hub.config import TokenIdentity
 from hub.db import fetchall, write_transaction
-from hub.services import memory_wait, order_deadline
+from hub.services import chat_pair_code_store, memory_wait, order_deadline
 
 log = logging.getLogger("hub.services.chat_pair")
 
@@ -137,6 +137,7 @@ async def issue_code(
     slot: str = "",
     executor_run_id: int | None = None,
     commit: bool = True,
+    preserve_history: bool = False,
 ) -> tuple[str, int]:
     """Burn unused codes in this (principal, kind, bound_task_id) bucket, mint one.
 
@@ -151,34 +152,14 @@ async def issue_code(
     land on the task card at capture; empty keeps today's behaviour.
     """
     kind = (kind or "intake").strip().lower() or "intake"
-    if kind in config.CHAT_PAIR_TASK_BOUND_KINDS:
-        # #1120 review: burn is scoped to the GENERATION too, when there is
-        # one. Without it, minting a code for generation N+1 killed the
-        # unused code of a run already flying for generation N — a
-        # resubmission mid-run disarmed a paid agent, which then reached the
-        # door with a dead code and could only wait out its deadline.
-        #
-        # Same bucket, same generation: two live codes for one submission
-        # remain impossible, which is what burning is for.
-        if bound_generation is not None:
-            await db.execute(
-                "DELETE FROM chat_pair_codes WHERE principal_id = ? AND kind = ? "
-                "AND bound_task_id = ? AND bound_generation = ? "
-                "AND redeemed_at IS NULL",
-                (principal_id, kind, bound_task_id, bound_generation),
-            )
-        else:
-            await db.execute(
-                "DELETE FROM chat_pair_codes WHERE principal_id = ? AND kind = ? "
-                "AND bound_task_id = ? AND redeemed_at IS NULL",
-                (principal_id, kind, bound_task_id),
-            )
-    else:
-        await db.execute(
-            "DELETE FROM chat_pair_codes WHERE principal_id = ? AND kind = ? "
-            "AND redeemed_at IS NULL",
-            (principal_id, kind),
-        )
+    await chat_pair_code_store.prepare_code_bucket(
+        db,
+        principal_id,
+        kind,
+        bound_task_id,
+        bound_generation,
+        preserve_history=preserve_history,
+    )
     ttl = (
         config.CHAT_PAIR_REVIEWER_CODE_SECONDS
         if kind == "reviewer"
