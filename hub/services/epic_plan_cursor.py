@@ -73,7 +73,7 @@ async def public_snapshot_commit(
         != ("review", binding.generation, binding.sha)
     ):
         raise PublicSnapshotRefused
-    project = await repo.get_project(db, task["project_id"])
+    project = await repo.resolve_project_for_task(db, binding.task_id)
     if project is None or not _is_public_project(project, binding.project):
         if isinstance(binding, ReviewOnlySuccessorBinding):
             raise PublicSnapshotRefused

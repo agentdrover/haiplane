@@ -233,6 +233,75 @@ async def test_successor_start_is_once_and_uncertain_outcome_stays_closed(
     case.flow.grok.assert_not_called()
 
 
+async def test_successor_snapshot_resolves_inherited_project(
+    client, db, successor_case
+):
+    case = successor_case
+    task = await repo.get_task(db, case.flow.task_id)
+    project_id = task["project_id"]
+    await repo.update_project(db, project_id, repo=cursor.PUBLIC_SNAPSHOT_REPOSITORY)
+    defaults = {
+        "description": "",
+        "runtime": "auto",
+        "source": "agent",
+        "assigned_agent": "",
+        "rationale": "",
+        "status": "open",
+        "auto_review": True,
+        "priority": "medium",
+    }
+    epic = await repo.create_task(
+        db, title="Project epic", task_type="epic", parent_id=None, **defaults
+    )
+    feature = await repo.create_task(
+        db, title="Control leaf parent", task_type="feature", parent_id=epic, **defaults
+    )
+    await db.execute("UPDATE tasks SET project_id=? WHERE id=?", (project_id, epic))
+    await db.execute(
+        "UPDATE tasks SET project_id=NULL,parent_id=? WHERE id=?",
+        (feature, case.flow.task_id),
+    )
+    await db.commit()
+    path = case.path + "/successor"
+    payload = {"expires_at": case.expires}
+    preview = await client.get(path, headers=case.owner, params=payload)
+    assert preview.status_code == 200, preview.text
+    version = preview.json()["version"]
+    signed = await client.post(
+        path + "/approve", headers=case.owner, json={**payload, "version": version}
+    )
+    assert signed.status_code == 200, signed.text
+    dispatched = await client.post(
+        path + "/dispatch", headers=case.owner, json={"version": version}
+    )
+    assert dispatched.status_code == 200, dispatched.text
+    dispatch_id = dispatched.json()["dispatch_id"]
+    start, prompt = await _worker_job(
+        client, case, dispatch_id, public_commit=case.flow.tip
+    )
+    accepted = await start()
+    assert accepted.status_code == 200, accepted.text
+    assert (await start()).status_code == 409
+    permit = case.worker.await_args.kwargs["subscription_run"].permit
+    redeemed = await client.post(
+        "/api/auth/chat-pair/redeem", json={"code": permit.access_code}
+    )
+    assert redeemed.status_code == 200, redeemed.text
+    headers = {"Authorization": f"Bearer {redeemed.json()['token']}"}
+    pin = json.loads(prompt.splitlines()[-1])
+    report = {**_CLEAN_REVIEW, "agent": "pilot-independent-reviewer", **pin}
+    received = await client.post(
+        f"/api/tasks/{case.flow.task_id}/machine-review", headers=headers, json=report
+    )
+    assert received.status_code == 200, received.text
+    [stored] = await fetchall(
+        db, "SELECT dispatch_id,reviewed_sha FROM machine_reviews WHERE task_id=2518"
+    )
+    assert tuple(stored) == (dispatch_id, case.flow.tip)
+    case.flow.codex.assert_awaited_once()
+    case.flow.grok.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "statement",
     [
