@@ -12,9 +12,15 @@ from hub.epic_plan_view import (
     PlanView,
     ReviewOnlyAction,
     ReviewOnlyConfirm,
+    ReviewOnlySuccessorView,
     ReviewOnlyView,
 )
-from hub.services import epic_plan, epic_plan_canary, epic_plan_review_only
+from hub.services import (
+    epic_plan,
+    epic_plan_canary,
+    epic_plan_review_only,
+    epic_plan_review_only_successor as successor,
+)
 
 router = APIRouter()
 
@@ -119,3 +125,50 @@ async def api_review_only_revoke(
     return await epic_plan_review_only.revoke(
         _db(request), task_id, body.version, current_identity(request)
     )
+
+
+_SUCCESSOR_PATH = "/api/tasks/{task_id}/epic-plan/review-only/successor"
+
+
+@router.get(_SUCCESSOR_PATH)
+async def api_review_successor_preview(
+    task_id: int,
+    request: Request,
+    response: Response,
+    expires_at: AwareDatetime | None = None,
+) -> ReviewOnlySuccessorView:
+    response.headers["Cache-Control"] = "no-store"
+    check_reader(request, epic_plan_canary.APPROVAL_TASK)
+    return await successor.preview(_db(request), task_id, expires_at)
+
+
+@router.post(_SUCCESSOR_PATH + "/approve")
+async def api_review_successor_approve(
+    task_id: int, request: Request, body: ReviewOnlyConfirm
+) -> ReviewOnlySuccessorView:
+    require_signed_browser_request(request)
+    db = _db(request)
+    await successor.approve(
+        db, task_id, body.version, body.expires_at, current_identity(request)
+    )
+    return await successor.preview(db, task_id, None)
+
+
+@router.post(_SUCCESSOR_PATH + "/dispatch")
+async def api_review_successor_dispatch(
+    task_id: int, request: Request, body: ReviewOnlyAction
+) -> ReviewOnlySuccessorView:
+    require_signed_browser_request(request)
+    db = _db(request)
+    await successor.dispatch(db, task_id, body.version, current_identity(request))
+    return await successor.preview(db, task_id, None)
+
+
+@router.post(_SUCCESSOR_PATH + "/revoke")
+async def api_review_successor_revoke(
+    task_id: int, request: Request, body: ReviewOnlyAction
+) -> ReviewOnlySuccessorView:
+    require_signed_browser_request(request)
+    db = _db(request)
+    await successor.revoke(db, task_id, body.version, current_identity(request))
+    return await successor.preview(db, task_id, None)

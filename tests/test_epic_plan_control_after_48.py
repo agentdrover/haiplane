@@ -162,14 +162,22 @@ def test_order_48_has_separate_typed_readiness():
 
 
 @pytest.fixture
-async def control_candidate(db, spent_reported_rescue, monkeypatch):
+def control_case_task_id():
+    return NEW_TASK
+
+
+@pytest.fixture
+async def control_candidate(
+    db, spent_reported_rescue, monkeypatch, control_case_task_id
+):
+    task_id = control_case_task_id
     owner, order, _, previous = spent_reported_rescue
     project = await repo.resolve_project_for_task(db, previous["task_id"])
     hub = await repo.get_project_by_slug(db, "default")
     await db.execute(
         """INSERT INTO tasks(id,parent_id,task_type,status,project_id,title,dor_passed)
            VALUES (?,?,'task','open',?,'Reported rescue control',1)""",
-        (NEW_TASK, 2488, project["id"]),
+        (task_id, 2488, project["id"]),
     )
     old_pins = json.loads(canary.config.env_get("EPIC_PLAN_CANARY_DELIVERY_PINS", ""))
     pins = old_pins["dependencies"]
@@ -190,7 +198,7 @@ async def control_candidate(db, spent_reported_rescue, monkeypatch):
         }
     )
     for pin in pins:
-        await repo.add_task_dependency(db, NEW_TASK, pin["task_id"])
+        await repo.add_task_dependency(db, task_id, pin["task_id"])
     await db.commit()
 
     async def remote(connection):
@@ -204,14 +212,14 @@ async def control_candidate(db, spent_reported_rescue, monkeypatch):
     monkeypatch.setattr(after_48, "remote_rescue_refusal", remote)
     monkeypatch.setattr(dispatch, "_starting_sha", origin)
     control = {**previous["control"], "incident_order_id": 48}
-    branch = f"task-{NEW_TASK}/control"
+    branch = f"task-{task_id}/control"
     history = await after_48.history_fingerprint(
         db, canary.APPROVAL_TASK, owner.principal_id
     )
     stand = after_48.StandReceipt(
         previous_order=48,
         history_sha256=history,
-        task_id=NEW_TASK,
+        task_id=task_id,
         branch=branch,
         starting_sha=NEW_HEAD,
         hub_release_sha=previous["hub_release_sha"],
@@ -236,7 +244,7 @@ async def control_candidate(db, spent_reported_rescue, monkeypatch):
     }
     target = {
         **previous,
-        "task_id": NEW_TASK,
+        "task_id": task_id,
         "branch": branch,
         "starting_sha": NEW_HEAD,
         "control": control,
@@ -245,7 +253,7 @@ async def control_candidate(db, spent_reported_rescue, monkeypatch):
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CANARY_AFTER_48_STAND_RECEIPT", stand)
     monkeypatch.setenv(
         "HAIPLANE_EPIC_PLAN_CANARY_DELIVERY_PINS",
-        json.dumps({"canary_task_id": NEW_TASK, "dependencies": pins}),
+        json.dumps({"canary_task_id": task_id, "dependencies": pins}),
     )
     return owner, order, target
 

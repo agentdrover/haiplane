@@ -281,19 +281,29 @@ async def dispatch(
     _check_owner(row, owner)
     if row["replacement_dispatch_id"] is not None:
         return await _view_with_dispatch(db, row)
-    context = await _live_source(db, row)
-    snapshot = context.snapshot
-    order = await cursor.prepare_bound_order(
-        db,
-        context.task,
-        context.task["branch"],
-        snapshot.generation,
-        context.dispatch["profile"],
-        snapshot.reviewer_principal_id,
-        snapshot.model,
-    )
-    if order is None or db.in_transaction:
-        raise epic_plan.PlanRefusal("review_only_snapshot_unavailable")
+    try:
+        context = await _live_source(db, row)
+        snapshot = context.snapshot
+        order = await cursor.prepare_bound_order(
+            db,
+            context.task,
+            context.task["branch"],
+            snapshot.generation,
+            context.dispatch["profile"],
+            snapshot.reviewer_principal_id,
+            snapshot.model,
+        )
+        if order is None or db.in_transaction:
+            raise epic_plan.PlanRefusal("review_only_snapshot_unavailable")
+    except epic_plan.PlanRefusal as exc:
+        if exc.reason != "review_only_pre_send_unproven" or db.in_transaction:
+            raise
+        # Another request may have linked its order during the preflight.
+        current = await _require_approval(db, task_id, version)
+        _check_owner(current, owner)
+        if current["replacement_dispatch_id"] is None:
+            raise
+        return await _view_with_dispatch(db, current)
     async with write_transaction(db):
         owner = await epic_plan._authorize(db, identity)
         row = await _require_approval(db, task_id, version)

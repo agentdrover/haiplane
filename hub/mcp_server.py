@@ -4115,14 +4115,21 @@ async def hub_executor_slots() -> CallToolResult:
 
 
 @mcp.tool()
-async def hub_epic_plan(epic_id: int, review_only: bool = False) -> CallToolResult:
-    """Read signed scope and pins. For an issued review-only grant pass its task ID and review_only=true."""
+async def hub_epic_plan(
+    epic_id: int, review_only: bool = False, review_successor: bool = False
+) -> CallToolResult:
+    """Read a signed plan, review_only grant, or review_successor by task ID."""
     path = f"/api/tasks/{epic_id}/epic-plan"
+    if review_only or review_successor:
+        path += "/review-only"
+    if review_successor:
+        path += "/successor"
     try:
-        data = await _api_get(path + "/review-only" if review_only else path)
+        data = await _api_get(path)
     except HubApiError as exc:
         return _error_result(exc)
-    return structured_echo_result(data["version" if review_only else "reason"], **data)
+    key = "version" if review_only or review_successor else "reason"
+    return structured_echo_result(data[key], **data)
 
 
 @mcp.tool()
