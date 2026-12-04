@@ -151,7 +151,7 @@ async def api_review_successor_approve(
     await successor.approve(
         db, task_id, body.version, body.expires_at, current_identity(request)
     )
-    return await successor.preview(db, task_id, None)
+    return await successor.preview(db, task_id, None, version=body.version)
 
 
 @router.post(_SUCCESSOR_PATH + "/dispatch")
@@ -161,7 +161,7 @@ async def api_review_successor_dispatch(
     require_signed_browser_request(request)
     db = _db(request)
     await successor.dispatch(db, task_id, body.version, current_identity(request))
-    return await successor.preview(db, task_id, None)
+    return await successor.preview(db, task_id, None, version=body.version)
 
 
 @router.post(_SUCCESSOR_PATH + "/revoke")
@@ -171,4 +171,4 @@ async def api_review_successor_revoke(
     require_signed_browser_request(request)
     db = _db(request)
     await successor.revoke(db, task_id, body.version, current_identity(request))
-    return await successor.preview(db, task_id, None)
+    return await successor.preview(db, task_id, None, version=body.version)
