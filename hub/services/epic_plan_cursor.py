@@ -12,7 +12,8 @@ import aiosqlite
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hub import config, db as hub_db
-from hub.integrations import local_reviewer, review_snapshot
+from hub import repository as repo
+from hub.integrations import git_ops, local_reviewer, review_snapshot
 from hub.services import (
     epic_plan_cursor_remote as remote,
     epic_plan_gates as gates,
@@ -27,6 +28,83 @@ class RemoteAuthority(BaseModel):
     work_id: int = Field(gt=0)
     dispatch_id: int = Field(gt=0)
     binding: WorkBinding
+
+
+PUBLIC_SNAPSHOT_REPOSITORY = "agentdrover/receipt-split-calculator"
+PUBLIC_SNAPSHOT_MEDIA_TYPE = "application/vnd.haiplane.public-review-snapshot.v1+json"
+_PUBLIC_SNAPSHOT_TASKS = {2377, 2378, 2379, 2380, 2518}
+
+
+class PublicSnapshotRefused(Exception):
+    """The public snapshot is outside the current bound review."""
+
+
+async def public_snapshot_commit(
+    db: aiosqlite.Connection, authority: bytes | None
+) -> str | None:
+    """Negotiate an alternate transport only for an active, immutable pilot source."""
+    from hub.services import epic_plan, epic_plan_review_only
+
+    try:
+        request = RemoteAuthority.model_validate_json(authority or b"")
+    except ValidationError:
+        raise PublicSnapshotRefused from None
+    binding = request.binding
+    if binding.task_id not in _PUBLIC_SNAPSHOT_TASKS:
+        return None
+    task = await repo.get_task(db, binding.task_id)
+    if (
+        binding.phase != "review"
+        or binding.host != "local"
+        or task is None
+        or (task["status"], task["submission_generation"], task["submission_sha"])
+        != ("review", binding.generation, binding.sha)
+    ):
+        raise PublicSnapshotRefused
+    project = await repo.get_project(db, task["project_id"])
+    if (
+        project is None
+        or project["slug"] != binding.project
+        or not project["repo"]
+        or not git_ops.origin_matches_project(
+            "https://github.com/" + PUBLIC_SNAPSHOT_REPOSITORY,
+            project["repo"],
+            project["forge"],
+        )
+    ):
+        return None
+    try:
+        if await epic_plan_review_only.is_replacement(
+            db, binding.task_id, request.work_id
+        ):
+            candidate = await epic_plan_review_only.live_replacement(
+                db, request.work_id, request.dispatch_id, binding
+            )
+            if candidate is None:
+                raise PublicSnapshotRefused
+            if candidate[2] <= epic_plan._now():
+                raise PublicSnapshotRefused
+            return binding.sha
+        decision = await epic_plan.active_decision(db, task_id=binding.task_id)
+    except (epic_plan.PlanRefusal, ValidationError):
+        raise PublicSnapshotRefused from None
+    grant = subscription.grant(decision, binding)
+    work = await gates._one(
+        db,
+        """SELECT w.* FROM epic_plan_work w
+            JOIN review_dispatches r ON r.id=w.review_dispatch_id
+            WHERE w.id=? AND r.id=? AND r.status='active' AND r.channel='local'
+              AND r.task_id=w.task_id AND r.submission_generation=w.generation
+              AND r.reviewer_principal_id=w.principal_id""",
+        (request.work_id, request.dispatch_id),
+    )
+    if (
+        grant is None
+        or work is None
+        or not gates._matches_unsent_review(work, grant, request.dispatch_id)
+    ):
+        raise PublicSnapshotRefused
+    return binding.sha
 
 
 async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> bool:
