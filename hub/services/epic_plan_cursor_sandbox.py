@@ -8,8 +8,9 @@ Hash = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 SandboxFailure = Literal["cursor_account_unverified", "cursor_sandbox_preflight_failed"]
 _MAX_AGE = 30
 _MAX_CLOCK_SKEW = 5
-_HELPER_SHA = "6df8db9360d1f6f1ac27f7524654fd842479a89bb75177845d0926708f72994f"
-_PROFILE_SHA = "6a6a5e78c889d0eb96a5d9d67734e7fa7aebb9f86bdd41a98ad2b41794933357"
+# SHA-256 digests of the approved K8 helper and AppArmor policy files.
+_HELPER_SHA = "6df8db9360d1f6f1ac27f7524654fd842479a89bb75177845d0926708f72994f"  # pragma: allowlist secret
+_PROFILE_SHA = "6a6a5e78c889d0eb96a5d9d67734e7fa7aebb9f86bdd41a98ad2b41794933357"  # pragma: allowlist secret
 _REVIEWER_UID = 994
 
 

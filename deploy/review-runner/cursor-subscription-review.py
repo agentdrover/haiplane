@@ -23,14 +23,15 @@ _RUN_LIMIT = "1800s"
 _SCRATCH = Path("/var/lib/haiplane-cursor-scratch")
 _CLI_RELEASE = Path("/opt/haiplane-cursor-cli/2026.11.22-e9042b2")
 _CLI = Path("/usr/local/libexec/haiplane-cursor-agent")
-_CLI_SHA = "b1c1dbc66cbd9e30ae65f103b6429af86d86281fbb8005f40d72bc4e649a5d8e"
-_NODE_SHA = "e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb"
-_INDEX_SHA = "606b598585bd39772242fd603a00b93b927539663e6252c581d3764d597ff618"
+# SHA-256 digests of the approved K8 runtime and AppArmor policy files.
+_CLI_SHA = "b1c1dbc66cbd9e30ae65f103b6429af86d86281fbb8005f40d72bc4e649a5d8e"  # pragma: allowlist secret
+_NODE_SHA = "e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb"  # pragma: allowlist secret
+_INDEX_SHA = "606b598585bd39772242fd603a00b93b927539663e6252c581d3764d597ff618"  # pragma: allowlist secret
 _HELPER = _CLI_RELEASE / "cursorsandbox"
 _PROFILE = "haiplane-cursor-sandbox-2026.11.22-e9042b2"
 _PROFILE_PATH = Path("/etc/home-infra") / _PROFILE
-_HELPER_SHA = "6df8db9360d1f6f1ac27f7524654fd842479a89bb75177845d0926708f72994f"
-_PROFILE_SHA = "6a6a5e78c889d0eb96a5d9d67734e7fa7aebb9f86bdd41a98ad2b41794933357"
+_HELPER_SHA = "6df8db9360d1f6f1ac27f7524654fd842479a89bb75177845d0926708f72994f"  # pragma: allowlist secret
+_PROFILE_SHA = "6a6a5e78c889d0eb96a5d9d67734e7fa7aebb9f86bdd41a98ad2b41794933357"  # pragma: allowlist secret
 _RESTRICT = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
 _REVIEWER_UID = 994
 
