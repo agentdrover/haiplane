@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import logging
 import os
 import re
 import secrets
 import stat
+import time
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,7 @@ _JOB_NAME = re.compile(r"job-[0-9a-f]{16}")
 _NONCE = re.compile(r"[0-9a-f]{32}")
 _WORKER_KEY = re.compile(r"[0-9a-f]{64}")
 _STARTED = spool_protocol.SPOOL_SUBSCRIPTION_STARTED
+_SANDBOX_LOCK = ".sandbox-readiness.lock"
 log = logging.getLogger(__name__)
 RESULT_CAP = spool_protocol.SPOOL_RESULT_MAX_BYTES
 _PARTS = {
@@ -33,6 +37,26 @@ _PARTS = {
 def configured_key() -> str | None:
     key = config.env_get("EPIC_PLAN_CURSOR_WORKER_KEY", "")
     return key if _WORKER_KEY.fullmatch(key) else None
+
+
+class SandboxPreflightRefused(RuntimeError):
+    """The sandbox receipt could not authorize publication."""
+
+
+@contextlib.contextmanager
+def _sandbox_lock(spool: Path) -> Iterator[None]:
+    fd = os.open(
+        spool / _SANDBOX_LOCK,
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("sandbox readiness lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def heartbeat(
@@ -54,9 +78,10 @@ def heartbeat(
         "sandbox_failure": sandbox_failure,
     }
     try:
-        spool_protocol._write_spool_file(
-            str(spool), spool_protocol.SPOOL_HEARTBEAT, json.dumps(payload).encode()
-        )
+        with _sandbox_lock(spool):
+            spool_protocol._write_spool_file(
+                str(spool), spool_protocol.SPOOL_HEARTBEAT, json.dumps(payload).encode()
+            )
     except OSError:
         return False
     return True
@@ -123,7 +148,9 @@ def _input(path: Path, limit: int) -> tuple[bytes | None, str]:
         return None, "input_unreadable"
 
 
-def _publish_once(path: Path, data: bytes) -> bool:
+def _publish_once(
+    path: Path, data: bytes, before_link: Callable[[], None] | None = None
+) -> bool:
     """Publish only complete bytes. A conflicting writer never replaces the winner."""
     scratch = path.with_name("." + path.name + "-" + secrets.token_hex(8))
     try:
@@ -134,6 +161,8 @@ def _publish_once(path: Path, data: bytes) -> bool:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_link is not None:
+            before_link()
         os.link(scratch, path, follow_symlinks=False)
         parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -281,15 +310,41 @@ def _required_input_refusal(path: Path) -> str:
     return ""
 
 
-def start(spool: Path, job: str, nonce: str, terms: str, now: float) -> bool:
+def start(
+    spool: Path,
+    job: str,
+    nonce: str,
+    terms: str,
+    now: float,
+    before_link: Callable[[], None] | None = None,
+) -> bool:
     """Return a launch permit once. Ambiguous responses never grant another start."""
     path = _directory(spool, job)
     return bool(
         path is not None
         and _may_start(path, nonce, terms, now)
-        and _publish_once(path / _STARTED, nonce.encode("ascii"))
+        and _publish_once(path / _STARTED, nonce.encode("ascii"), before_link)
         and not _present(path / spool_protocol.SPOOL_CANCEL)
     )
+
+
+def start_with_sandbox(
+    spool: Path, job: str, nonce: str, terms: str, receipt: SandboxReceipt
+) -> bool:
+    def require_fresh_receipt() -> None:
+        if not receipt.fresh(time.time()):
+            raise SandboxPreflightRefused
+
+    try:
+        # Heartbeat replaces its file under the same lock. Check the clock
+        # again after persisting the temporary start marker, before its link.
+        with _sandbox_lock(spool):
+            now = time.time()
+            if not sandbox_may_start(spool, receipt, now):
+                raise SandboxPreflightRefused
+            return start(spool, job, nonce, terms, now, require_fresh_receipt)
+    except OSError:
+        return False
 
 
 def may_start(spool: Path, job: str, nonce: str, terms: str, now: float) -> bool:

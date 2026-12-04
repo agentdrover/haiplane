@@ -277,6 +277,43 @@ def test_last_runtime_check_refuses_drift(tmp_path, monkeypatch, changed):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["start-requested", "start-confirmed"])
+async def test_worker_drift_while_persisting_start_never_launches(
+    tmp_path, monkeypatch, marker
+):
+    hub = Hub()
+    runner = Runner()
+    subject = worker(tmp_path, hub, runner)
+    del subject._require_unchanged_sandbox
+    observed_worker = subject.worker_sha
+    original_write = worker_module._durable_write
+
+    def write(path, data, *args):
+        nonlocal observed_worker
+        original_write(path, data, *args)
+        if path.name == marker:
+            observed_worker = "f" * 64
+
+    monkeypatch.setattr(worker_module, "_durable_write", write)
+    monkeypatch.setattr(
+        worker_module,
+        "_same_sandbox_runtime",
+        lambda receipt: receipt["worker"] == observed_worker,
+    )
+    await subject.tick()
+    assert not runner.calls
+    if marker == "start-requested":
+        assert not calls(hub, "start")
+        assert not calls(hub, "finish")
+    else:
+        assert len(calls(hub, "start")) == 1
+        assert (
+            calls(hub, "finish")[0]["result"]["reason"]
+            == "cursor_sandbox_preflight_failed"
+        )
+
+
+@pytest.mark.asyncio
 async def test_unavailable_hub_leaves_the_same_review_waiting(tmp_path):
     hub = Hub(lose="heartbeat")
     runner = Runner()

@@ -492,23 +492,44 @@ async def test_same_hub_review_waits_for_de_and_then_accepts_receipt(
     assert result is not None and result.rc == 0
 
 
-async def test_sandbox_drift_during_authorization_refuses_publication(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("at", ["authorization", "handoff", "expiry"])
+async def test_sandbox_drift_before_atomic_start_refuses_publication(
+    tmp_path, monkeypatch, at
 ):
-    job = submit(tmp_path, authority=b"fixture")
+    job = submit(tmp_path, deadline=NOW + 60, authority=b"fixture")
     proof = SandboxReceipt.model_validate(
         sandbox_payload(NOW, attempt={"job": job, "nonce": FIRST})
     )
     assert remote.heartbeat(tmp_path, TERMS, NOW, proof)
     assert remote.claim(tmp_path, job, FIRST, TERMS, NOW)
 
-    async def authorize(_db, _authority):
+    def revoke_receipt():
         assert remote.heartbeat(
             tmp_path, TERMS, NOW, sandbox_failure="cursor_sandbox_preflight_failed"
         )
+
+    async def authorize(_db, _authority):
+        if at == "authorization":
+            revoke_receipt()
         return True
 
+    original_handoff = epic_plan_cursor_api.run_in_threadpool
+
+    async def interleave(func, *args):
+        if at == "handoff" and func.__name__ in {"start", "start_with_sandbox"}:
+            revoke_receipt()
+        return await original_handoff(func, *args)
+
+    publish = remote._publish_once
+
+    def delay_publish(path, *args):
+        if at == "expiry" and path.name == local.SPOOL_SUBSCRIPTION_STARTED:
+            monkeypatch.setattr(local.time, "time", lambda: NOW + 30)
+        return publish(path, *args)
+
     monkeypatch.setattr(cursor, "authorize_remote_send", authorize)
+    monkeypatch.setattr(epic_plan_cursor_api, "run_in_threadpool", interleave)
+    monkeypatch.setattr(remote, "_publish_once", delay_publish)
     confirm = AsyncMock()
     monkeypatch.setattr(cursor, "confirm_published_remote_send", confirm)
     request = SimpleNamespace(state=SimpleNamespace(db=object()))

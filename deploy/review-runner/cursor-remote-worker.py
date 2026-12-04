@@ -445,7 +445,7 @@ class Worker:
         job.mkdir(mode=0o700)
         return job, identity
 
-    def _prepare(self, job: Path, identity: dict[str, str]) -> None:
+    def _prepare(self, job: Path, identity: dict[str, str]) -> dict[str, Any]:
         self.hub.call("claim", **identity)
         try:
             for part, (name, _limit) in PARTS.items():
@@ -464,12 +464,13 @@ class Worker:
             self._deadline(job)
             receipt = self._sandbox_before_start(identity)
             self._deadline(job)
-            self._require_unchanged_sandbox(receipt)
         except self.runner.JobRejected:
             raise JobRefused from None
         _durable_write(job / "start-requested", b"")
+        self._require_unchanged_sandbox(receipt)
         self.hub.call("start", sandbox=receipt, **identity)
         _durable_write(job / "start-confirmed", b"")
+        return receipt
 
     async def _monitor(self, job: Path, identity: dict[str, str]) -> None:
         while True:
@@ -491,7 +492,7 @@ class Worker:
             (job / "job.json").read_bytes(),
         )
 
-    async def _execute(self, job: Path) -> None:
+    async def _execute(self, job: Path, receipt: dict[str, Any]) -> None:
         try:
             deadline = self._deadline(job)
         except self.runner.JobRejected as exc:
@@ -500,7 +501,10 @@ class Worker:
             marker = Path(self.cfg.scratch) / DEADLINE_MARKER
             _durable_write(marker, f"{deadline}\n".encode(), 0o440)
             try:
+                await asyncio.to_thread(self._require_unchanged_sandbox, receipt)
                 result, _ = await self.runner._execute(self.cfg, str(job))
+            except JobRefused:
+                result = self.runner._outcome("rejected", reason=self.sandbox.failure)
             finally:
                 marker.unlink(missing_ok=True)
         _json_write(job / "result.json", result)
@@ -508,8 +512,8 @@ class Worker:
     async def _prepare_and_execute(self, job: Path, identity: dict[str, str]) -> None:
         monitor = asyncio.create_task(self._monitor(job, identity))
         try:
-            await asyncio.to_thread(self._prepare, job, identity)
-            await self._execute(job)
+            receipt = await asyncio.to_thread(self._prepare, job, identity)
+            await self._execute(job, receipt)
         finally:
             monitor.cancel()
             with contextlib.suppress(asyncio.CancelledError):

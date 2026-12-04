@@ -184,12 +184,13 @@ def _handle(path: Path, profile, op: _Operation) -> Response:
 async def _start(request: Request, path: Path, terms: str, op: _Start) -> Response:
     if await run_in_threadpool(local_reviewer._fresh_drain_marker, str(path)):
         raise _failure(409, "cursor_worker_spool_draining")
-    attempt = op.sandbox.attempt if op.sandbox is not None else None
+    receipt = op.sandbox
+    if receipt is None:
+        raise _failure(409, "cursor_worker_sandbox_preflight_failed")
+    attempt = receipt.attempt
     if attempt is None or (attempt.job, attempt.nonce) != (op.job, op.nonce):
         raise _failure(409, "cursor_worker_sandbox_preflight_failed")
-    if not await run_in_threadpool(
-        spool.sandbox_may_start, path, op.sandbox, time.time()
-    ):
+    if not await run_in_threadpool(spool.sandbox_may_start, path, receipt, time.time()):
         raise _failure(409, "cursor_worker_sandbox_preflight_failed")
     if not await run_in_threadpool(
         spool.may_start, path, op.job, op.nonce, terms, time.time()
@@ -199,15 +200,14 @@ async def _start(request: Request, path: Path, terms: str, op: _Start) -> Respon
     db = getattr(request.state, "db", None) or request.app.state.db
     if authority is None or not await cursor.authorize_remote_send(db, authority):
         raise _failure(409, "cursor_worker_approval_unavailable")
-    if not await run_in_threadpool(
-        spool.sandbox_may_start, path, op.sandbox, time.time()
-    ):
+    try:
+        published = await run_in_threadpool(
+            spool.start_with_sandbox, path, op.job, op.nonce, terms, receipt
+        )
+    except spool.SandboxPreflightRefused:
         # A committed authorization is one-shot. Reconcile it before any retry.
         log.warning("Cursor sandbox readiness changed before publication: %s", op.job)
-        raise _failure(409, "cursor_worker_sandbox_preflight_failed")
-    published = await run_in_threadpool(
-        spool.start, path, op.job, op.nonce, terms, time.time()
-    )
+        raise _failure(409, "cursor_worker_sandbox_preflight_failed") from None
     if not published:
         log.warning("Cursor review start not published after approval: %s", op.job)
         return _checked(False)
