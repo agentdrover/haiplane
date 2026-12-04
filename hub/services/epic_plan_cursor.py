@@ -39,12 +39,38 @@ class PublicSnapshotRefused(Exception):
     """The public snapshot is outside the current bound review."""
 
 
+class PublicSnapshotDeferred(Exception):
+    """The existing recovery awaits its pinned project before requesting start."""
+
+
 def needs_public_snapshot(authority: bytes | None) -> bool:
     try:
         request = RemoteAuthority.model_validate_json(authority or b"")
     except ValidationError:
         return False
     return isinstance(request.binding, ReviewOnlySuccessorBinding)
+
+
+async def _successor_snapshot_commit(
+    db: aiosqlite.Connection,
+    request: RemoteAuthority,
+    binding: ReviewOnlySuccessorBinding,
+) -> str:
+    from hub.services import epic_plan, epic_plan_review_only_successor
+
+    try:
+        allowed = await epic_plan_review_only_successor.allows_public_snapshot(
+            db, request.work_id, request.dispatch_id, binding
+        )
+    except epic_plan.PlanRefusal as exc:
+        if binding.attempt == 4 and exc.reason == "review_only_public_project_changed":
+            raise PublicSnapshotDeferred from None
+        raise PublicSnapshotRefused from None
+    except ValidationError:
+        raise PublicSnapshotRefused from None
+    if not allowed:
+        raise PublicSnapshotRefused
+    return binding.sha
 
 
 async def public_snapshot_commit(
@@ -54,7 +80,6 @@ async def public_snapshot_commit(
     from hub.services import (
         epic_plan,
         epic_plan_review_only,
-        epic_plan_review_only_successor,
     )
 
     try:
@@ -62,6 +87,7 @@ async def public_snapshot_commit(
     except ValidationError:
         raise PublicSnapshotRefused from None
     binding = request.binding
+    recovery = isinstance(binding, ReviewOnlySuccessorBinding) and binding.attempt == 4
     if binding.task_id not in _PUBLIC_SNAPSHOT_TASKS:
         return None
     task = await repo.get_task(db, binding.task_id)
@@ -73,18 +99,15 @@ async def public_snapshot_commit(
         != ("review", binding.generation, binding.sha)
     ):
         raise PublicSnapshotRefused
-    project = await repo.resolve_project_for_task(db, binding.task_id)
-    if project is None or not _is_public_project(project, binding.project):
-        if isinstance(binding, ReviewOnlySuccessorBinding):
-            raise PublicSnapshotRefused
-        return None
-    try:
-        if isinstance(binding, ReviewOnlySuccessorBinding):
-            if not await epic_plan_review_only_successor.allows_public_snapshot(
-                db, request.work_id, request.dispatch_id, binding
-            ):
+    if not recovery:
+        project = await repo.resolve_project_for_task(db, binding.task_id)
+        if project is None or not _is_public_project(project, binding.project):
+            if isinstance(binding, ReviewOnlySuccessorBinding):
                 raise PublicSnapshotRefused
-            return binding.sha
+            return None
+    if isinstance(binding, ReviewOnlySuccessorBinding):
+        return await _successor_snapshot_commit(db, request, binding)
+    try:
         if await epic_plan_review_only.is_replacement(
             db, binding.task_id, request.work_id
         ):

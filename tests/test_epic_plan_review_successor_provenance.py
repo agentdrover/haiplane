@@ -294,6 +294,49 @@ async def test_second_successor_keeps_signature_usable_when_dispatch_repository_
     )
 
 
+async def test_second_successor_retries_only_snapshot_input_for_the_existing_dispatch(
+    client, db, successor_case, monkeypatch
+):
+    case = successor_case
+    _, path, expiry = await prepare_closed_successor(client, db, case, monkeypatch)
+    candidate = await client.get(path, headers=case.owner, params=expiry)
+    assert candidate.status_code == 200, candidate.text
+    version = {"version": candidate.json()["version"]}
+    signed = await client.post(
+        path + "/approve", headers=case.owner, json={**version, **expiry}
+    )
+    assert signed.status_code == 200, signed.text
+    issued = await client.post(path + "/dispatch", headers=case.owner, json=version)
+    assert issued.status_code == 200 and issued.json()["dispatch_id"] == 1613
+    project = await repo.resolve_project_for_task(db, case.flow.task_id)
+    await repo.update_project(db, project["id"], forge="gitverse")
+    await db.commit()
+
+    async def restore_snapshot_route():
+        [still_waiting] = await fetchall(
+            db,
+            "SELECT started_at,published_at,revoked_at FROM epic_plan_review_only_recoveries",
+        )
+        assert tuple(still_waiting) == (None, None, None)
+        await repo.update_project(db, project["id"], forge="github")
+        await db.commit()
+        reused = await client.post(path + "/dispatch", headers=case.owner, json=version)
+        assert reused.status_code == 200 and reused.json()["dispatch_id"] == 1613
+        assert case.worker.await_count == 4
+
+    start, _ = await _worker_job(
+        client,
+        case,
+        1613,
+        public_commit=case.flow.tip,
+        snapshot_status=503,
+        restore_snapshot_route=restore_snapshot_route,
+    )
+    assert (await start()).status_code == 200
+    assert (await start()).status_code == 409
+    case.flow.grok.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("drift", "reason"),
     [
@@ -387,7 +430,7 @@ async def test_second_successor_rechecks_at_start(
                 case,
                 dispatch_id,
                 public_commit=case.flow.tip,
-                snapshot_status=409,
+                snapshot_status=503,
             )
         assert (await start()).status_code == 409
         return

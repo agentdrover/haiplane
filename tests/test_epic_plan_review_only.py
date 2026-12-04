@@ -252,6 +252,7 @@ async def _worker_job(
     *,
     public_commit: str | None = None,
     snapshot_status: int = 200,
+    restore_snapshot_route=None,
 ):
     run = case.worker.await_args.kwargs["subscription_run"]
     prompt = case.worker.await_args.args[4]
@@ -298,7 +299,17 @@ async def _worker_job(
             **holder,
         )
         assert descriptor.status_code == snapshot_status, descriptor.text
-        if snapshot_status == 200:
+        if restore_snapshot_route is not None:
+            await restore_snapshot_route()
+            assert (await call("claim", **holder)).status_code == 200
+            descriptor = await call(
+                "input",
+                part="snapshot",
+                accept=epic_plan_cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE,
+                **holder,
+            )
+            assert descriptor.status_code == 200, descriptor.text
+        if descriptor.status_code == 200:
             assert descriptor.json()["commit"] == public_commit
 
     async def start():

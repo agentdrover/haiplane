@@ -343,10 +343,6 @@ async def _current(
     )
     if proof.runtime.hub_release_sha != context.snapshot.hub_release_sha:
         raise epic_plan.PlanRefusal("review_only_successor_runtime_unverified")
-    if is_recovery and not await _matches_public_project(
-        db, task_id, context.snapshot.project
-    ):
-        raise epic_plan.PlanRefusal("review_only_public_project_changed")
     candidate = ReviewOnlySuccessorSnapshot(
         submission=context.snapshot,
         predecessor_version=predecessor.version,
@@ -363,6 +359,10 @@ async def _current(
     )
     if not closed:
         raise epic_plan.PlanRefusal("review_only_successor_predecessor_unverified")
+    if is_recovery and not await _matches_public_project(
+        db, task_id, context.snapshot.project
+    ):
+        raise epic_plan.PlanRefusal("review_only_public_project_changed")
     return candidate, context
 
 
@@ -643,6 +643,14 @@ async def _checked_grant(
     binding: ReviewOnlySuccessorBinding,
 ) -> ReviewOnlySuccessorGrant:
     signed = ReviewOnlySuccessorSnapshot.model_validate_json(work["signed_snapshot"])
+    permit = grant(signed)
+    if (
+        signed.version != work["signed_version"]
+        or signed.submission.owner_principal_id != work["signed_owner"]
+        or signed.predecessor_dispatch_id != work["signed_predecessor_id"]
+        or permit.binding != binding
+    ):
+        raise epic_plan.PlanRefusal("review_only_signature_mismatch")
     current, _ = await _current(
         db,
         binding.task_id,
@@ -651,14 +659,7 @@ async def _checked_grant(
     )
     if not await _matches_public_project(db, binding.task_id, binding.project):
         raise epic_plan.PlanRefusal("review_only_public_project_changed")
-    permit = grant(current)
-    if (
-        signed != current
-        or signed.version != work["signed_version"]
-        or signed.submission.owner_principal_id != work["signed_owner"]
-        or signed.predecessor_dispatch_id != work["signed_predecessor_id"]
-        or permit.binding != binding
-    ):
+    if signed != current:
         raise epic_plan.PlanRefusal("review_only_signature_mismatch")
     return permit
 
@@ -696,9 +697,11 @@ async def allows_public_snapshot(
 ) -> bool:
     """Check the same signed reservation before sending its source descriptor."""
     work = await _unsent_work(db, work_id, dispatch_id, binding)
-    return work is not None and await _matches_public_project(
-        db, binding.task_id, binding.project
-    )
+    if work is None:
+        return False
+    if not await _matches_public_project(db, binding.task_id, binding.project):
+        raise epic_plan.PlanRefusal("review_only_public_project_changed")
+    return True
 
 
 async def begin_send(
