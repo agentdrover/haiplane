@@ -9,10 +9,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from hub import config
+from hub import config, epic_plan_cursor_api
 from hub.integrations import local_reviewer as local
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_cursor_remote as remote
+from hub.services.epic_plan_cursor_sandbox import SandboxReceipt
+from tests.cursor_sandbox_wire_support import sandbox_payload
 
 NOW = 1795959600
 TERMS = "a" * 64
@@ -314,6 +316,13 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
     assert (await call("heartbeat", account="c" * 64, terms=TERMS)).status_code == 403
     assert (await call("heartbeat", account=account, terms=TERMS)).status_code == 200
     assert local.runner_capabilities(str(tmp_path)).subscription_remote
+    assert (await call("next")).json() == {"job": None}
+
+    async def heartbeat(proof):
+        response = await call("heartbeat", account=account, terms=TERMS, sandbox=proof)
+        assert response.status_code == 200
+
+    proof = sandbox_payload(NOW, attempt=holder)
     for part, name in (
         ("prompt", local.SPOOL_PROMPT),
         ("snapshot", local.SPOOL_SNAPSHOT),
@@ -321,26 +330,51 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
         empty_job = submit(tmp_path, authority=b"fixture bound authority")
         (tmp_path / empty_job / name).write_bytes(b"")
         empty_holder = {"job": empty_job, "nonce": SECOND}
+        empty_proof = sandbox_payload(NOW, attempt=empty_holder)
+        await heartbeat(empty_proof)
         assert (await call("claim", **empty_holder)).status_code == 200
         assert (await call("input", **empty_holder, part=part)).status_code == 409
-        assert (await call("start", **empty_holder)).status_code == 409
+        refused = await call("start", **empty_holder, sandbox=empty_proof)
+        assert refused.json()["detail"]["reason"] == "cursor_worker_operation_refused"
         assert not (tmp_path / empty_job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
     authorize.assert_not_awaited()
+    await heartbeat(proof)
     assert (await call("next")).json() == {"job": job}
     assert (await call("claim", **holder)).status_code == 200
     response = await call("input", **holder, part="prompt")
     assert response.content == b"fixture prompt"
     assert response.headers["X-Content-SHA256"] == sha256(response.content).hexdigest()
     assert response.headers["Cache-Control"] == "no-store"
-    assert (await call("start", job=job, nonce=SECOND)).status_code == 409
+    assert (
+        await call("start", job=job, nonce=SECOND, sandbox=proof)
+    ).status_code == 409
     assert authorize.await_count == 0
-    assert (await call("start", **holder)).status_code == 409
-    assert (await call("start", **holder)).status_code == 200
+    for bad in (
+        None,
+        {**proof, "worker": "f" * 64},
+        {**proof, "checked_at": NOW - 30},
+        {**proof, "helper": "f" * 64},
+        {**proof, "profile": "f" * 64},
+        {**proof, "uid": 993},
+    ):
+        refused = await call("start", **holder, sandbox=bad)
+        assert refused.status_code == 409
+        assert (
+            refused.json()["detail"]["reason"]
+            == "cursor_worker_sandbox_preflight_failed"
+        )
+        assert not (tmp_path / job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+    authorize.assert_not_awaited()
+    assert (await call("start", **holder, sandbox=proof)).status_code == 409
+    assert (await call("start", **holder, sandbox=proof)).status_code == 200
     assert authorize.await_args.args[1] == b"fixture bound authority"
     published.assert_awaited_once()
     assert published.await_args.args[1] == b"fixture bound authority"
-    assert (await call("start", **holder)).status_code == 409
+    assert (await call("start", **holder, sandbox=proof)).status_code == 409
     assert authorize.await_count == 2
+    assert (await call("state", **holder)).status_code == 200
+    await heartbeat({**proof, "checked_at": NOW - 31})
+    assert (await call("next")).json() == {"job": None}
     assert (await call("state", **holder)).status_code == 200
     assert (await call("input", **holder, part="prompt")).status_code == 409
     receipt = dict(
@@ -456,6 +490,36 @@ async def test_same_hub_review_waits_for_de_and_then_accepts_receipt(
     assert remote.finish(tmp_path, job, FIRST, {"status": "ok", "rc": 0})
     result = await waiting
     assert result is not None and result.rc == 0
+
+
+async def test_sandbox_drift_during_authorization_refuses_publication(
+    tmp_path, monkeypatch
+):
+    job = submit(tmp_path, authority=b"fixture")
+    proof = SandboxReceipt.model_validate(
+        sandbox_payload(NOW, attempt={"job": job, "nonce": FIRST})
+    )
+    assert remote.heartbeat(tmp_path, TERMS, NOW, proof)
+    assert remote.claim(tmp_path, job, FIRST, TERMS, NOW)
+
+    async def authorize(_db, _authority):
+        assert remote.heartbeat(
+            tmp_path, TERMS, NOW, sandbox_failure="cursor_sandbox_preflight_failed"
+        )
+        return True
+
+    monkeypatch.setattr(cursor, "authorize_remote_send", authorize)
+    confirm = AsyncMock()
+    monkeypatch.setattr(cursor, "confirm_published_remote_send", confirm)
+    request = SimpleNamespace(state=SimpleNamespace(db=object()))
+    op = epic_plan_cursor_api._Start(
+        action="start", job=job, nonce=FIRST, sandbox=proof
+    )
+    with pytest.raises(epic_plan_cursor_api.HTTPException) as refused:
+        await epic_plan_cursor_api._start(request, tmp_path, TERMS, op)
+    assert refused.value.detail == {"reason": "cursor_worker_sandbox_preflight_failed"}
+    assert not (tmp_path / job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+    confirm.assert_not_awaited()
 
 
 @pytest.mark.asyncio

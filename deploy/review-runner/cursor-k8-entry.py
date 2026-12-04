@@ -67,12 +67,12 @@ def main() -> int:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        timeout=14,
+        timeout=20,
         check=False,
     )
-    if result.returncode != 0 or result.stdout != b"cursor_subscription_ready\n":
+    if result.returncode != 0 or not 1 <= len(result.stdout) <= 1024:
         return 75
-    print(f"cursor_subscription_ready {account}")
+    sys.stdout.buffer.write(result.stdout)
     return 0
 
 

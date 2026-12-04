@@ -26,6 +26,7 @@ from hub import config
 from hub.integrations import local_reviewer
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_cursor_remote as spool
+from hub.services.epic_plan_cursor_sandbox import SandboxFailure, SandboxReceipt
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -44,6 +45,8 @@ class _Heartbeat(_Wire):
     action: Literal["heartbeat"]
     account: Hash
     terms: Hash
+    sandbox: SandboxReceipt | None = None
+    sandbox_failure: SandboxFailure | None = None
 
 
 class _Next(_Wire):
@@ -66,6 +69,7 @@ class _Input(_JobRequest):
 
 class _Start(_JobRequest):
     action: Literal["start"]
+    sandbox: SandboxReceipt | None = None
 
 
 class _State(_JobRequest):
@@ -146,12 +150,16 @@ def _handle(path: Path, profile, op: _Operation) -> Response:
         matches = op.account == profile.account_fingerprint and op.terms == terms
         if not matches:
             raise _failure(403, "cursor_worker_subscription_mismatch")
-        return _checked(spool.heartbeat(path, terms, now))
-    if isinstance(op, _Next):
-        return JSONResponse(
-            {"job": spool.next_job(path, terms, now, only_remote=True)},
-            headers=_NO_STORE,
+        return _checked(
+            spool.heartbeat(path, terms, now, op.sandbox, op.sandbox_failure)
         )
+    if isinstance(op, _Next):
+        job = (
+            spool.next_job(path, terms, now, only_remote=True)
+            if spool.sandbox_receipt(path, now) is not None
+            else None
+        )
+        return JSONResponse({"job": job}, headers=_NO_STORE)
     if isinstance(op, _Start):
         raise _failure(409, "cursor_worker_operation_refused")
     authority = spool.authority_binding(path, op.job)
@@ -176,6 +184,13 @@ def _handle(path: Path, profile, op: _Operation) -> Response:
 async def _start(request: Request, path: Path, terms: str, op: _Start) -> Response:
     if await run_in_threadpool(local_reviewer._fresh_drain_marker, str(path)):
         raise _failure(409, "cursor_worker_spool_draining")
+    attempt = op.sandbox.attempt if op.sandbox is not None else None
+    if attempt is None or (attempt.job, attempt.nonce) != (op.job, op.nonce):
+        raise _failure(409, "cursor_worker_sandbox_preflight_failed")
+    if not await run_in_threadpool(
+        spool.sandbox_may_start, path, op.sandbox, time.time()
+    ):
+        raise _failure(409, "cursor_worker_sandbox_preflight_failed")
     if not await run_in_threadpool(
         spool.may_start, path, op.job, op.nonce, terms, time.time()
     ):
@@ -184,6 +199,12 @@ async def _start(request: Request, path: Path, terms: str, op: _Start) -> Respon
     db = getattr(request.state, "db", None) or request.app.state.db
     if authority is None or not await cursor.authorize_remote_send(db, authority):
         raise _failure(409, "cursor_worker_approval_unavailable")
+    if not await run_in_threadpool(
+        spool.sandbox_may_start, path, op.sandbox, time.time()
+    ):
+        # A committed authorization is one-shot. Reconcile it before any retry.
+        log.warning("Cursor sandbox readiness changed before publication: %s", op.job)
+        raise _failure(409, "cursor_worker_sandbox_preflight_failed")
     published = await run_in_threadpool(
         spool.start, path, op.job, op.nonce, terms, time.time()
     )

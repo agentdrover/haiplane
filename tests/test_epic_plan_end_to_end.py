@@ -34,6 +34,7 @@ from hub.services import (
     review_dispatch,
 )
 from tests import submit_dry_run_support as support
+from tests.cursor_sandbox_wire_support import sandbox_payload
 from tests.test_auto_verdict import _CLEAN_REVIEW
 from tests.test_epic_plan_dispatch import _new_connection
 from tests.test_epic_plan_production_transport import keys as keys, pilot as pilot
@@ -182,12 +183,13 @@ async def build_approved_flow(
     (tmp_path / local_reviewer.SPOOL_HEARTBEAT).write_text(
         json.dumps(
             {
+                "sandbox": sandbox_payload(),
                 "capabilities": {
                     "job_versions": [local_reviewer.JOB_VERSION_SUBSCRIPTION],
                     "subscription_terms_fingerprint": profile.evidence().terms_fingerprint,
                     "subscription_remote": epic_plan_cursor_remote.configured_key()
                     is not None,
-                }
+                },
             }
         )
     )

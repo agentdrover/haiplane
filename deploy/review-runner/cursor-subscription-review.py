@@ -9,8 +9,10 @@ import hmac
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -18,6 +20,19 @@ MODEL = "grok-4.7-high"
 _SAFE_PATH = "/usr/local/bin:/usr/bin:/bin"
 _TIMEOUT = "/usr/bin/timeout"
 _RUN_LIMIT = "1800s"
+_SCRATCH = Path("/var/lib/haiplane-cursor-scratch")
+_CLI_RELEASE = Path("/opt/haiplane-cursor-cli/2026.11.22-e9042b2")
+_CLI = Path("/usr/local/libexec/haiplane-cursor-agent")
+_CLI_SHA = "b1c1dbc66cbd9e30ae65f103b6429af86d86281fbb8005f40d72bc4e649a5d8e"
+_NODE_SHA = "e32e2d16081cf644f88392934288086e7662529d0d43277c34f7aad2207cfafb"
+_INDEX_SHA = "606b598585bd39772242fd603a00b93b927539663e6252c581d3764d597ff618"
+_HELPER = _CLI_RELEASE / "cursorsandbox"
+_PROFILE = "haiplane-cursor-sandbox-2026.11.22-e9042b2"
+_PROFILE_PATH = Path("/etc/home-infra") / _PROFILE
+_HELPER_SHA = "6df8db9360d1f6f1ac27f7524654fd842479a89bb75177845d0926708f72994f"
+_PROFILE_SHA = "6a6a5e78c889d0eb96a5d9d67734e7fa7aebb9f86bdd41a98ad2b41794933357"
+_RESTRICT = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+_REVIEWER_UID = 994
 
 
 def review_environment(home: Path) -> dict[str, str]:
@@ -76,6 +91,106 @@ def _authenticated(binary: str, env: dict[str, str], expected: str) -> bool:
     return hmac.compare_digest(observed, expected)
 
 
+def _pinned(path: Path, mode: int, expected: str) -> bool:
+    if path.resolve(strict=True) != path:
+        return False
+    for parent in path.parents:
+        info = parent.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            return False
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        return (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == 0
+            and stat.S_IMODE(info.st_mode) == mode
+            and hashlib.file_digest(stream, "sha256").hexdigest() == expected
+        )
+
+
+def _sandbox_identity() -> bool:
+    try:
+        return (
+            os.geteuid() == _REVIEWER_UID
+            and _pinned(_CLI, 0o755, _CLI_SHA)
+            and _pinned(_CLI_RELEASE / "node", 0o755, _NODE_SHA)
+            and _pinned(_CLI_RELEASE / "index.js", 0o644, _INDEX_SHA)
+            and _pinned(_HELPER, 0o755, _HELPER_SHA)
+            and _pinned(_PROFILE_PATH, 0o644, _PROFILE_SHA)
+            and _RESTRICT.read_text().strip() == "1"
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _sandbox_preflight() -> bool:
+    if not _sandbox_identity():
+        return False
+    try:
+        if _SCRATCH.resolve(strict=True) != _SCRATCH:
+            return False
+        with tempfile.TemporaryDirectory(prefix="sandbox-check-", dir=_SCRATCH) as path:
+            workspace = Path(path) / "workspace"
+            home = Path(path) / "home"
+            workspace.mkdir(mode=0o700)
+            home.mkdir(mode=0o700)
+            policy = Path(path) / "policy.json"
+            policy.write_text(
+                json.dumps(
+                    {
+                        "sandbox": {
+                            "type": "workspace_readwrite",
+                            "cwd": str(workspace),
+                            "readBoundary": "system",
+                            "hardcodedReadPaths": [],
+                            "networkAccess": False,
+                            "additionalReadwritePaths": [],
+                            "disableTmpWrite": True,
+                        }
+                    }
+                )
+            )
+            mark = subprocess.run(  # nosec B603 - pinned helper, synthetic input only
+                [
+                    str(_HELPER),
+                    "--policy",
+                    str(policy),
+                    "--preflight-only",
+                    "--",
+                    "/usr/bin/true",
+                ],
+                cwd=workspace,
+                env=review_environment(home),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        return mark.returncode == 0 and _sandbox_identity()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _ready_probe(
+    binary: str, env: dict[str, str], account: str
+) -> dict[str, str | int]:
+    if not _authenticated(binary, env, account):
+        return {"account": account, "status": "cursor_account_unverified"}
+    if not _sandbox_preflight():
+        return {"account": account, "status": "cursor_sandbox_preflight_failed"}
+    return {
+        "account": account,
+        "status": "ready",
+        "version": 1,
+        "helper": _HELPER_SHA,
+        "profile": _PROFILE_SHA,
+        "uid": os.geteuid(),
+        "checked_at": int(time.time()),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
@@ -85,7 +200,7 @@ def main() -> int:
     parser.add_argument("--start-before", type=int, default=0)
     args = parser.parse_args()
     if (
-        not args.binary.is_absolute()
+        args.binary != _CLI
         or not args.workspace.is_absolute()
         or not args.workspace.is_dir()
         or not re.fullmatch(r"[0-9a-f]{64}", args.account_fingerprint)
@@ -95,15 +210,18 @@ def main() -> int:
         )
     env = review_environment(Path.home())
     binary = str(args.binary)
+    if args.check_only:
+        print(json.dumps(_ready_probe(binary, env, args.account_fingerprint)))
+        return 0
     if not _authenticated(binary, env, args.account_fingerprint):
         print(
             "Cursor subscription account did not match the configured identity",
             file=sys.stderr,
         )
         return 75
-    if args.check_only:
-        print("cursor_subscription_ready")
-        return 0
+    if not _sandbox_preflight():
+        print("Cursor sandbox preflight failed for the pinned runtime", file=sys.stderr)
+        return 75
     now = time.time()
     if not now < args.start_before <= now + 120:
         print("Cursor subscription review start permission expired", file=sys.stderr)

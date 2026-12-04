@@ -15,6 +15,7 @@ from typing import Any
 
 from hub import config
 from hub.integrations import local_reviewer as spool_protocol
+from hub.services.epic_plan_cursor_sandbox import SandboxFailure, SandboxReceipt
 
 _JOB_NAME = re.compile(r"job-[0-9a-f]{16}")
 _NONCE = re.compile(r"[0-9a-f]{32}")
@@ -34,7 +35,13 @@ def configured_key() -> str | None:
     return key if _WORKER_KEY.fullmatch(key) else None
 
 
-def heartbeat(spool: Path, terms: str, now: float) -> bool:
+def heartbeat(
+    spool: Path,
+    terms: str,
+    now: float,
+    sandbox: SandboxReceipt | None = None,
+    sandbox_failure: SandboxFailure | None = None,
+) -> bool:
     payload = {
         "time": now,
         "capabilities": {
@@ -43,6 +50,8 @@ def heartbeat(spool: Path, terms: str, now: float) -> bool:
             "subscription_terms_fingerprint": terms,
             "subscription_remote": True,
         },
+        "sandbox": sandbox.model_dump() if sandbox is not None else None,
+        "sandbox_failure": sandbox_failure,
     }
     try:
         spool_protocol._write_spool_file(
@@ -51,6 +60,26 @@ def heartbeat(spool: Path, terms: str, now: float) -> bool:
     except OSError:
         return False
     return True
+
+
+def sandbox_receipt(spool: Path, now: float) -> SandboxReceipt | None:
+    raw = _read(spool / spool_protocol.SPOOL_HEARTBEAT, 16384)
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or payload.get("sandbox_failure") is not None:
+            return None
+        receipt = SandboxReceipt.model_validate(payload.get("sandbox"))
+    except ValueError:
+        return None
+    return receipt if receipt.fresh(now) else None
+
+
+def sandbox_may_start(spool: Path, receipt: SandboxReceipt | None, now: float) -> bool:
+    if receipt is None or not receipt.fresh(now):
+        return False
+    return receipt == sandbox_receipt(spool, now)
 
 
 def authority_binding(spool: Path, job: str) -> bytes | None:
