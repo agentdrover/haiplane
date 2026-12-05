@@ -31,7 +31,7 @@ import urllib.request
 import zlib
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NoReturn
 
 ENDPOINT = "https://agenthai.ru/api/subscription-review-runner/v1"
 JOB = re.compile(r"job-[0-9a-f]{16}")
@@ -388,6 +388,13 @@ class Worker:
             self.sandbox = self._probe()
             self.next_sandbox_check = time.monotonic() + SANDBOX_CHECK_INTERVAL
 
+    def _refuse_sandbox(self) -> NoReturn:
+        # A transport error must not replace a known local refusal.
+        with contextlib.suppress(HubUnavailable, JobRefused):
+            self._heartbeat()
+        LOG.warning("Cursor review preflight refused: %s", self.sandbox.failure)
+        raise JobRefused
+
     def _sandbox_before_start(self, identity: dict[str, str]) -> dict[str, Any]:
         current = self._probe()
         receipt, previous = current.receipt, self.sandbox.receipt
@@ -399,10 +406,9 @@ class Worker:
             current = SandboxStatus({**current.receipt, "attempt": identity}, None)
         self.sandbox = current
         self.next_sandbox_check = time.monotonic() + SANDBOX_CHECK_INTERVAL
-        self._heartbeat()
         if current.receipt is None:
-            LOG.warning("Cursor review preflight refused: %s", current.failure)
-            raise JobRefused
+            self._refuse_sandbox()
+        self._heartbeat()
         return current.receipt
 
     def _require_unchanged_sandbox(self, receipt: dict[str, Any]) -> None:
@@ -412,9 +418,7 @@ class Worker:
         ):
             return
         self.sandbox = SandboxStatus()
-        self._heartbeat()
-        LOG.warning("Cursor review preflight refused: %s", self.sandbox.failure)
-        raise JobRefused
+        self._refuse_sandbox()
 
     def _pending(self) -> tuple[Path, dict[str, str]] | None:
         pointer = self.state / "pending.json"
