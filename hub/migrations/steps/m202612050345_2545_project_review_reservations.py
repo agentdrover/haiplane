@@ -60,7 +60,10 @@ MIGRATIONS = [
             reservation_id INTEGER PRIMARY KEY
                 REFERENCES epic_plan_project_review_reservations(id),
             published_at TEXT NOT NULL,
-            sandbox_receipt TEXT NOT NULL
+            sandbox_receipt TEXT NOT NULL,
+            physical_receipt_sha256 TEXT CHECK(
+                physical_receipt_sha256 IS NULL OR length(physical_receipt_sha256)=64
+            )
         )
         """,
     ),

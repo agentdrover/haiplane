@@ -55,12 +55,28 @@ env-токены и chat-pair права решения не дают. Без я
 Для проектного воркера задаются отдельные
 `HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR` и
 `HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_WORKER_KEY`.
-`HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RUNTIME` хранит
-`hub_release_sha`, `cursor_worker_sha256` и `physical_receipt_sha256`
-проверенной офлайн-пары Hub и K8. Воркер использует закреплённый аккаунт
-и отпечаток этого маршрута. Перед подтверждением старта Hub сверяет
-свежую квитанцию песочницы с точной попыткой и записывает её вместе
-с подтверждением публикации.
+Сначала в `HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RUNTIME` задаются
+`hub_release_sha` и `cursor_worker_sha256`. Это режим офлайн-приёмки,
+в котором Hub принимает heartbeat и удерживает очередь закрытой для выдачи
+заказов. Команда `uv run python -m scripts.cursor_project_preflight settings`
+показывает отпечатки аккаунта и протокола для настройки воркера.
+
+При физической проверке сохраните через
+`uv run python -m scripts.cursor_project_preflight capture` две отдельные
+записи Hub: отказ нативной песочницы и затем её успешную проверку. В
+положительной записи видны фактические хэши воркера, helper и профиля и UID.
+В отрицательной записи протокол сообщает причину отказа и ожидаемый хэш
+воркера. Фактическую ревизию отрицательной пробы подтвердите по файлу
+установленного воркера в материалах физической приёмки.
+
+`uv run python -m scripts.cursor_project_preflight assemble refused.json accepted.json`
+выводит квитанцию с обеими записями и объектом `runtime`. После физической
+приёмки в `HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RECEIPT` указывается
+абсолютный путь к этой квитанции, доступной Hub для чтения. В
+`HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RUNTIME` сохраняется объект
+`runtime` с `physical_receipt_sha256`. Hub сверяет обе записи и хэш
+квитанции, а перед подтверждением старта сверяет свежую нативную проверку
+с конкретной попыткой и сохраняет их вместе с подтверждением публикации.
 
 `hp-hub epic-plan project-review-dispatch 2518` и
 `hub_epic_plan(epic_id=2518, project_review_dispatch=true)` используют

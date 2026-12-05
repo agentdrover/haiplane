@@ -23,13 +23,13 @@ from hub.services.epic_plan_cursor_sandbox import Hash, SandboxReceipt
 
 
 class PhysicalRuntime(BaseModel):
-    """Provisioned after offline acceptance of the exact Hub/K8 pair."""
+    """Pinned Hub/K8 pair, with a receipt once offline acceptance passes."""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
     hub_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     cursor_worker_sha256: Hash
-    physical_receipt_sha256: Hash
+    physical_receipt_sha256: Hash | None = None
 
 
 @dataclass(frozen=True)
@@ -105,7 +105,7 @@ def configured_route() -> ProjectRoute | None:
             "owner_managed:cursor_de:v1:"
             + identity.model_dump_json()
             + ":"
-            + runtime.model_dump_json()
+            + runtime.model_dump_json(exclude={"physical_receipt_sha256"})
         ).encode()
     ).hexdigest()
     return ProjectRoute(spool, identity.account_fingerprint, fingerprint, runtime, key)
@@ -115,6 +115,7 @@ def ready_route() -> ProjectRoute | None:
     route = configured_route()
     if (
         route is None
+        or not receipt_matches(route)
         or local_reviewer.runner_problem(route.spool)
         or local_reviewer._fresh_drain_marker(route.spool)
     ):
@@ -133,10 +134,24 @@ def ready_route() -> ProjectRoute | None:
     return route
 
 
+def receipt_matches(route: ProjectRoute) -> bool:
+    from hub.services import epic_plan_project_review_preflight as preflight
+
+    if route.runtime.physical_receipt_sha256 is None:
+        return False
+    value = config.env_get("EPIC_PLAN_CURSOR_PROJECT_REVIEW_RECEIPT", "") or ""
+    if not os.path.isabs(value):
+        return False
+    raw = remote._read(Path(value), 16384)
+    return raw is not None and preflight.matches_configured_runtime(route, raw)
+
+
 def publish_start(
     route: ProjectRoute, job: str, nonce: str, receipt: SandboxReceipt
 ) -> bool:
     """Order the start marker against deploy drain under the spool's lock."""
+    if not receipt_matches(route):
+        return False
     fd = local_reviewer._open_drain_lock(route.spool)
     if fd is None:
         return False
@@ -146,6 +161,8 @@ def publish_start(
             raise local_reviewer.DrainActive(
                 "проектная очередь Cursor закрыта на выкладку"
             )
+        if route != configured_route() or not receipt_matches(route):
+            return False
         return remote.start_with_sandbox(
             Path(route.spool), job, nonce, route.terms_fingerprint, receipt
         )

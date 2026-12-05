@@ -89,8 +89,13 @@ async def dispatch(
         return stored
     try:
         route = transport.ready_route()
-        if route is None or config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT") != "1":
+        if (
+            route is None
+            or route.runtime.physical_receipt_sha256 is None
+            or config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT") != "1"
+        ):
             raise epic_plan.PlanRefusal("project_review_runtime_unverified")
+        proof_digest = route.runtime.physical_receipt_sha256
         current = await evidence.read_evidence(db, task_id)
         task = await source._task(db, task_id)
         order, prior = await _prepare_order(db, task, current)
@@ -154,6 +159,7 @@ async def dispatch(
             reservation_id=reservation.reservation_id,
             dispatch_id=reservation.dispatch_id,
             terms_fingerprint=route.terms_fingerprint,
+            physical_receipt_sha256=proof_digest,
         )
         try:
             await review_dispatch._start_local_run(

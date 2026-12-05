@@ -45,6 +45,8 @@ def test_project_publication_and_drain_share_one_lock(tmp_path, monkeypatch):
 
     monkeypatch.setattr(local_reviewer, "_take_drain_lock", observe_lock)
     monkeypatch.setattr(remote, "start_with_sandbox", sandbox_start)
+    monkeypatch.setattr(transport, "configured_route", lambda: route)
+    monkeypatch.setattr(transport, "receipt_matches", lambda _route: True)
     marker = tmp_path / local_reviewer.SPOOL_DRAIN_MARKER
     with ThreadPoolExecutor() as pool:
         fd = os.open(lock, os.O_CREAT | os.O_RDWR, mode=0o660)

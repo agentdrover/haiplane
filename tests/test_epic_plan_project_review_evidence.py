@@ -13,6 +13,7 @@ from hub.services import epic_plan_canary, epic_plan_cursor
 from hub.services.epic_plan_cursor_sandbox import SandboxReceipt
 from hub.services import epic_plan_project_review_evidence as evidence
 from hub.services import epic_plan_project_review_policy as project_review
+from hub.services import epic_plan_project_review_preflight as preflight
 from hub.services import epic_plan_project_review_reservation as reservations
 from hub.services import epic_plan_project_review_transport as transport
 from hub.services.epic_plan_subscription import CURSOR_REVIEW_MODEL
@@ -557,7 +558,6 @@ async def test_project_dispatch_reaches_one_canonical_report_over_the_worker_api
     runtime = transport.PhysicalRuntime(
         hub_release_sha="a" * 40,
         cursor_worker_sha256="c" * 64,
-        physical_receipt_sha256="d" * 64,
     )
     old_key = config.env_get("EPIC_PLAN_CURSOR_WORKER_KEY")
     assert old_key
@@ -593,12 +593,13 @@ async def test_project_dispatch_reaches_one_canonical_report_over_the_worker_api
             headers=headers if headers is not None else worker_headers,
         )
 
-    async def heartbeat(receipt, headers=None):
+    async def heartbeat(receipt, headers=None, failure=None):
         return await wire(
             "heartbeat",
             account=route.account_fingerprint,
             terms=route.terms_fingerprint,
             sandbox=receipt,
+            sandbox_failure=failure,
             headers=headers,
         )
 
@@ -609,8 +610,24 @@ async def test_project_dispatch_reaches_one_canonical_report_over_the_worker_api
         403,
         404,
     }
+    assert (
+        await heartbeat(None, failure="cursor_sandbox_preflight_failed")
+    ).status_code == 200
+    denied = preflight.capture(route)
     assert (await heartbeat(sandbox_payload())).status_code == 200
-    assert transport.ready_route() == route
+    assert transport.ready_route() is None
+    proof = preflight.assemble(route, denied, preflight.capture(route))
+    receipt_file = tmp_path / "physical-receipt.json"
+    receipt_file.write_text(proof.model_dump_json())
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RECEIPT", str(receipt_file)
+    )
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RUNTIME",
+        proof.runtime.model_dump_json(),
+    )
+    route = transport.ready_route()
+    assert route is not None
 
     staged = asyncio.Event()
     wait_remote = local_reviewer._await_remote_review
@@ -667,13 +684,18 @@ async def test_project_dispatch_reaches_one_canonical_report_over_the_worker_api
     authority_path.write_text(stale.model_dump_json())
     assert (await wire("start", **attempt, sandbox=receipt)).status_code == 409
     assert not (await reservations.read_status(db, 2518)).reservation.started_at
+    wrong_proof = bound.model_copy(update={"physical_receipt_sha256": "0" * 64})
+    authority_path.write_text(wrong_proof.model_dump_json())
+    assert (await wire("start", **attempt, sandbox=receipt)).status_code == 409
     authority_path.write_text(bound.model_dump_json())
     started = await wire("start", **attempt, sandbox=receipt)
     assert started.status_code == 200, started.text
     assert (await wire("start", **attempt, sandbox=receipt)).status_code == 409
     [stored] = await fetchall(
-        db, "SELECT sandbox_receipt FROM epic_plan_project_review_publications"
+        db,
+        "SELECT sandbox_receipt, physical_receipt_sha256 FROM epic_plan_project_review_publications",
     )
+    assert stored["physical_receipt_sha256"] == proof.runtime.physical_receipt_sha256
     assert json.loads(stored["sandbox_receipt"]) == sandbox_payload(
         now=receipt["checked_at"]
     )
@@ -702,6 +724,10 @@ async def test_project_dispatch_reaches_one_canonical_report_over_the_worker_api
         "cancelled": False,
         "reason": "",
     }
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RUNTIME", runtime.model_dump_json()
+    )
+    assert (await wire("state", **attempt)).status_code == 200
     assert (await wire("finish", **attempt, result=result)).status_code == 200
     await review_dispatch.wait_for_local_runs()
     [done] = await fetchall(

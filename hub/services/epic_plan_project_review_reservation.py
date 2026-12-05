@@ -30,6 +30,7 @@ class ProjectAuthority(BaseModel):
     sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     policy_version: Hash
     terms_fingerprint: Hash
+    physical_receipt_sha256: Hash
 
 
 class Reservation(BaseModel):
@@ -40,6 +41,7 @@ class Reservation(BaseModel):
     reserved_at: AwareDatetime
     started_at: AwareDatetime | None
     published_at: AwareDatetime | None = None
+    physical_receipt_sha256: Hash | None = None
 
 
 class EvidenceStatus(evidence.ProjectReviewEvidence):
@@ -52,7 +54,7 @@ async def _lookup(db: aiosqlite.Connection, task_id: int) -> aiosqlite.Row | Non
         raise epic_plan.PlanRefusal("review_only_target_mismatch", 404)
     return await source.one(
         db,
-        """SELECT r.id AS reservation_id, r.*, p.published_at
+        """SELECT r.id AS reservation_id, r.*, p.published_at, p.physical_receipt_sha256
              FROM epic_plan_project_review_reservations r
              LEFT JOIN epic_plan_project_review_publications p ON p.reservation_id=r.id
             WHERE r.task_id=? AND r.generation=?""",
@@ -290,12 +292,13 @@ async def confirm_publication(
             return False
         await db.execute(
             """INSERT INTO epic_plan_project_review_publications
-                       (reservation_id,published_at,sandbox_receipt)
-               VALUES (?,?,?)""",
+                       (reservation_id,published_at,sandbox_receipt,physical_receipt_sha256)
+               VALUES (?,?,?,?)""",
             (
                 row["reservation_id"],
                 confirmed_at.isoformat(),
                 sandbox.model_dump_json(exclude={"attempt"}),
+                binding.physical_receipt_sha256 if binding is not None else None,
             ),
         )
         return True

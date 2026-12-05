@@ -182,7 +182,9 @@ def _handle(
     if not authority:
         raise _failure(409, "cursor_worker_operation_refused")
     if project is not None:
-        _project_binding(authority, project)
+        _project_binding(
+            authority, project, after_start=isinstance(op, (_State, _Finish))
+        )
     if isinstance(op, _Claim):
         return _checked(spool.claim(path, op.job, op.nonce, terms, now))
     if isinstance(op, _Input):
@@ -202,7 +204,10 @@ def _handle(
 
 
 def _project_binding(
-    authority: bytes | None, route: project_transport.ProjectRoute
+    authority: bytes | None,
+    route: project_transport.ProjectRoute,
+    *,
+    after_start: bool = False,
 ) -> project_reservation.ProjectAuthority:
     try:
         bound = project_reservation.ProjectAuthority.model_validate_json(
@@ -213,6 +218,13 @@ def _project_binding(
     if (
         bound.terms_fingerprint != route.terms_fingerprint
         or route != project_transport.configured_route()
+        or (
+            not after_start
+            and (
+                bound.physical_receipt_sha256 != route.runtime.physical_receipt_sha256
+                or not project_transport.receipt_matches(route)
+            )
+        )
     ):
         raise _failure(409, "cursor_worker_approval_unavailable")
     return bound
@@ -266,7 +278,11 @@ async def _start(
         return _checked(False)
     if bound is None:
         return _checked(await cursor.confirm_published_remote_send(db, authority))
-    if project != project_transport.configured_route():
+    if (
+        project is None
+        or project != project_transport.configured_route()
+        or not project_transport.receipt_matches(project)
+    ):
         raise _failure(409, "cursor_worker_approval_unavailable")
     try:
         return _checked(
