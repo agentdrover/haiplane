@@ -209,7 +209,10 @@ def _same_submission(a: ReviewOnlySnapshot, b: ReviewOnlySnapshot) -> bool:
 
 
 async def _closed_successor(
-    db: aiosqlite.Connection, submission: ReviewOnlySnapshot
+    db: aiosqlite.Connection,
+    submission: ReviewOnlySnapshot,
+    *,
+    historical_authority_source: str | None = None,
 ) -> bool:
     """Prove the exact revoked #1612, including its original closed ancestor."""
     row = await source.one(
@@ -258,9 +261,14 @@ async def _closed_successor(
     ):
         return False
     permit = grant(previous)
+    authority_source = (
+        spend.source_for(permit)
+        if historical_authority_source is None
+        else historical_authority_source
+    )
     return bool(
         row["authority_ref"] == permit.reference
-        and row["authority_source"] == spend.source_for(permit)
+        and row["authority_source"] == authority_source
         and await closed_predecessor(db, previous) is not None
     )
 
@@ -513,7 +521,12 @@ async def _insert_dispatch(db, signed, context, order):
         )
     except ValueError:
         raise epic_plan.PlanRefusal("review_only_previous_code_live") from None
-    bound = review_only._pin_report(cursor.bind_order_access(order, permit), submission)
+    bound = review_only.pin_report(
+        cursor.bind_order_access(order, permit),
+        generation=submission.generation,
+        sha=submission.sha,
+        model=submission.model,
+    )
     dispatch_id, _ = await review_dispatch._insert_local_dispatch(
         db,
         context.task,

@@ -43,16 +43,25 @@ PARTS = {
     "snapshot": ("src.tar", 64 * 1024 * 1024),
 }
 JOB_INPUTS = tuple(name for name, _limit in PARTS.values())
-DEADLINE_MARKER = ".subscription-start-before"
 SCRATCH = "/var/lib/haiplane-cursor-scratch"
 REMOTE_TIMEOUT = 12
 HEARTBEAT_INTERVAL = 5
 SANDBOX_CHECK_INTERVAL = 15
 SANDBOX_FAILED = "cursor_sandbox_preflight_failed"
+SANDBOX_CHECK_UNAVAILABLE = "cursor_sandbox_check_unavailable"
 ACCOUNT_UNVERIFIED = "cursor_account_unverified"
 SANDBOX_HELPER = Path("/opt/haiplane-cursor-cli/2026.11.22-e9042b2/cursorsandbox")
 SANDBOX_PROFILE = Path("/etc/home-infra/haiplane-cursor-sandbox-2026.11.22-e9042b2")
 APPARMOR_RESTRICT = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+CURSOR_CHECK_ENTRY = Path("/usr/local/libexec/haiplane-cursor-de-check")
+CURSOR_REVIEW_ENTRY = Path("/usr/local/libexec/haiplane-cursor-de-review")
+CURSOR_RUNNER = Path(__file__).with_name("haiplane-review-runner.py")
+CURSOR_UNPACKER = Path(__file__).with_name("snapshot_unpack.py")
+CURSOR_WRAPPER = Path(__file__).with_name("cursor-subscription-review.py")
+CURSOR_ENTRY_SHA = "f4f8147d5e5edc3b47f594a4d1941e1613d3904b9861b1e39ffc79abfd7d78b0"  # pragma: allowlist secret
+CURSOR_RUNNER_SHA = "9fa7b4a285cc48cf459e46f80598ce0f2f89c414cac9cfa9b391c3d4ebacd97b"  # pragma: allowlist secret
+CURSOR_UNPACKER_SHA = "bfe8660a4b2a66becc0d384a3d5f940221886ff09bc53d6c558736d7b7a5d7ac"  # pragma: allowlist secret
+CURSOR_WRAPPER_SHA = "edce6eae8c787aaa90b9593e2f9aec57cc54dd3911b925cc3bbc1430695eff96"  # pragma: allowlist secret
 LOG = logging.getLogger("cursor-remote-worker")
 PUBLIC_SNAPSHOT_MEDIA_TYPE = "application/vnd.haiplane.public-review-snapshot.v1+json"
 PUBLIC_SNAPSHOT_REPOSITORY = "agentdrover/receipt-split-calculator"
@@ -72,7 +81,7 @@ class JobRefused(Exception):
 
 class SandboxStatus(NamedTuple):
     receipt: dict[str, Any] | None = None
-    failure: str | None = SANDBOX_FAILED
+    failure: str | None = SANDBOX_CHECK_UNAVAILABLE
 
 
 class PublicSnapshotReference(NamedTuple):
@@ -358,27 +367,47 @@ def _json_write(path: Path, value: Any) -> None:
 
 
 class Worker:
-    def __init__(self, state: Path, hub: Hub, runner: Any, cfg: Any, account: str):
+    def __init__(
+        self,
+        state: Path,
+        hub: Hub,
+        runner: Any,
+        cfg: Any,
+        account: str,
+        *,
+        project_review: bool = False,
+    ):
         self.state = state
         self.hub = hub
         self.runner = runner
         self.cfg = cfg
         self.account = account
+        self.project_review = project_review
         self.worker_sha = _worker_digest()
         self.sandbox = SandboxStatus()
         self.next_sandbox_check = 0.0
         self._heartbeat_lock = threading.Lock()
 
+    def _sandbox_failure_for_wire(self, failure: str | None) -> str | None:
+        if not self.project_review and failure == SANDBOX_CHECK_UNAVAILABLE:
+            return SANDBOX_FAILED
+        return failure
+
     def _heartbeat(self) -> None:
         with self._heartbeat_lock:
             receipt, failure = self.sandbox
-            self.hub.call(
-                "heartbeat",
-                account=self.account,
-                terms=self.cfg.subscription_terms_fingerprint,
-                sandbox=receipt,
-                sandbox_failure=failure,
-            )
+            fields = {
+                "account": self.account,
+                "terms": self.cfg.subscription_terms_fingerprint,
+                "sandbox": receipt,
+                "sandbox_failure": self._sandbox_failure_for_wire(failure),
+            }
+            if self.project_review and failure == SANDBOX_FAILED:
+                if _same_worker_revision(self.worker_sha):
+                    fields["sandbox_worker_sha256"] = self.worker_sha
+                else:
+                    fields["sandbox_failure"] = SANDBOX_CHECK_UNAVAILABLE
+            self.hub.call("heartbeat", **fields)
 
     def _probe(self) -> SandboxStatus:
         return _check_cursor_account(self.cfg, self.account, self.worker_sha)
@@ -498,19 +527,14 @@ class Worker:
 
     async def _execute(self, job: Path, receipt: dict[str, Any]) -> None:
         try:
-            deadline = self._deadline(job)
+            self._deadline(job)
+            await asyncio.to_thread(self._require_unchanged_sandbox, receipt)
+            result, _ = await self.runner._execute(self.cfg, str(job))
         except self.runner.JobRejected as exc:
             result = self.runner._outcome("rejected", reason=str(exc)[:300])
-        else:
-            marker = Path(self.cfg.scratch) / DEADLINE_MARKER
-            _durable_write(marker, f"{deadline}\n".encode(), 0o440)
-            try:
-                await asyncio.to_thread(self._require_unchanged_sandbox, receipt)
-                result, _ = await self.runner._execute(self.cfg, str(job))
-            except JobRefused:
-                result = self.runner._outcome("rejected", reason=self.sandbox.failure)
-            finally:
-                marker.unlink(missing_ok=True)
+        except JobRefused:
+            failure = self._sandbox_failure_for_wire(self.sandbox.failure)
+            result = self.runner._outcome("rejected", reason=failure)
         _json_write(job / "result.json", result)
 
     async def _prepare_and_execute(self, job: Path, identity: dict[str, str]) -> None:
@@ -580,8 +604,11 @@ def _credential(path: Path) -> str:
 
 
 def _runner() -> Any:
-    path = Path(__file__).resolve().with_name("haiplane-review-runner.py")
-    spec = importlib.util.spec_from_file_location("haiplane_review_runner", path)
+    if not _same_cursor_launch_files():
+        raise ValueError("Cursor launch files must match the worker revision")
+    spec = importlib.util.spec_from_file_location(
+        "haiplane_review_runner", CURSOR_RUNNER
+    )
     if spec is None or spec.loader is None:
         raise ValueError("review runner module is missing")
     module = importlib.util.module_from_spec(spec)
@@ -595,14 +622,45 @@ def _file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _same_cursor_launch_files() -> bool:
+    files = (
+        (CURSOR_RUNNER, CURSOR_RUNNER_SHA, 0o644),
+        (CURSOR_UNPACKER, CURSOR_UNPACKER_SHA, 0o644),
+        (CURSOR_WRAPPER, CURSOR_WRAPPER_SHA, 0o644),
+        (CURSOR_CHECK_ENTRY, CURSOR_ENTRY_SHA, 0o755),
+        (CURSOR_REVIEW_ENTRY, CURSOR_ENTRY_SHA, 0o755),
+    )
+    try:
+        for path, digest, mode in files:
+            info = path.lstat()
+            if (
+                info.st_uid != 0
+                or not stat.S_ISREG(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != mode
+                or _file_digest(path) != digest
+            ):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _worker_digest() -> str:
     return _file_digest(Path(__file__))
+
+
+def _same_worker_revision(expected: str) -> bool:
+    try:
+        return _worker_digest() == expected
+    except OSError:
+        return False
 
 
 def _same_sandbox_runtime(receipt: dict[str, Any]) -> bool:
     try:
         return (
             receipt["worker"] == _worker_digest()
+            and _same_cursor_launch_files()
             and SANDBOX_HELPER.resolve(strict=True) == SANDBOX_HELPER
             and receipt["helper"] == _file_digest(SANDBOX_HELPER)
             and SANDBOX_PROFILE.resolve(strict=True) == SANDBOX_PROFILE
@@ -626,6 +684,8 @@ def _sandbox_result(
         return SandboxStatus(failure=ACCOUNT_UNVERIFIED)
     if payload.get("status") == ACCOUNT_UNVERIFIED:
         return SandboxStatus(failure=ACCOUNT_UNVERIFIED)
+    if payload == {"account": account, "status": SANDBOX_FAILED}:
+        return SandboxStatus(failure=SANDBOX_FAILED)
     fields = {"version", "helper", "profile", "uid", "checked_at"}
     if payload.get("status") != "ready" or set(payload) != fields | {
         "status",
@@ -654,10 +714,10 @@ def _check_cursor_account(cfg: Any, account: str, worker_sha: str) -> SandboxSta
         return SandboxStatus()
     try:
         began = time.time()
-        if _worker_digest() != worker_sha:
+        if _worker_digest() != worker_sha or not _same_cursor_launch_files():
             return SandboxStatus()
         result = subprocess.run(
-            [*cfg.argv[:4], "/usr/local/libexec/haiplane-cursor-de-check"],
+            [*cfg.argv[:4], str(CURSOR_CHECK_ENTRY)],
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -669,6 +729,7 @@ def _check_cursor_account(cfg: Any, account: str, worker_sha: str) -> SandboxSta
             result.returncode != 0
             or len(result.stdout) > 1024
             or _worker_digest() != worker_sha
+            or not _same_cursor_launch_files()
         ):
             return SandboxStatus()
         return _sandbox_result(json.loads(result.stdout), account, worker_sha, began)
@@ -725,6 +786,7 @@ def main() -> int:
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--account-fingerprint", required=True)
     parser.add_argument("--public-snapshot", action="store_true")
+    parser.add_argument("--project-review", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     _assert_de()
@@ -744,7 +806,14 @@ def main() -> int:
         raise ValueError("dedicated Cursor terms and scratch directory are required")
     validator = _snapshot_validator(runner, cfg) if args.public_snapshot else None
     hub = Hub(_credential(args.credential), public_snapshot=validator)
-    worker = Worker(args.state, hub, runner, cfg, args.account_fingerprint)
+    worker = Worker(
+        args.state,
+        hub,
+        runner,
+        cfg,
+        args.account_fingerprint,
+        project_review=args.project_review,
+    )
     fd = os.open(
         args.state / "worker.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
     )

@@ -90,6 +90,17 @@ class SnapshotArchive:
 
 
 @dataclass(frozen=True)
+class SubscriptionJob:
+    terms_fingerprint: str
+    start_before: int
+    authority: bytes | None = None
+    dispatch_id: int | None = None
+    sha: str = ""
+    generation: int = 0
+    retain_unconfirmed_start: bool = False
+
+
+@dataclass(frozen=True)
 class CIProbeResult:
     """A CI probe outcome plus a stable, machine-usable reason (#419)."""
 

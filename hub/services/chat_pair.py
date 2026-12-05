@@ -514,7 +514,12 @@ _SLOT_ORDER_GUARD: Final[str] = (
 
 _SPEND_CODE_SQL: Final[str] = (
     "UPDATE chat_pair_codes SET redeemed_at = datetime('now') "  # nosec B608 - constants
-    "WHERE id = ? AND redeemed_at IS NULL" + _SLOT_ORDER_GUARD
+    "WHERE id = ? AND redeemed_at IS NULL"
+    + _SLOT_ORDER_GUARD
+    + " AND NOT EXISTS (SELECT 1 FROM epic_plan_project_review_reservations r "
+    "WHERE r.reviewer_code_id=chat_pair_codes.id "
+    "AND NOT EXISTS (SELECT 1 FROM epic_plan_project_review_publications p "
+    "WHERE p.reservation_id=r.id))"
 )
 
 

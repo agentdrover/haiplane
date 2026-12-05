@@ -19,9 +19,9 @@
 # for running LOCAL deep reviews (up to ONE budget, DRAIN_BUDGET_SECONDS, 1800 s)
 # and to keep new local orders out meanwhile. The marker that does this is kept
 # alive by a background renewer until the health check is over, and removed on
-# success, failure and signals (only our own). The drain never fails the deploy:
-# its outcome is one log line, `drain ok`, `drain timeout (...)` or
-# `drain degraded (...)`. The rsync, pip and restart times are NOT part of the
+# success, failure and signals (only our own). Ordinary local review keeps its
+# best-effort drain. An enabled project Cursor queue blocks deploy on timeout
+# or degraded drain. The rsync, pip and restart times are NOT part of the
 # guarantee. The drain script is read from staging (the CI rsync has already put
 # it there) and run as the hub's unix user, because the spool belongs to it.
 #
@@ -110,7 +110,9 @@ DRAIN_OWNER="${DRAIN_OWNER:-deploy-$(date +%s)-$$}"
 DRAIN_DEADLINE="${DRAIN_DEADLINE:-$(($(date +%s) + DRAIN_BUDGET_SECONDS))}"
 DRAIN_ON=0
 DRAIN_CHILD=""
-RENEW_PID=""
+DRAIN_SPOOLS=()
+DRAIN_REQUIRED=()
+RENEW_PIDS=()
 RENEW_LOG=""
 LIVE_DIR=""
 BACKUP_LIVE=""
@@ -123,15 +125,17 @@ BACKUP_LIVE=""
 # LIVENESS IS A CHANNEL, NOT A PID. This script runs as the deploy user and the
 # drain as the hub's user; kill(2) across them is EPERM (and the sudo process
 # itself is root's), which a `kill -0` check reads as "dead". So the long drain
-# commands get a fifo as stdin and this script holds its write end open (fd 7
-# for the renewer, fd 8 for the current step). Closing it - or dying, under any
+# commands get a fifo as stdin and this script holds its write end open (fds
+# 4–7 for the renewers, fd 8 for the current step). Closing it - or dying, under any
 # uid - gives EOF, and the drain side stops and takes its own marker back.
 drain_run() {
-  local envs=("DRAIN_OWNER=$DRAIN_OWNER" "DRAIN_DEADLINE=$DRAIN_DEADLINE" "DRAIN_BUDGET_SECONDS=$DRAIN_BUDGET_SECONDS")
+  local spool="$1" required="$2"
+  shift 2
+  local envs=("DRAIN_OWNER=$DRAIN_OWNER" "DRAIN_DEADLINE=$DRAIN_DEADLINE" "DRAIN_BUDGET_SECONDS=$DRAIN_BUDGET_SECONDS"
+    "HAIPLANE_LOCAL_REVIEW_SPOOL_DIR=$spool" "DRAIN_REQUIRE_IDLE=$required")
   local name
   for name in DRAIN_TTL_SECONDS DRAIN_RENEW_SECONDS DRAIN_POLL_SECONDS \
-    DRAIN_PROGRESS_SECONDS DRAIN_MAX_HOLD_SECONDS DRAIN_STDIN_LIVENESS \
-    HAIPLANE_LOCAL_REVIEW_SPOOL_DIR; do
+    DRAIN_PROGRESS_SECONDS DRAIN_MAX_HOLD_SECONDS DRAIN_STDIN_LIVENESS; do
     if [ -n "${!name:-}" ]; then
       envs+=("$name=${!name}")
     fi
@@ -143,11 +147,11 @@ drain_run() {
 # at once instead of after a foreground wait of up to the whole budget. The
 # waiting commands carry the liveness channel; `release` is short and does not.
 drain_step() {
-  local rc=0
-  case "$1" in
+  local cmd="$1" spool="$2" required="$3" rc=0
+  case "$cmd" in
     acquire | recheck)
       mkfifo "$LIVE_DIR/step"
-      DRAIN_STDIN_LIVENESS=1 drain_run "$@" <"$LIVE_DIR/step" &
+      DRAIN_STDIN_LIVENESS=1 drain_run "$spool" "$required" "$cmd" 4>&- 5>&- 6>&- 7>&- <"$LIVE_DIR/step" &
       DRAIN_CHILD=$!
       exec 8>"$LIVE_DIR/step"
       wait "$DRAIN_CHILD" || rc=$?
@@ -155,29 +159,36 @@ drain_step() {
       rm -f "$LIVE_DIR/step"
       ;;
     *)
-      drain_run "$@" </dev/null &
+      drain_run "$spool" "$required" "$cmd" </dev/null &
       DRAIN_CHILD=$!
       wait "$DRAIN_CHILD" || rc=$?
       ;;
   esac
   DRAIN_CHILD=""
   if [ "$rc" -ne 0 ]; then
-    echo "drain degraded (команда '$1' не отработала, rc=$rc: sudo -u $SERVICE_USER bash недоступен или скрипт упал)"
+    echo "drain degraded (команда '$cmd' для $spool не отработала, rc=$rc)"
+    [ "$required" = 0 ] || return "$rc"
   fi
   return 0
 }
 
 drain_cleanup() {
-  local code=$?
+  local code=$? index
   trap - EXIT
   if [ -n "$DRAIN_CHILD" ]; then
     # EOF, not a signal: the child is the hub user's (and sudo is root's).
     exec 8>&-
     wait "$DRAIN_CHILD" 2>/dev/null || true
   fi
-  if [ -n "$RENEW_PID" ]; then
-    exec 7>&-
-    wait "$RENEW_PID" 2>/dev/null || true
+  if [ -n "${RENEW_PIDS[0]:-}" ]; then
+    exec 4>&- 5>&- 6>&- 7>&-
+    for index in "${!RENEW_PIDS[@]}"; do
+      # A child still opening the FIFO cannot receive EOF without a writer.
+      if [ ! -e "$LIVE_DIR/renew-ready.$index" ]; then
+        kill "${RENEW_PIDS[$index]}" 2>/dev/null || true
+      fi
+      wait "${RENEW_PIDS[$index]}" 2>/dev/null || true
+    done
     if ! grep -q 'stopped by parent EOF\|drain degraded' "$RENEW_LOG" 2>/dev/null; then
       echo "drain degraded (продление маркера оборвалось до конца выкладки: окно запрета не гарантировано)"
     fi
@@ -186,7 +197,9 @@ drain_cleanup() {
     cat "$RENEW_LOG"
   fi
   if [ "$DRAIN_ON" = 1 ]; then
-    drain_step release || true
+    for index in "${!DRAIN_SPOOLS[@]}"; do
+      drain_step release "${DRAIN_SPOOLS[$index]}" "${DRAIN_REQUIRED[$index]}" || true
+    done
   fi
   [ -z "$RENEW_LOG" ] || rm -f "$RENEW_LOG"
   [ -z "$LIVE_DIR" ] || rm -rf "$LIVE_DIR"
@@ -198,6 +211,94 @@ trap drain_cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT HUP
 
+# Value of VAR from KEY=VALUE lines on stdin: the last one, outer quotes removed.
+env_value() {
+  sed -n "s/^$1=//p" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+
+add_drain_spool() {
+  local spool="$1" required="$2" i
+  [ -n "$spool" ] || return 0
+  if [ "$required" = 1 ] && [[ "$spool" != /* ]]; then
+    echo "drain degraded (каталог проектной очереди Cursor должен быть абсолютным)" >&2
+    return 1
+  fi
+  for i in "${!DRAIN_SPOOLS[@]}"; do
+    if [ "$spool" = "${DRAIN_SPOOLS[$i]}" ] || [ "$spool" -ef "${DRAIN_SPOOLS[$i]}" ]; then
+      [ "$required" = 0 ] || DRAIN_REQUIRED[i]=1
+      return 0
+    fi
+  done
+  DRAIN_SPOOLS+=("$spool")
+  DRAIN_REQUIRED+=("$required")
+}
+
+discover_project_drain_spools() {
+  local key=HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR pid spool line file assignment
+  add_drain_spool "${!key:-}" 1
+  pid="$(systemctl show haiplane-hub -p MainPID --value 2>/dev/null || true)"
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+    spool="$(sudo -n cat "/proc/$pid/environ" 2>/dev/null | tr '\0' '\n' | env_value "$key" || true)"
+    add_drain_spool "$spool" 1
+  fi
+  spool="$(systemctl show haiplane-hub -p Environment --value 2>/dev/null |
+    tr ' ' '\n' | env_value "$key" || true)"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    file="${line%% (ignore_errors=*}"
+    file="${file#-}"
+    if assignment="$(sudo -n cat "$file" 2>/dev/null |
+      sed -n "/^[[:space:]]*$key=/s/^[[:space:]]*//p" | tail -n 1)"; then
+      if [ -n "$assignment" ]; then
+        spool="$(printf '%s\n' "$assignment" | env_value "$key")"
+      fi
+    elif [[ "$line" != *"(ignore_errors=yes)" ]] && [ -n "${DRAIN_SPOOLS[0]:-}$spool" ]; then
+      echo "drain degraded (не прочитан EnvironmentFile проектной очереди Cursor)" >&2
+      return 1
+    fi
+  done < <(systemctl show haiplane-hub -p EnvironmentFiles --value 2>/dev/null || true)
+  add_drain_spool "$spool" 1
+}
+
+renew_reader_ready() {
+  local index="$1" pid="${RENEW_PIDS[$1]}"
+  while [ ! -e "$LIVE_DIR/renew-ready.$index" ]; do
+    if ! kill -0 "$pid" 2>/dev/null || [ "$(date +%s)" -ge "$DRAIN_DEADLINE" ]; then
+      return 1
+    fi
+    sleep 0.1 7>&-
+  done
+  kill -0 "$pid" 2>/dev/null
+}
+
+require_project_renewer() {
+  local index="$1"
+  if [ "${DRAIN_REQUIRED[$index]}" = 1 ] && ! renew_reader_ready "$index"; then
+    echo "drain degraded (продлитель проектной очереди Cursor недоступен)" >&2
+    return 1
+  fi
+}
+
+start_drain_renewer() {
+  local index="$1" fifo="$LIVE_DIR/renew.$1"
+  mkfifo "$fifo"
+  (
+    : >"$LIVE_DIR/renew-ready.$index"
+    DRAIN_STDIN_LIVENESS=1 drain_run "${DRAIN_SPOOLS[$index]}" "${DRAIN_REQUIRED[$index]}" renew-loop
+  ) 4>&- 5>&- 6>&- 7>&- >>"$RENEW_LOG" 2>&1 <"$fifo" &
+  RENEW_PIDS+=("$!")
+  # There are at most three project paths (explicit, current, next) and one
+  # ordinary path. Each subprocess gets its own EOF; Bash 3.2 uses literal fds.
+  case "$index" in
+    0) exec 7>"$fifo"; printf '\n' >&7 ;;
+    1) exec 6>"$fifo"; printf '\n' >&6 ;;
+    2) exec 5>"$fifo"; printf '\n' >&5 ;;
+    3) exec 4>"$fifo"; printf '\n' >&4 ;;
+  esac
+}
+
+discover_project_drain_spools
+
 # The review spool is a server fact: it comes from the environment of this script
 # or, failing that, from the hub unit's own Environment (the drop-in that turns
 # the runner transport on). Only that ONE key is extracted; the rest of the
@@ -207,22 +308,26 @@ if [ -z "${HAIPLANE_LOCAL_REVIEW_SPOOL_DIR:-}" ]; then
     tr ' ' '\n' | sed -n 's/^HAIPLANE_LOCAL_REVIEW_SPOOL_DIR=//p' | head -n 1 || true)"
 fi
 export HAIPLANE_LOCAL_REVIEW_SPOOL_DIR
+add_drain_spool "$HAIPLANE_LOCAL_REVIEW_SPOOL_DIR" 0
 
-if [ -z "$HAIPLANE_LOCAL_REVIEW_SPOOL_DIR" ]; then
+if [ -z "${DRAIN_SPOOLS[0]:-}" ]; then
   echo "drain degraded (каталог очереди не задан: нет HAIPLANE_LOCAL_REVIEW_SPOOL_DIR ни в окружении, ни в юните haiplane-hub; локальный путь, видимо, не включён)"
 elif [ -r "$REVIEW_DRAIN_SCRIPT" ]; then
   DRAIN_ON=1
   RENEW_LOG="$(mktemp)"
   LIVE_DIR="$(mktemp -d)"
-  mkfifo "$LIVE_DIR/renew"
-  # The renewer starts FIRST and keeps the marker fresh for the whole deploy
-  # (rsync, pip, restart, health): it is independent of the wait loop below.
-  DRAIN_STDIN_LIVENESS=1 drain_run renew-loop >"$RENEW_LOG" 2>&1 <"$LIVE_DIR/renew" &
-  RENEW_PID=$!
-  exec 7>"$LIVE_DIR/renew"
-  drain_step acquire
+  for index in "${!DRAIN_SPOOLS[@]}"; do
+    start_drain_renewer "$index"
+  done
+  for index in "${!DRAIN_SPOOLS[@]}"; do
+    require_project_renewer "$index"
+    drain_step acquire "${DRAIN_SPOOLS[$index]}" "${DRAIN_REQUIRED[$index]}"
+  done
 else
   echo "drain degraded (скрипт $REVIEW_DRAIN_SCRIPT недоступен)"
+  for required in "${DRAIN_REQUIRED[@]}"; do
+    [ "$required" = 0 ] || exit 1
+  done
 fi
 
 # --- Verified database backup (#1590) -----------------------------------------
@@ -249,11 +354,6 @@ backup_fail() {
   reason="$(printf '%s' "$1" | tr '\r\n' '  ')"
   echo "backup: failed ($reason)"
   exit 1
-}
-
-# Value of VAR from KEY=VALUE lines on stdin: the last one, outer quotes removed.
-env_value() {
-  sed -n "s/^$1=//p" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
 }
 
 # The EFFECTIVE database path (HAIPLANE_HUB_DB), never a guess. First the
@@ -313,14 +413,14 @@ backup_step() {
   # Same shape as the drain: the hub user's process in the BACKGROUND with a
   # liveness fifo as stdin (this script holds the write end as fd 8), so a
   # signal reaches the trap at once and EOF makes the step clean up its files.
-  # fd 7 (the drain renewer) is closed for it.
+  # The drain renewer channels are closed for it.
   # The redirections are ours on purpose (the deploy user's files, not the hub user's).
   # shellcheck disable=SC2024
   sudo -n -u "$SERVICE_USER" env \
     "BACKUP_DB=$HUB_DB" "BACKUP_DIR=$BACKUP_DIR" "BACKUP_SHA=$sha" \
     "BACKUP_KEEP=$BACKUP_KEEP" "BACKUP_TIMEOUT=$BACKUP_TIMEOUT" BACKUP_LIVENESS=1 \
     bash -c 'exec "$0" -c "$1"' "$BACKUP_PYTHON" "$(cat "$BACKUP_SCRIPT")" \
-    <"$BACKUP_LIVE/live" >"$BACKUP_LIVE/out" 2>"$BACKUP_LIVE/err" 7>&- &
+    4>&- 5>&- 6>&- 7>&- <"$BACKUP_LIVE/live" >"$BACKUP_LIVE/out" 2>"$BACKUP_LIVE/err" &
   DRAIN_CHILD=$!
   exec 8>"$BACKUP_LIVE/live"
   wait "$DRAIN_CHILD" || rc=$?
@@ -347,18 +447,26 @@ backup_step() {
 
 backup_step
 
-sudo rsync -a --delete "$STAGING/" "$DEST/" 7>&- 8>&-
-sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$DEST" 7>&- 8>&-
+if [ "$DRAIN_ON" = 1 ]; then
+  for index in "${!DRAIN_SPOOLS[@]}"; do
+    if [ "${DRAIN_REQUIRED[$index]}" = 1 ]; then
+      require_project_renewer "$index"
+      drain_step recheck "${DRAIN_SPOOLS[$index]}" 1
+    fi
+  done
+fi
+sudo rsync -a --delete "$STAGING/" "$DEST/" 4>&- 5>&- 6>&- 7>&- 8>&-
+sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$DEST" 4>&- 5>&- 6>&- 7>&- 8>&-
 # #1620: sets from the lock (wheels only, hashes, no resolution), then the app
-# alone. fd 7/8 are closed for pip as for every long child: a pip that outlives
+# alone. The liveness channels are closed for pip as for every long child: a pip that outlives
 # this script must not hold the drain liveness channels open.
 VENV_PIP=/opt/haiplane-hub/venv/bin/pip
 if ! sudo -u "$SERVICE_USER" "$VENV_PIP" install --require-hashes --only-binary=:all: --no-deps \
-  -r "$DEST/requirements.build.txt" -r "$DEST/requirements.runtime.txt" -q 7>&- 8>&-; then
+  -r "$DEST/requirements.build.txt" -r "$DEST/requirements.runtime.txt" -q 4>&- 5>&- 6>&- 7>&- 8>&-; then
   echo "deps: failed (pip did not install the lock sets: a hash mismatch or no wheel for this Python/platform); restart not called; the sources and the venv may be partly changed, no automatic rollback" >&2
   exit 1
 fi
-if ! sudo -u "$SERVICE_USER" "$VENV_PIP" install --no-deps --no-build-isolation -e "$DEST" -q 7>&- 8>&-; then
+if ! sudo -u "$SERVICE_USER" "$VENV_PIP" install --no-deps --no-build-isolation -e "$DEST" -q 4>&- 5>&- 6>&- 7>&- 8>&-; then
   echo "deps: failed (the app did not install after the lock sets did); restart not called; the venv may be partly changed, no automatic rollback" >&2
   exit 1
 fi
@@ -368,9 +476,12 @@ echo "deps: $((runtime_pins + build_pins)) пакетов (runtime $runtime_pins
 if [ "$DRAIN_ON" = 1 ]; then
   # Jobs that slipped in (an old hub ignores the marker) and the time pip took:
   # the same single budget, what is left of it.
-  drain_step recheck
+  for index in "${!DRAIN_SPOOLS[@]}"; do
+    require_project_renewer "$index"
+    drain_step recheck "${DRAIN_SPOOLS[$index]}" "${DRAIN_REQUIRED[$index]}"
+  done
 fi
-sudo systemctl restart haiplane-hub 7>&- 8>&-
+sudo systemctl restart haiplane-hub 4>&- 5>&- 6>&- 7>&- 8>&-
 
 # Readiness is polled, not slept for. The unit is Type=simple, so systemd calls
 # it active the moment the process spawns — uvicorn may still be minutes away
@@ -394,7 +505,7 @@ state=""
 # `SECONDS` is integer and an iteration costs more than its sleep, so the loop
 # also drifts: a measured run probed at 0s, 1s, 2s, 4s and skipped 3s entirely.
 while :; do
-  state="$(systemctl is-active haiplane-hub || true)"
+  state="$(systemctl is-active haiplane-hub 4>&- 5>&- 6>&- 7>&- || true)"
   # `failed` is terminal — waiting out the budget would only delay the report.
   if [ "$state" = "failed" ]; then
     break
@@ -404,7 +515,7 @@ while :; do
   # measured at over 12s and still waiting. The budget below would never be
   # consulted, so the gate would hang on exactly the pathology it exists to
   # catch, and the job would sit there until the runner's own timeout.
-  code="$(curl -sf --max-time 5 --connect-timeout 3 -o /dev/null -w '%{http_code}' "$HEALTH_URL" || true)"
+  code="$(curl -sf --max-time 5 --connect-timeout 3 -o /dev/null -w '%{http_code}' "$HEALTH_URL" 4>&- 5>&- 6>&- 7>&- || true)"
   if [ "$code" = "200" ]; then
     break
   fi

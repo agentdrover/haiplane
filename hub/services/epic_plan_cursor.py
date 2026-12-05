@@ -7,7 +7,7 @@ import os
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 
 import aiosqlite
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -22,6 +22,9 @@ from hub.services import (
 )
 from hub.services.epic_plan_authority import ReviewOnlySuccessorBinding, WorkBinding
 
+if TYPE_CHECKING:
+    from hub.services.epic_plan_project_review_transport import ProjectRun
+
 
 class RemoteAuthority(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -31,7 +34,7 @@ class RemoteAuthority(BaseModel):
     binding: WorkBinding | ReviewOnlySuccessorBinding
 
 
-PUBLIC_SNAPSHOT_REPOSITORY = "agentdrover/receipt-split-calculator"
+PUBLIC_SNAPSHOT_REPOSITORY: Final = "agentdrover/receipt-split-calculator"
 PUBLIC_SNAPSHOT_MEDIA_TYPE = "application/vnd.haiplane.public-review-snapshot.v1+json"
 _PUBLIC_SNAPSHOT_TASKS = {2377, 2378, 2379, 2380, 2518}
 
@@ -445,7 +448,7 @@ async def _begin(db_path, live_db, dispatch_id, run: CursorRun) -> bool:
 
 
 async def run_review(
-    run: CursorRun,
+    run: CursorRun | ProjectRun,
     prompt: str,
     *,
     snapshot,
@@ -454,6 +457,12 @@ async def run_review(
     live_db,
     dispatch_id,
 ) -> local_reviewer.LocalRun | None:
+    from hub.services import epic_plan_project_review_transport
+
+    if isinstance(run, epic_plan_project_review_transport.ProjectRun):
+        return await epic_plan_project_review_transport.run_review(
+            run, prompt, snapshot, dispatch_id
+        )
     local_reviewer._REFUSAL.set("")
     if snapshot is None or snapshot.sha != run.permit.grant.binding.sha:
         local_reviewer._REFUSAL.set("снимок исходников не соответствует SHA допуска")

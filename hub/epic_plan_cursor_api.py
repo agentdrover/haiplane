@@ -24,8 +24,11 @@ from pydantic import (
 
 from hub import config
 from hub.integrations import local_reviewer
+from hub.services import epic_plan
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_cursor_remote as spool
+from hub.services import epic_plan_project_review_reservation as project_reservation
+from hub.services import epic_plan_project_review_transport as project_transport
 from hub.services.epic_plan_cursor_sandbox import SandboxFailure, SandboxReceipt
 
 router = APIRouter()
@@ -47,6 +50,7 @@ class _Heartbeat(_Wire):
     terms: Hash
     sandbox: SandboxReceipt | None = None
     sandbox_failure: SandboxFailure | None = None
+    sandbox_worker_sha256: Hash | None = None
 
 
 class _Next(_Wire):
@@ -103,15 +107,18 @@ def _failure(code: int, reason: str) -> HTTPException:
     return HTTPException(code, detail={"reason": reason}, headers=_NO_STORE)
 
 
-def _require_worker(request: Request) -> None:
+def _require_worker(request: Request) -> project_transport.ProjectRoute | None:
     key = spool.configured_key()
-    if key is None:
-        raise _failure(404, "cursor_worker_unconfigured")
+    project = project_transport.configured_route()
     scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not hmac.compare_digest(
-        supplied.encode(), key.encode()
-    ):
-        raise _failure(403, "cursor_worker_credential_required")
+    if scheme.lower() == "bearer":
+        if project is not None and project.authenticates(supplied):
+            return project
+        if key is not None and hmac.compare_digest(supplied.encode(), key.encode()):
+            return None
+    if key is None and project is None:
+        raise _failure(404, "cursor_worker_unconfigured")
+    raise _failure(403, "cursor_worker_credential_required")
 
 
 async def _read_operation(request: Request) -> _Operation:
@@ -142,33 +149,79 @@ def _input_reply(
     )
 
 
-def _handle(path: Path, profile, op: _Operation) -> Response:
-    evidence = profile.evidence()
-    terms = evidence.terms_fingerprint
+def _heartbeat_reply(
+    path: Path,
+    account: str | None,
+    terms: str,
+    now: float,
+    op: _Heartbeat,
+    project: project_transport.ProjectRoute | None,
+) -> Response:
+    if op.account != account or op.terms != terms:
+        raise _failure(403, "cursor_worker_subscription_mismatch")
+    if project is not None:
+        if (
+            op.sandbox is None
+            and op.sandbox_failure == "cursor_sandbox_preflight_failed"
+        ):
+            accepted = op.sandbox_worker_sha256 == project.runtime.cursor_worker_sha256
+        elif op.sandbox is None:
+            accepted = (
+                op.sandbox_failure is not None and op.sandbox_worker_sha256 is None
+            )
+        else:
+            accepted = (
+                op.sandbox_failure is None
+                and op.sandbox_worker_sha256 is None
+                and project.accepts(op.sandbox)
+            )
+        if not accepted:
+            raise _failure(409, "cursor_worker_sandbox_preflight_failed")
+    return _checked(
+        spool.heartbeat(
+            path,
+            terms,
+            now,
+            op.sandbox,
+            op.sandbox_failure,
+            sandbox_worker_sha256=op.sandbox_worker_sha256,
+        )
+    )
+
+
+def _handle(
+    path: Path,
+    account: str | None,
+    terms: str,
+    op: _Operation,
+    project: project_transport.ProjectRoute | None,
+) -> Response:
     now = time.time()
     if isinstance(op, _Heartbeat):
-        matches = op.account == profile.account_fingerprint and op.terms == terms
-        if not matches:
-            raise _failure(403, "cursor_worker_subscription_mismatch")
-        return _checked(
-            spool.heartbeat(path, terms, now, op.sandbox, op.sandbox_failure)
-        )
+        return _heartbeat_reply(path, account, terms, now, op, project)
     if isinstance(op, _Next):
-        job = (
-            spool.next_job(path, terms, now, only_remote=True)
-            if spool.sandbox_receipt(path, now) is not None
-            else None
+        ready = (
+            project_transport.ready_route() == project
+            if project is not None
+            else spool.sandbox_receipt(path, now) is not None
         )
+        job = spool.next_job(path, terms, now, only_remote=True) if ready else None
         return JSONResponse({"job": job}, headers=_NO_STORE)
     if isinstance(op, _Start):
         raise _failure(409, "cursor_worker_operation_refused")
     authority = spool.authority_binding(path, op.job)
     if not authority:
         raise _failure(409, "cursor_worker_operation_refused")
+    if project is not None:
+        _project_binding(
+            authority, project, after_start=isinstance(op, (_State, _Finish))
+        )
     if isinstance(op, _Claim):
         return _checked(spool.claim(path, op.job, op.nonce, terms, now))
     if isinstance(op, _Input):
-        if op.part == "snapshot" and cursor.needs_public_snapshot(authority):
+        if op.part == "snapshot" and (
+            project is not None or cursor.needs_public_snapshot(authority)
+        ):
             raise _failure(409, "cursor_worker_public_snapshot_refused")
         raw = spool.read_input(path, op.job, op.nonce, op.part, terms, now)
         if raw is None:
@@ -181,11 +234,44 @@ def _handle(path: Path, profile, op: _Operation) -> Response:
     raise _failure(422, "cursor_worker_message_invalid")
 
 
-async def _start(request: Request, path: Path, terms: str, op: _Start) -> Response:
+def _project_binding(
+    authority: bytes | None,
+    route: project_transport.ProjectRoute,
+    *,
+    after_start: bool = False,
+) -> project_reservation.ProjectAuthority:
+    try:
+        bound = project_reservation.ProjectAuthority.model_validate_json(
+            authority or b""
+        )
+    except ValidationError:
+        raise _failure(409, "cursor_worker_approval_unavailable") from None
+    if (
+        bound.terms_fingerprint != route.terms_fingerprint
+        or route != project_transport.configured_route()
+        or (
+            not after_start
+            and (
+                bound.physical_receipt_sha256 != route.runtime.physical_receipt_sha256
+                or not project_transport.receipt_matches(route)
+            )
+        )
+    ):
+        raise _failure(409, "cursor_worker_approval_unavailable")
+    return bound
+
+
+async def _start(
+    request: Request,
+    path: Path,
+    terms: str,
+    op: _Start,
+    project: project_transport.ProjectRoute | None = None,
+) -> Response:
     if await run_in_threadpool(local_reviewer._fresh_drain_marker, str(path)):
         raise _failure(409, "cursor_worker_spool_draining")
     receipt = op.sandbox
-    if receipt is None:
+    if receipt is None or (project is not None and not project.accepts(receipt)):
         raise _failure(409, "cursor_worker_sandbox_preflight_failed")
     attempt = receipt.attempt
     if attempt is None or (attempt.job, attempt.nonce) != (op.job, op.nonce):
@@ -197,13 +283,23 @@ async def _start(request: Request, path: Path, terms: str, op: _Start) -> Respon
     ):
         raise _failure(409, "cursor_worker_operation_refused")
     authority = await run_in_threadpool(spool.authority_binding, path, op.job)
+    if authority is None:
+        raise _failure(409, "cursor_worker_approval_unavailable")
     db = getattr(request.state, "db", None) or request.app.state.db
-    if authority is None or not await cursor.authorize_remote_send(db, authority):
+    bound = _project_binding(authority, project) if project is not None else None
+    if not await _authorize_send(db, authority, bound, op):
         raise _failure(409, "cursor_worker_approval_unavailable")
     try:
-        published = await run_in_threadpool(
-            spool.start_with_sandbox, path, op.job, op.nonce, terms, receipt
-        )
+        if project is None:
+            published = await run_in_threadpool(
+                spool.start_with_sandbox, path, op.job, op.nonce, terms, receipt
+            )
+        else:
+            published = await run_in_threadpool(
+                project_transport.publish_start, project, op.job, op.nonce, receipt
+            )
+    except local_reviewer.DrainActive:
+        raise _failure(409, "cursor_worker_spool_draining") from None
     except spool.SandboxPreflightRefused:
         # A committed authorization is one-shot. Reconcile it before any retry.
         log.warning("Cursor sandbox readiness changed before publication: %s", op.job)
@@ -211,7 +307,37 @@ async def _start(request: Request, path: Path, terms: str, op: _Start) -> Respon
     if not published:
         log.warning("Cursor review start not published after approval: %s", op.job)
         return _checked(False)
-    return _checked(await cursor.confirm_published_remote_send(db, authority))
+    if bound is None:
+        return _checked(await cursor.confirm_published_remote_send(db, authority))
+    if (
+        project is None
+        or project != project_transport.configured_route()
+        or not project_transport.receipt_matches(project)
+    ):
+        raise _failure(409, "cursor_worker_approval_unavailable")
+    try:
+        return _checked(
+            await project_reservation.confirm_publication(
+                db,
+                bound.task_id,
+                bound.dispatch_id,
+                receipt,
+                binding=bound,
+            )
+        )
+    except epic_plan.PlanRefusal:
+        raise _failure(409, "cursor_worker_approval_unavailable") from None
+
+
+async def _authorize_send(db, authority, bound, op: _Start) -> bool:
+    if bound is None:
+        return bool(authority) and await cursor.authorize_remote_send(db, authority)
+    try:
+        return await project_reservation.begin_send(
+            db, bound.task_id, bound.dispatch_id, op.job, op.nonce, binding=bound
+        )
+    except epic_plan.PlanRefusal:
+        return False
 
 
 def _read_snapshot(
@@ -224,19 +350,26 @@ def _read_snapshot(
 
 
 async def _snapshot_offer(
-    request: Request, path: Path, profile, op: _Input
+    request: Request,
+    path: Path,
+    terms: str,
+    op: _Input,
+    project: project_transport.ProjectRoute | None,
 ) -> Response:
-    raw, digest, authority = await run_in_threadpool(
-        _read_snapshot, path, op, profile.evidence().terms_fingerprint
-    )
+    raw, digest, authority = await run_in_threadpool(_read_snapshot, path, op, terms)
     db = getattr(request.state, "db", None) or request.app.state.db
     # Validate authority after reading and hashing the spool file. Revocation
     # during that I/O must prevent the descriptor from being offered.
+    commit: str | None
     try:
-        commit = await cursor.public_snapshot_commit(db, authority)
+        if project is not None:
+            bound = _project_binding(authority, project)
+            commit = await project_reservation.public_snapshot_commit(db, bound)
+        else:
+            commit = await cursor.public_snapshot_commit(db, authority)
     except cursor.PublicSnapshotDeferred:
         raise _failure(503, "cursor_worker_public_snapshot_waiting_evidence") from None
-    except cursor.PublicSnapshotRefused:
+    except (cursor.PublicSnapshotRefused, epic_plan.PlanRefusal):
         raise _failure(409, "cursor_worker_public_snapshot_refused") from None
     if commit is None:
         return _input_reply(raw, digest)
@@ -258,21 +391,29 @@ async def _snapshot_offer(
 
 @router.post(config.CURSOR_REVIEW_WORKER_PATH, include_in_schema=False)
 async def cursor_worker(request: Request) -> Response:
-    _require_worker(request)
+    project = _require_worker(request)
     op = await _read_operation(request)
-    configured = cursor.configured_profile_spool()
-    if configured is None:
-        raise _failure(404, "cursor_worker_unconfigured")
-    path = Path(configured.spool)
-    if isinstance(op, _Start):
-        return await _start(
-            request, path, configured.profile.evidence().terms_fingerprint, op
+    if project is None:
+        configured = cursor.configured_profile_spool()
+        if configured is None:
+            raise _failure(404, "cursor_worker_unconfigured")
+        path = Path(configured.spool)
+        account = (
+            configured.profile.account_fingerprint
+            if isinstance(op, _Heartbeat)
+            else None
         )
+        terms = configured.profile.evidence().terms_fingerprint
+    else:
+        path = Path(project.spool)
+        account, terms = project.account_fingerprint, project.terms_fingerprint
+    if isinstance(op, _Start):
+        return await _start(request, path, terms, op, project)
     if (
         isinstance(op, _Input)
         and op.part == "snapshot"
         and request.headers.get("Accept") == cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
         and config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT", "") == "1"
     ):
-        return await _snapshot_offer(request, path, configured.profile, op)
-    return await run_in_threadpool(_handle, path, configured.profile, op)
+        return await _snapshot_offer(request, path, terms, op, project)
+    return await run_in_threadpool(_handle, path, account, terms, op, project)
