@@ -277,9 +277,12 @@ def test_last_runtime_check_refuses_drift(tmp_path, monkeypatch, changed):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "heartbeat_lost", [False, True], ids=["observed", "heartbeat-lost"]
+)
 @pytest.mark.parametrize("marker", ["start-requested", "start-confirmed"])
 async def test_worker_drift_while_persisting_start_never_launches(
-    tmp_path, monkeypatch, marker
+    tmp_path, monkeypatch, marker, heartbeat_lost
 ):
     hub = Hub()
     runner = Runner()
@@ -293,6 +296,8 @@ async def test_worker_drift_while_persisting_start_never_launches(
         original_write(path, data, *args)
         if path.name == marker:
             observed_worker = "f" * 64
+            if heartbeat_lost:
+                hub.lose = "heartbeat"
 
     monkeypatch.setattr(worker_module, "_durable_write", write)
     monkeypatch.setattr(
