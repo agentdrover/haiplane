@@ -57,7 +57,7 @@ class PolicySnapshot(BaseModel):
         )
         return sha256(payload.encode()).hexdigest()
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def version(self) -> str:
         return self.digest()

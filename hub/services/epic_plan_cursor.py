@@ -7,7 +7,7 @@ import os
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import aiosqlite
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -31,7 +31,7 @@ class RemoteAuthority(BaseModel):
     binding: WorkBinding | ReviewOnlySuccessorBinding
 
 
-PUBLIC_SNAPSHOT_REPOSITORY = "agentdrover/receipt-split-calculator"
+PUBLIC_SNAPSHOT_REPOSITORY: Final = "agentdrover/receipt-split-calculator"
 PUBLIC_SNAPSHOT_MEDIA_TYPE = "application/vnd.haiplane.public-review-snapshot.v1+json"
 _PUBLIC_SNAPSHOT_TASKS = {2377, 2378, 2379, 2380, 2518}
 

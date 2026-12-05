@@ -59,7 +59,8 @@ MIGRATIONS = [
         CREATE TABLE IF NOT EXISTS epic_plan_project_review_publications (
             reservation_id INTEGER PRIMARY KEY
                 REFERENCES epic_plan_project_review_reservations(id),
-            published_at TEXT NOT NULL
+            published_at TEXT NOT NULL,
+            sandbox_receipt TEXT NOT NULL
         )
         """,
     ),

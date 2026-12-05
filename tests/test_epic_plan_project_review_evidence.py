@@ -1,17 +1,24 @@
 import asyncio
 import json
 import sqlite3
+import time
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from hub import config, mcp_server, repository as repo
 from hub.db import connect, fetchall
+from hub.integrations import local_reviewer
 from hub.services import chat_pair, epic_plan, report_binding
+from hub.services import epic_plan_canary, epic_plan_cursor
+from hub.services.epic_plan_cursor_sandbox import SandboxReceipt
 from hub.services import epic_plan_project_review_evidence as evidence
 from hub.services import epic_plan_project_review_policy as project_review
 from hub.services import epic_plan_project_review_reservation as reservations
+from hub.services import epic_plan_project_review_transport as transport
 from hub.services.epic_plan_subscription import CURSOR_REVIEW_MODEL
+from tests.cursor_sandbox_wire_support import sandbox_payload
 from tests.test_auto_verdict import _CLEAN_REVIEW
 from tests.test_epic_plan_review_only import _worker_job
 from tests.test_epic_plan_review_successor_provenance import (
@@ -40,6 +47,14 @@ PATH = "/api/tasks/2518/epic-plan/project-review-evidence"
 POLICY = f"/api/projects/{epic_plan.PROJECT}/epic-plan/review-policy"
 REDEEM = "/api/auth/chat-pair/redeem"
 REPORT = "/api/tasks/2518/machine-review"
+PROOF_JOB = "job-" + "0" * 16
+PROOF_NONCE = "f" * 32
+
+
+def _proof(job: str = PROOF_JOB, nonce: str = PROOF_NONCE) -> SandboxReceipt:
+    return SandboxReceipt.model_validate(
+        sandbox_payload(attempt={"job": job, "nonce": nonce})
+    )
 
 
 @pytest.fixture
@@ -438,22 +453,18 @@ async def test_project_review_publishes_one_canonical_report(
         "model": CURSOR_REVIEW_MODEL,
     }
 
-    assert not await reservations.confirm_publication(
-        db, 2518, dispatch_id, "job", "nonce"
-    )
+    assert not await reservations.confirm_publication(db, 2518, dispatch_id, _proof())
     assert (await client.post(REDEEM, json=token_request)).status_code == 401
-    assert await reservations.begin_send(db, 2518, dispatch_id, "job", "nonce")
+    assert await reservations.begin_send(db, 2518, dispatch_id, PROOF_JOB, PROOF_NONCE)
     assert (await client.post(REDEEM, json=token_request)).status_code == 401
     assert not await reservations.confirm_publication(
-        db, 2518, dispatch_id, "other", "nonce"
+        db, 2518, dispatch_id, _proof(job="job-" + "1" * 16)
     )
     assert not await reservations.confirm_publication(
-        db, 2518, dispatch_id, "job", "other"
+        db, 2518, dispatch_id, _proof(nonce="a" * 32)
     )
-    assert await reservations.confirm_publication(db, 2518, dispatch_id, "job", "nonce")
-    assert not await reservations.confirm_publication(
-        db, 2518, dispatch_id, "job", "nonce"
-    )
+    assert await reservations.confirm_publication(db, 2518, dispatch_id, _proof())
+    assert not await reservations.confirm_publication(db, 2518, dispatch_id, _proof())
     wrong_reviewer = await client.post(REPORT, headers=case.owner, json=payload)
     assert wrong_reviewer.status_code == 409, wrong_reviewer.text
     previous_order = await client.post(
@@ -513,7 +524,9 @@ async def test_late_previous_report_prevents_new_publication(
 
     order, created = await reservations.reserve(db, 2518, insert)
     assert created
-    assert await reservations.begin_send(db, 2518, order.dispatch_id, "job", "nonce")
+    assert await reservations.begin_send(
+        db, 2518, order.dispatch_id, PROOF_JOB, PROOF_NONCE
+    )
     late = await client.post(
         REPORT,
         headers={"Authorization": f"Bearer {old_session.json()['token']}"},
@@ -526,10 +539,138 @@ async def test_late_previous_report_prevents_new_publication(
     )
     assert late.status_code == 200, late.text
     with pytest.raises(epic_plan.PlanRefusal, match="project_review_competing_effect"):
-        await reservations.confirm_publication(
-            db, 2518, order.dispatch_id, "job", "nonce"
-        )
+        await reservations.confirm_publication(db, 2518, order.dispatch_id, _proof())
     assert (await client.post(REDEEM, json={"code": codes[0]})).status_code == 401
     same, created = await reservations.reserve(db, 2518, insert)
     assert not created and same.reservation_id == order.reservation_id
     assert same.started_at and not same.published_at
+
+
+async def test_project_worker_requires_its_physical_lane_for_start(
+    client, db, project_review_case, tmp_path, monkeypatch
+):
+    case, _, _, consent = project_review_case
+    await _expire_failed_code(db)
+    local_spool = tmp_path / "project-spool"
+    local_spool.mkdir()
+    runtime = transport.PhysicalRuntime(
+        hub_release_sha="a" * 40,
+        cursor_worker_sha256="c" * 64,
+        physical_receipt_sha256="d" * 64,
+    )
+    old_key = config.env_get("EPIC_PLAN_CURSOR_WORKER_KEY")
+    assert old_key
+    worker_headers = {"Authorization": "Bearer " + "9" * 64}
+    old_headers = {"Authorization": f"Bearer {old_key}"}
+    monkeypatch.setattr(epic_plan_canary, "INSTALLED_RELEASE", runtime.hub_release_sha)
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR", str(local_spool)
+    )
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_WORKER_KEY", old_key)
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RUNTIME", runtime.model_dump_json()
+    )
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", str(tmp_path))
+    assert transport.configured_route() is None
+    legacy_spool = tmp_path / "legacy-spool"
+    legacy_spool.mkdir()
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", str(legacy_spool))
+    assert transport.configured_route() is None
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_WORKER_KEY", "9" * 64)
+    route = transport.configured_route()
+    assert route is not None
+    assert transport.ready_route() is None
+
+    async def wire(action, *, headers=None, **data):
+        return await client.post(
+            config.CURSOR_REVIEW_WORKER_PATH,
+            json={"action": action, **data},
+            headers=headers if headers is not None else worker_headers,
+        )
+
+    async def heartbeat(receipt, headers=None):
+        return await wire(
+            "heartbeat",
+            account=route.account_fingerprint,
+            terms=route.terms_fingerprint,
+            sandbox=receipt,
+            headers=headers,
+        )
+
+    wrong_worker = sandbox_payload(worker="b" * 64)
+    assert (await heartbeat(wrong_worker)).status_code == 409
+    assert transport.ready_route() is None
+    assert (await heartbeat(sandbox_payload(), headers=old_headers)).status_code in {
+        403,
+        404,
+    }
+    assert (await heartbeat(sandbox_payload())).status_code == 200
+    assert transport.ready_route() == route
+
+    async def reserve_order(bound):
+        dispatch_id, _ = await _insert_review_dispatch(db, bound)
+        return dispatch_id
+
+    order, created = await reservations.reserve(db, 2518, reserve_order)
+    assert created
+    bound = reservations.ProjectAuthority(
+        kind="owner_managed",
+        task_id=2518,
+        generation=1,
+        sha=case.flow.tip,
+        policy_version=consent["version"],
+        dispatch_id=order.dispatch_id,
+        reservation_id=order.reservation_id,
+        terms_fingerprint=route.terms_fingerprint,
+    )
+    # Stage only a synthetic job. The HTTP handler performs the real claim and publication.
+    job = Path(
+        local_reviewer._submit_job_unless_draining(
+            str(local_spool),
+            "fixture prompt",
+            120,
+            b"fixture snapshot",
+            subscription=local_reviewer.SubscriptionJob(
+                terms_fingerprint=route.terms_fingerprint,
+                start_before=int(time.time() + 90),
+                authority=bound.model_dump_json().encode(),
+            ),
+        )
+    ).name
+    attempt = {"job": job, "nonce": "f" * 32}
+    receipt = sandbox_payload(attempt=attempt)
+    assert (await wire("next")).json() == {"job": job}
+    assert (await wire("claim", **attempt)).status_code == 200
+    assert (await wire("input", part="snapshot", **attempt)).status_code == 409
+    descriptor = await wire(
+        "input",
+        part="snapshot",
+        **attempt,
+        headers={
+            **worker_headers,
+            "Accept": epic_plan_cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE,
+        },
+    )
+    assert descriptor.status_code == 200, descriptor.text
+    assert descriptor.json()["commit"] == case.flow.tip
+    assert (await wire("start", **attempt, sandbox=receipt)).status_code == 409
+    assert not (await reservations.read_status(db, 2518)).reservation.started_at
+    assert (await heartbeat(receipt)).status_code == 200
+
+    stale = bound.model_copy(update={"policy_version": "f" * 64})
+    authority_path = local_spool / job / local_reviewer.SPOOL_SUBSCRIPTION_AUTHORITY
+    authority_path.write_text(stale.model_dump_json())
+    assert (await wire("start", **attempt, sandbox=receipt)).status_code == 409
+    assert not (await reservations.read_status(db, 2518)).reservation.started_at
+    authority_path.write_text(bound.model_dump_json())
+    started = await wire("start", **attempt, sandbox=receipt)
+    assert started.status_code == 200, started.text
+    assert (await wire("start", **attempt, sandbox=receipt)).status_code == 409
+    [stored] = await fetchall(
+        db, "SELECT sandbox_receipt FROM epic_plan_project_review_publications"
+    )
+    assert json.loads(stored["sandbox_receipt"]) == sandbox_payload(
+        now=receipt["checked_at"]
+    )
+    case.flow.codex.assert_awaited_once()
+    case.flow.grok.assert_not_called()

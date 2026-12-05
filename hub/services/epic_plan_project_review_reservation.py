@@ -5,7 +5,7 @@ from hashlib import sha256
 from typing import Literal
 
 import aiosqlite
-from pydantic import AwareDatetime, BaseModel, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from hub.db import write_transaction
 from hub.services import (
@@ -14,6 +14,22 @@ from hub.services import (
     epic_plan_review_only_source as source,
     epic_plan_subscription as subscription,
 )
+from hub.services.epic_plan_cursor_sandbox import Hash, SandboxReceipt
+
+
+class ProjectAuthority(BaseModel):
+    """Authority written to the dedicated job directory by Hub."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    kind: Literal["owner_managed"]
+    task_id: int = Field(gt=0)
+    generation: int = Field(gt=0)
+    reservation_id: int = Field(gt=0)
+    dispatch_id: int = Field(gt=0)
+    sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    policy_version: Hash
+    terms_fingerprint: Hash
 
 
 class Reservation(BaseModel):
@@ -126,7 +142,10 @@ async def reserve(
                 epic_plan._now().isoformat(),
             ),
         ) as result:
-            return _view(await result.fetchone()), True
+            recorded = await result.fetchone()
+        if recorded is None:
+            raise RuntimeError("The project review reservation was not recorded")
+        return _view(recorded), True
 
 
 def _stored_evidence(row: aiosqlite.Row) -> evidence.ProjectReviewEvidence:
@@ -154,8 +173,43 @@ async def _require_current(db: aiosqlite.Connection, row: aiosqlite.Row) -> None
         raise epic_plan.PlanRefusal("project_review_dispatch_unverified")
 
 
+def _matches_authority(row: aiosqlite.Row, bound: ProjectAuthority) -> bool:
+    stored = _stored_evidence(row)
+    return (
+        row["reservation_id"],
+        row["dispatch_id"],
+        stored.task_id,
+        stored.generation,
+        stored.sha,
+        stored.policy_version,
+    ) == (
+        bound.reservation_id,
+        bound.dispatch_id,
+        bound.task_id,
+        bound.generation,
+        bound.sha,
+        bound.policy_version,
+    )
+
+
+async def public_snapshot_commit(
+    db: aiosqlite.Connection, bound: ProjectAuthority
+) -> str:
+    row = await _lookup(db, bound.task_id)
+    if row is None or row["started_at"] or not _matches_authority(row, bound):
+        raise epic_plan.PlanRefusal("project_review_reservation_changed")
+    await _require_current(db, row)
+    return bound.sha
+
+
 async def begin_send(
-    db: aiosqlite.Connection, task_id: int, dispatch_id: int, job: str, nonce: str
+    db: aiosqlite.Connection,
+    task_id: int,
+    dispatch_id: int,
+    job: str,
+    nonce: str,
+    *,
+    binding: ProjectAuthority | None = None,
 ) -> bool:
     """Consume the reservation after the caller validates the worker's sandbox proof."""
     if db.in_transaction:
@@ -168,6 +222,7 @@ async def begin_send(
             row is None
             or row["dispatch_id"] != dispatch_id
             or row["started_at"] is not None
+            or (binding is not None and not _matches_authority(row, binding))
             or not job
             or not nonce
         ):
@@ -187,28 +242,45 @@ async def begin_send(
 
 
 async def confirm_publication(
-    db: aiosqlite.Connection, task_id: int, dispatch_id: int, job: str, nonce: str
+    db: aiosqlite.Connection,
+    task_id: int,
+    dispatch_id: int,
+    sandbox: SandboxReceipt,
+    *,
+    binding: ProjectAuthority | None = None,
 ) -> bool:
     """Confirm a published start before returning an acknowledgment to the worker."""
     if db.in_transaction:
         raise RuntimeError(
             "The project review publication must commit before acknowledgment"
         )
+    attempt = sandbox.attempt
+    if attempt is None:
+        return False
     async with write_transaction(db):
         row = await _lookup(db, task_id)
         if (
             row is None
             or row["dispatch_id"] != dispatch_id
             or row["published_at"]
-            or row["start_job"] != job
-            or row["start_nonce_sha256"] != sha256(nonce.encode()).hexdigest()
+            or row["start_job"] != attempt.job
+            or row["start_nonce_sha256"] != sha256(attempt.nonce.encode()).hexdigest()
+            or (binding is not None and not _matches_authority(row, binding))
         ):
             return False
         await _require_current(db, row)
+        confirmed_at = epic_plan._now()
+        if not sandbox.fresh(confirmed_at.timestamp()):
+            return False
         await db.execute(
-            """INSERT INTO epic_plan_project_review_publications (reservation_id,published_at)
-               VALUES (?,?)""",
-            (row["reservation_id"], epic_plan._now().isoformat()),
+            """INSERT INTO epic_plan_project_review_publications
+                       (reservation_id,published_at,sandbox_receipt)
+               VALUES (?,?,?)""",
+            (
+                row["reservation_id"],
+                confirmed_at.isoformat(),
+                sandbox.model_dump_json(exclude={"attempt"}),
+            ),
         )
         return True
 
