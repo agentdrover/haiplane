@@ -186,7 +186,7 @@ async def _verify_history(db, submitted, executor, initial, failed) -> None:
 
 
 async def read_evidence(
-    db: aiosqlite.Connection, task_id: int
+    db: aiosqlite.Connection, task_id: int, *, linked_dispatch_id: int | None = None
 ) -> ProjectReviewEvidence:
     """Read provenance. The caller owns any launch transaction and physical checks."""
     task = await source._task(db, task_id)
@@ -204,7 +204,7 @@ async def read_evidence(
     if await _has_unbound_review(db) or await source._has_conflicting_review(
         db,
         successor.PREDECESSOR_DISPATCH_ID,
-        None,
+        linked_dispatch_id,
         successor.RECOVERY_DISPATCH_ID,
         prior_failed_dispatch_id=FAILED_DISPATCH,
     ):

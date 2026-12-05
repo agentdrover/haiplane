@@ -18,8 +18,8 @@ from hub.epic_plan_view import (
 from hub.services import (
     epic_plan,
     epic_plan_canary,
-    epic_plan_project_review_evidence as project_review_evidence,
     epic_plan_project_review_policy as project_review_policy,
+    epic_plan_project_review_reservation as project_review_reservation,
     epic_plan_review_only,
     epic_plan_review_only_successor as successor,
 )
@@ -59,10 +59,10 @@ _PROJECT_REVIEW_POLICY_PATH = "/api/projects/{slug}/epic-plan/review-policy"
 @router.get("/api/tasks/{task_id}/epic-plan/project-review-evidence")
 async def api_project_review_evidence(
     task_id: int, request: Request, response: Response
-) -> project_review_evidence.ProjectReviewEvidence:
+) -> project_review_reservation.EvidenceStatus:
     response.headers["Cache-Control"] = "no-store"
     check_reader(request, epic_plan_canary.APPROVAL_TASK)
-    return await project_review_evidence.read_evidence(_db(request), task_id)
+    return await project_review_reservation.read_status(_db(request), task_id)
 
 
 @router.get(_PROJECT_REVIEW_POLICY_PATH)

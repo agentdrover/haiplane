@@ -36,6 +36,7 @@
         "hub.roadmap_cli",
         "hub.mcp_server",
         "hub.mcp_catalog",
+        "hub.mcp_epic_plan",
         "hub.mcp_http_compat",
         "hub.mcp_signature",
         "hub.mcp_task_card",

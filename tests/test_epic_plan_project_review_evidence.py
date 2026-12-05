@@ -1,10 +1,17 @@
+import asyncio
 import json
+import sqlite3
 from dataclasses import replace
 
-from hub import config, repository as repo
-from hub.db import fetchall
-from hub.services import epic_plan, epic_plan_project_review_evidence as evidence
+import pytest
+
+from hub import config, mcp_server, repository as repo
+from hub.db import connect, fetchall
+from hub.services import chat_pair, epic_plan, report_binding
+from hub.services import epic_plan_project_review_evidence as evidence
 from hub.services import epic_plan_project_review_policy as project_review
+from hub.services import epic_plan_project_review_reservation as reservations
+from hub.services.epic_plan_subscription import CURSOR_REVIEW_MODEL
 from tests.test_epic_plan_review_only import _worker_job
 from tests.test_epic_plan_review_successor_provenance import (
     assert_worker_publishes_reserved_code,
@@ -32,9 +39,8 @@ PATH = "/api/tasks/2518/epic-plan/project-review-evidence"
 POLICY = f"/api/projects/{epic_plan.PROJECT}/epic-plan/review-policy"
 
 
-async def test_project_evidence_retains_started_failed_order_and_refuses_competitors(
-    client, db, successor_case, monkeypatch
-):
+@pytest.fixture
+async def project_review_case(client, db, successor_case, monkeypatch):
     case = successor_case
     _, path, expiry = await prepare_closed_successor(client, db, case, monkeypatch)
     previous = await client.get(path, headers=case.owner, params=expiry)
@@ -74,7 +80,13 @@ async def test_project_evidence_retains_started_failed_order_and_refuses_competi
     consent = {"enabled": True, "version": proposal.json()["proposal"]["version"]}
     decision = await client.post(POLICY, headers=case.owner, json=consent)
     assert decision.status_code == 200, decision.text
+    return case, env, profiles, consent
 
+
+async def test_project_evidence_retains_started_failed_order_and_refuses_competitors(
+    client, db, project_review_case, monkeypatch
+):
+    case, env, profiles, consent = project_review_case
     queries = (
         "SELECT * FROM executor_orders ORDER BY id",
         "SELECT * FROM review_dispatches ORDER BY id",
@@ -94,6 +106,7 @@ async def test_project_evidence_retains_started_failed_order_and_refuses_competi
     assert result["sha"] == case.flow.tip
     assert result["original_executor_order_id"] == evidence.source.TARGET.order_id
     assert result["policy_version"] == consent["version"]
+    assert result["reservation"] is None
     assert [await fetchall(db, query) for query in queries] == before
     case.flow.codex.assert_awaited_once()
     case.flow.grok.assert_not_called()
@@ -174,3 +187,222 @@ async def test_project_evidence_retains_started_failed_order_and_refuses_competi
     refused = await client.get(PATH, headers=case.owner)
     assert refused.status_code == 409
     assert refused.json()["detail"]["reason"] == "project_review_policy_not_effective"
+
+
+async def _insert_review_dispatch(db, bound):
+    code, _ = await chat_pair.issue_code(
+        db,
+        bound.reviewer_principal_id,
+        kind="reviewer",
+        bound_task_id=bound.task_id,
+        bound_generation=bound.generation,
+        commit=False,
+        preserve_history=True,
+    )
+    dispatch_id = await repo.create_review_dispatch(
+        db,
+        task_id=bound.task_id,
+        submission_generation=bound.generation,
+        agent_id="local:project-review-test",
+        run_id="project-review-test",
+        model=CURSOR_REVIEW_MODEL,
+        reviewer_principal_id=bound.reviewer_principal_id,
+        replaces_dispatch_id=bound.failed_dispatch_id,
+        channel="local",
+    )
+    await report_binding.bind_code_to_dispatch(
+        db,
+        code,
+        dispatch_id,
+        bound.task_id,
+        bound.generation,
+        bound.reviewer_principal_id,
+    )
+    return dispatch_id
+
+
+async def _expire_failed_code(db):
+    await db.execute(
+        """UPDATE chat_pair_codes SET expires_at=datetime('now', '-1 second')
+            WHERE dispatch_id=?""",
+        (evidence.FAILED_DISPATCH,),
+    )
+    await db.commit()
+
+
+async def test_project_review_has_one_linked_order_and_one_send_marker(
+    client, db, db_dsn, project_review_case, monkeypatch
+):
+    case, _, _, consent = project_review_case
+    await _expire_failed_code(db)
+    historical_ledger = await fetchall(db, "SELECT * FROM epic_plan_work ORDER BY id")
+    peer = await connect(db_dsn)
+    entered, competing, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def insert(bound):
+        entered.set()
+        await resume.wait()
+        return await _insert_review_dispatch(db, bound)
+
+    async def duplicate_insert(_bound):
+        pytest.fail("A replay must never create a second order")
+
+    async def compete():
+        competing.set()
+        return await reservations.reserve(peer, 2518, duplicate_insert)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            first = group.create_task(reservations.reserve(db, 2518, insert))
+            await entered.wait()
+            second = group.create_task(compete())
+            await competing.wait()
+            resume.set()
+        order, created = first.result()
+        same, duplicate = second.result()
+        assert created and not duplicate and same == order
+        assert order.policy_version == consent["version"]
+        assert order.started_at is None
+
+        assert not await reservations.begin_send(db, 2518, 1616, "old-job", "old-nonce")
+        winners = await asyncio.gather(
+            reservations.begin_send(db, 2518, order.dispatch_id, "job", "nonce"),
+            reservations.begin_send(peer, 2518, order.dispatch_id, "job", "nonce"),
+        )
+        assert sorted(winners) == [False, True]
+        assert not await reservations.begin_send(
+            db, 2518, order.dispatch_id, "other-job", "other-nonce"
+        )
+        dispatched = await fetchall(
+            db,
+            "SELECT id FROM review_dispatches WHERE replaces_dispatch_id=?",
+            (evidence.FAILED_DISPATCH,),
+        )
+        assert [row["id"] for row in dispatched] == [order.dispatch_id]
+        assert (
+            len(
+                await fetchall(
+                    db, "SELECT id FROM epic_plan_project_review_reservations"
+                )
+            )
+            == 1
+        )
+        with pytest.raises(
+            sqlite3.IntegrityError, match="project review reservation is immutable"
+        ):
+            await db.execute(
+                "UPDATE epic_plan_project_review_reservations SET started_at=NULL"
+            )
+        await db.rollback()
+    finally:
+        await peer.close()
+
+    ready = await client.get(PATH, headers=case.owner)
+    assert ready.status_code == 200, ready.text
+    actual = ready.json()["reservation"]
+    assert actual["reservation_id"] == order.reservation_id
+    assert actual["dispatch_id"] == order.dispatch_id
+    assert actual["billing"] == "owner_managed"
+    assert actual["started_at"] is not None
+    assert "start_job" not in actual and "start_nonce_sha256" not in actual
+    assert (
+        await fetchall(db, "SELECT * FROM epic_plan_work ORDER BY id")
+        == historical_ledger
+    )
+
+    async def get_api(path):
+        reply = await client.get(path, headers=case.owner)
+        assert reply.status_code == 200, reply.text
+        return reply.json()
+
+    monkeypatch.setattr(mcp_server, "_api_get", get_api)
+    mcp = await mcp_server.hub_epic_plan(2518, project_review_evidence=True)
+    assert mcp.structuredContent["reservation"] == actual
+    policy = await mcp_server.hub_epic_plan(2518, project_review_policy=True)
+    assert policy.structuredContent["current"] == (await get_api(POLICY))["current"]
+    assert policy.structuredContent["effective_status"] == "enabled"
+    case.flow.codex.assert_awaited_once()
+    case.flow.grok.assert_not_called()
+
+
+async def test_project_review_reservation_rolls_back_and_rechecks_late_changes(
+    client, db, project_review_case, monkeypatch
+):
+    case, env, profiles, _ = project_review_case
+    await _expire_failed_code(db)
+
+    async def insert(bound):
+        return await _insert_review_dispatch(db, bound)
+
+    async def fail(bound):
+        await insert(bound)
+        raise RuntimeError("interrupted reservation")
+
+    with pytest.raises(RuntimeError, match="interrupted reservation"):
+        await reservations.reserve(db, 2518, fail)
+    assert not await fetchall(
+        db,
+        "SELECT id FROM review_dispatches WHERE replaces_dispatch_id=?",
+        (evidence.FAILED_DISPATCH,),
+    )
+    order, created = await reservations.reserve(db, 2518, insert)
+    assert created
+
+    await db.execute(
+        """UPDATE ci_report_attempts SET validation_status='fail'
+            WHERE task_id=2518 AND head_sha=?""",
+        (case.flow.tip,),
+    )
+    await db.commit()
+    with pytest.raises(epic_plan.PlanRefusal, match="review_only_ci_unverified"):
+        await reservations.begin_send(db, 2518, order.dispatch_id, "job", "nonce")
+    await db.execute(
+        """UPDATE ci_report_attempts SET validation_status='pass'
+            WHERE task_id=2518 AND head_sha=?""",
+        (case.flow.tip,),
+    )
+    await db.commit()
+
+    await db.execute(
+        "INSERT INTO machine_reviews(task_id, submission_generation) VALUES(2518, 1)"
+    )
+    await db.commit()
+    with pytest.raises(epic_plan.PlanRefusal, match="project_review_competing_effect"):
+        await reservations.begin_send(db, 2518, order.dispatch_id, "job", "nonce")
+    await db.execute("DELETE FROM machine_reviews WHERE task_id=2518")
+    await db.commit()
+
+    revoke = await client.get(POLICY, headers=case.owner, params={"enabled": "false"})
+    assert revoke.status_code == 200, revoke.text
+    revoked = await client.post(
+        POLICY,
+        headers=case.owner,
+        json={"enabled": False, "version": revoke.json()["proposal"]["version"]},
+    )
+    assert revoked.status_code == 200, revoked.text
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="project_review_policy_not_effective"
+    ):
+        await reservations.begin_send(db, 2518, order.dispatch_id, "job", "nonce")
+
+    account = profiles["review"]["account_fingerprint"]
+    profiles["review"]["account_fingerprint"] = (
+        "b" if account == "a" * 64 else "a"
+    ) * 64
+    monkeypatch.setenv(env, json.dumps(profiles))
+    new = await client.get(POLICY, headers=case.owner, params={"enabled": "true"})
+    assert new.status_code == 200, new.text
+    new_version = new.json()["proposal"]["version"]
+    assert new_version != order.policy_version
+    approved = await client.post(
+        POLICY, headers=case.owner, json={"enabled": True, "version": new_version}
+    )
+    assert approved.status_code == 200, approved.text
+    with pytest.raises(
+        epic_plan.PlanRefusal, match="project_review_reservation_changed"
+    ):
+        await reservations.begin_send(db, 2518, order.dispatch_id, "job", "nonce")
+    replay, created = await reservations.reserve(db, 2518, insert)
+    assert not created and replay == order
+    case.flow.codex.assert_awaited_once()
+    case.flow.grok.assert_not_called()

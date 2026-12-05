@@ -29,6 +29,7 @@ from pydantic import Field
 from hub import brand, config
 from hub.actionable_errors import normalize_api_error_detail
 from hub.expected_sha import put_expected_sha_in
+from hub.mcp_epic_plan import read_target as epic_plan_read_target
 from hub.mcp_http_compat import mounted_mcp_request
 from hub.mcp_internal_auth import identity_context_get, identity_is_human
 from hub.services.mcp_telemetry import record_call
@@ -4123,44 +4124,24 @@ async def hub_epic_plan(
     project_review_evidence: bool = False,
 ) -> CallToolResult:
     """Read a plan, review grant, or #2518 project policy or recovery evidence."""
-    if project_review_policy or project_review_evidence:
-        if (
-            epic_id != 2518
-            or review_only
-            or review_successor
-            or project_review_policy == project_review_evidence
-        ):
-            return structured_error_result(
-                {
-                    "reason": "invalid_project_review_policy_mode",
-                    "message": "Use epic_id=2518 and exactly one project review mode.",
-                }
-            )
-        return await _read_project_review(project_review_evidence)
-    path = f"/api/tasks/{epic_id}/epic-plan"
-    if review_only or review_successor:
-        path += "/review-only"
-    if review_successor:
-        path += "/successor"
+    try:
+        path, message = epic_plan_read_target(
+            epic_id,
+            review_only,
+            review_successor,
+            project_review_policy,
+            project_review_evidence,
+        )
+    except ValueError as exc:
+        return structured_error_result(
+            {"reason": "invalid_project_review_policy_mode", "message": str(exc)}
+        )
     try:
         data = await _api_get(path)
     except HubApiError as exc:
         return _error_result(exc)
-    key = "version" if review_only or review_successor else "reason"
-    return structured_echo_result(data[key], **data)
-
-
-async def _read_project_review(evidence: bool) -> CallToolResult:
-    if evidence:
-        path = "/api/tasks/2518/epic-plan/project-review-evidence"
-        message = "Cursor project review recovery evidence"
-    else:
-        path = "/api/projects/receipt-split-calculator/epic-plan/review-policy"
-        message = "Cursor project review policy"
-    try:
-        data = await _api_get(path)
-    except HubApiError as exc:
-        return _error_result(exc)
+    if message is None:
+        message = data["version" if review_only or review_successor else "reason"]
     return structured_echo_result(message, **data)
 
 
