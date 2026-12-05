@@ -308,8 +308,8 @@ async def test_registered_head_anchors_review_and_done(
     monkeypatch.setattr(review_brief, "build_call_sites_section", scan)
     brief = await review_brief.build_review_brief(db, task_id)
     assert brief.diff_command == f"gh pr diff 77 --repo {preview.target.repository}"
-    assert scan.await_args.args[2].branch == HEAD
-    assert scan.await_args.args[3]["base"] == BASE_TIP
+    assert brief.call_sites.status == "unknown"
+    scan.assert_not_awaited()
     task = dict(await repo.get_task(db, task_id))
     prepared = await lifecycle.prepare_ci_standing(db, task)
     assert prepared[lifecycle.PREPARED_CI_SHA] == HEAD

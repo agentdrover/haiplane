@@ -730,9 +730,6 @@ def _registered_pr_diff(intake, task_view, diff_base):
         and review_head == task_view.submission_sha
     )
     diff_command = f"gh pr diff {number} --repo {repository}" if exact else ""
-    call_site_subject = task_view.model_copy(
-        update={"branch": review_head if exact and base_sha else ""}
-    )
     if exact and base_sha:
         diff_base = {
             "base": base_sha,
@@ -741,7 +738,7 @@ def _registered_pr_diff(intake, task_view, diff_base):
             "source": "registered external pull request",
             "reason": "",
         }
-    return diff_command, call_site_subject, diff_base
+    return diff_command, diff_base
 
 
 async def build_review_brief(
@@ -816,11 +813,8 @@ async def build_review_brief(
     )
     diff_command = review_evidence.diff_command_for(diff_base, task_view.branch or "")
     intake = await repository_pr_intake.registered(db, task_id)
-    call_site_subject = task_view
     if intake:
-        diff_command, call_site_subject, diff_base = _registered_pr_diff(
-            intake, task_view, diff_base
-        )
+        diff_command, diff_base = _registered_pr_diff(intake, task_view, diff_base)
 
     # #1266 (round 2 fix, c0babbdf6d557c91): the report is built ONCE, by
     # review_evidence.review_report() below — it already fills is_current,
@@ -893,12 +887,18 @@ async def build_review_brief(
     # answers `unknown` with a reason when that is not available. Silence here
     # would read as "no other call sites", which is the very mistake the
     # section exists to catch.
-    call_sites_section = await timer.run(
-        "call_sites",
-        build_call_sites_section(
-            db, task_id, call_site_subject, diff_base, observe_only=observe_only
-        ),
-    )
+    if intake:
+        call_sites_section = CallSiteSection(
+            status=call_sites.UNKNOWN,
+            reason="Для анализа вызовов нужен снимок закреплённого коммита внешнего PR.",
+        )
+    else:
+        call_sites_section = await timer.run(
+            "call_sites",
+            build_call_sites_section(
+                db, task_id, task_view, diff_base, observe_only=observe_only
+            ),
+        )
 
     # #507: recorded pass/fail of each test-AC for the current generation.
     ac_result_rows = await ci_contract.drop_stale_results(
