@@ -3485,6 +3485,7 @@ async def record_submission(
     base_branch: str,
     state_snapshot: str = "",
     behavior_snapshot: str = "",
+    delivery_pr_pending: bool = False,
 ) -> None:
     """Remember which commit a submission pinned (#880).
 
@@ -3493,13 +3494,22 @@ async def record_submission(
     """
     await db.execute(
         "INSERT INTO submissions (task_id, generation, sha, base_branch, "
-        "state_snapshot, behavior_snapshot) VALUES (?, ?, ?, ?, ?, ?) "
+        "state_snapshot, behavior_snapshot, delivery_pr_pending) VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(task_id, generation) DO UPDATE SET "
         "sha=excluded.sha, base_branch=excluded.base_branch, "
         "state_snapshot=excluded.state_snapshot, "
         "behavior_snapshot=excluded.behavior_snapshot, "
+        "delivery_pr_pending=excluded.delivery_pr_pending, "
         "submitted_at=datetime('now')",
-        (task_id, generation, sha, base_branch, state_snapshot, behavior_snapshot),
+        (
+            task_id,
+            generation,
+            sha,
+            base_branch,
+            state_snapshot,
+            behavior_snapshot,
+            delivery_pr_pending,
+        ),
     )
 
 
@@ -4221,14 +4231,16 @@ async def undelivered_blockers(
     rows = await _fetchall_with_current_merges(
         db,
         "SELECT t.id AS task_id, t.title, t.status, t.pr_number, "
-        "(SELECT COUNT(*) FROM current_pipeline_merges m WHERE m.task_id = t.id) AS merges "
+        "(SELECT COUNT(*) FROM current_pipeline_merges m WHERE m.task_id = t.id) AS merges, "
+        "i.task_id AS registered_external_pr "
         "FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on_task_id "
+        "LEFT JOIN external_pr_intakes i ON i.task_id = t.id "
         "WHERE d.task_id = ? ORDER BY t.id",
         (task_id,),
     )
     blockers: list[dict[str, Any]] = []
     for row in rows:
-        if row["merges"]:
+        if row["merges"] and not row["registered_external_pr"]:
             continue
         pr_number = row["pr_number"]
         reason = f"PR #{pr_number} не смержен гейтом" if pr_number else "PR не заявлен"
