@@ -4231,7 +4231,7 @@ async def _merge_approval_row(
 
     if await dedicated_worker_required(db, task_id):
         return None, "network receipt is delivered on its verified branch"
-    if await repository_pr_intake.current(db, task_id):
+    if await repository_pr_intake.registered(db, task_id):
         return None, "registered external PR requires reconciliation"
     if task_id not in epic_plan.LEAVES:
         return await repo.get_task(db, task_id), ""
@@ -5025,7 +5025,7 @@ async def _existing_delivery(
     from hub.services import merged_delivery
 
     task_id = int(task["id"])
-    if await repository_pr_intake.current(db, task_id):
+    if await repository_pr_intake.registered(db, task_id):
         ctx = await project_git_context(db, task_id)
         return await merged_delivery.reconcile(
             db,
@@ -5062,9 +5062,19 @@ async def _live_pr_for_branch(
         return None, f"поиск открытого PR по ветке {branch} не ответил: {exc}"
     if found is None:
         return None, ""
-    async with committed_if_own(db):  # #2001: the caller's next step is the network
-        await repo.update_task(db, task["id"], pr_number=int(found))
+    if not await remember_ordinary_delivery_pr(db, task["id"], int(found)):
+        return None, "registered external PR requires reconciliation"
     return int(found), ""
+
+
+async def remember_ordinary_delivery_pr(
+    db: aiosqlite.Connection, task_id: int, number: int
+) -> bool:
+    async with write_transaction(db):
+        if await repository_pr_intake.registered(db, task_id):
+            return False
+        await repo.update_task(db, task_id, pr_number=number)
+    return True
 
 
 async def _confirmed_branch_diff(
@@ -5122,7 +5132,7 @@ async def ensure_delivery_pr(
     if not branch or not diff_paths:
         return None, ""
     task_id = int(task["id"])
-    if await repository_pr_intake.current(db, task_id):
+    if await repository_pr_intake.registered(db, task_id):
         return None, "registered external PR requires reconciliation"
     pushed = False
     try:
@@ -5135,6 +5145,8 @@ async def ensure_delivery_pr(
                 task_id,
                 branch,
             )
+        if await repository_pr_intake.registered(db, task_id):
+            return None, "registered external PR requires reconciliation"
         pr = await plugins.git_ops.create_pr(
             task_id,
             task.get("title") or f"task #{task_id}",
@@ -5153,8 +5165,8 @@ async def ensure_delivery_pr(
             f"PR для ветки {branch} открыть не удалось"
             + ("" if pushed else " (push тоже не прошёл)")
         )
-    async with committed_if_own(db):  # #2001
-        await repo.update_task(db, task_id, pr_number=int(pr))
+    if not await remember_ordinary_delivery_pr(db, task_id, int(pr)):
+        return None, "registered external PR requires reconciliation"
     return int(pr), ""
 
 
@@ -5177,7 +5189,7 @@ async def pr_for_delivery(db: aiosqlite.Connection, task: dict[str, Any]) -> Del
     """
     branch = (task.get("branch") or "").strip()
     recorded = int(task["pr_number"]) if task.get("pr_number") else None
-    if intake := await repository_pr_intake.current(db, int(task["id"])):
+    if intake := await repository_pr_intake.registered(db, int(task["id"])):
         number = json.loads(intake["snapshot"])["number"]
         if recorded != number:
             return DeliveryPR(number, "registered external PR changed", unusable=True)
@@ -5241,8 +5253,10 @@ async def pr_for_delivery(db: aiosqlite.Connection, task: dict[str, Any]) -> Del
         return DeliveryPR(
             reason=f"открытый PR для ветки {branch} не найден — доставка не проверялась"
         )
-    async with committed_if_own(db):  # #2001
-        await repo.update_task(db, task["id"], pr_number=found)
+    if not await remember_ordinary_delivery_pr(db, task["id"], int(found)):
+        return DeliveryPR(
+            reason="registered external PR requires reconciliation", unusable=True
+        )
     return DeliveryPR(int(found))
 
 

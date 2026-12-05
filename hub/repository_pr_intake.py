@@ -5,11 +5,10 @@ from typing import Any
 PENDING_REVIEW = "Внешний merge зарегистрирован. Ожидается штатное завершение по независимому вердикту."
 
 
-async def current(db: Any, task_id: int) -> Any:
+async def registered(db: Any, task_id: int) -> Any:
+    """The first external intake remains the delivery authority after a generation moves."""
     async with db.execute(
-        "SELECT i.* FROM external_pr_intakes i "
-        "JOIN tasks t ON t.id=i.task_id AND t.submission_generation=i.generation "
-        "WHERE i.task_id=?",
+        "SELECT * FROM external_pr_intakes WHERE task_id=?",
         (task_id,),
     ) as cursor:
         return await cursor.fetchone()

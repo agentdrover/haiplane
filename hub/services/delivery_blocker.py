@@ -1,12 +1,39 @@
 """Overlay a recorded delivery observation on the current dependency state."""
 
+import json
 from typing import Any
 
 from hub import repository as repo
+from hub import repository_pr_intake
 from hub.repository_pr_intake import PENDING_REVIEW
 
 DELIVERED = "delivered"
 UNKNOWN = "unknown"
+
+
+async def registered_intake_pending(
+    db: Any, task_id: int, task: Any = None
+) -> bool | None:
+    intake = await repository_pr_intake.registered(db, task_id)
+    if intake is None:
+        return None
+    task = task if task is not None else await repo.get_task(db, task_id)
+    if (
+        task is None
+        or task["status"] != "completed"
+        or task["submission_generation"] != intake["generation"]
+        or task["review_verdict"] != "approved"
+        or task["review_verdict_generation"] != intake["generation"]
+        or task["review_self_approved"]
+    ):
+        return True
+    snapshot = json.loads(intake["snapshot"])
+    return (
+        task["pr_number"] != snapshot["number"]
+        or task["submission_sha"] != snapshot["head"]
+        or await repo.last_merge_origin(db, task_id) != "outside_gate"
+        or await repo.merge_sha_for_task(db, task_id) != snapshot["merge"]["merge_sha"]
+    )
 
 
 async def cached_blocker_delivery(

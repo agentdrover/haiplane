@@ -26,6 +26,7 @@ class Target:
     branch: str
     statement_generation: int
     implementer_principal_id: int
+    auto_review: bool
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ async def _target(db: Any, task_id: int) -> Target:
         task["branch"],
         task["statement_generation"],
         task["implementer_principal_id"],
+        bool(task["auto_review"]),
     )
 
 
@@ -155,9 +157,12 @@ async def preview(db: Any, task_id: int, number: int, head: str) -> Preview:
 async def _replay(
     db: Any, task_id: int, number: int, head: str, fingerprint: str
 ) -> dict[str, Any] | None:
-    record = await repository_pr_intake.current(db, task_id)
+    record = await repository_pr_intake.registered(db, task_id)
     if record is None:
         return None
+    task = await repo.get_task(db, task_id)
+    if task is None or task["submission_generation"] != record["generation"]:
+        raise _refuse("merged_intake_already_recorded")
     snapshot = json.loads(record["snapshot"])
     if (fingerprint, number, head) != (
         record["fingerprint"],
@@ -222,6 +227,7 @@ async def _record(db: Any, candidate: Preview, principal_id: int) -> dict[str, A
         task_id,
         pr_number=candidate.number,
         submission_sha=candidate.head,
+        auto_review=True,
     )
     await repo.record_submission(
         db,
@@ -256,12 +262,20 @@ async def _record(db: Any, candidate: Preview, principal_id: int) -> dict[str, A
 async def require_independent_verdict(state: Any) -> None:
     if state.body.verdict.value != "approved":
         return
-    intake = await repository_pr_intake.current(state.db, state.task_id)
+    intake = await repository_pr_intake.registered(state.db, state.task_id)
     if intake is None:
         return
-    if state.expected_generation != intake["generation"]:
+    snapshot = json.loads(intake["snapshot"])
+    task = await repo.get_task(state.db, state.task_id)
+    if (
+        task is None
+        or state.expected_generation != intake["generation"]
+        or task["submission_generation"] != intake["generation"]
+        or task["submission_sha"] != snapshot["head"]
+        or task["pr_number"] != snapshot["number"]
+    ):
         raise _refuse("merged_intake_review_generation_required")
-    author = json.loads(intake["snapshot"])["target"]["implementer_principal_id"]
+    author = snapshot["target"].get("implementer_principal_id")
     if (
         not author
         or state.principal_id in {author, intake["confirmed_by"]}
@@ -274,5 +288,9 @@ async def require_independent_verdict(state: Any) -> None:
 
 
 async def guard_ordinary_submission(db: Any, task: dict[str, Any]) -> None:
-    if await repository_pr_intake.current(db, int(task["id"])):
+    if await repository_pr_intake.registered(db, int(task["id"])):
         raise _refuse("merged_intake_requires_independent_review")
+
+
+async def reviews_registered_merge(state: Any) -> bool:
+    return bool(await repository_pr_intake.registered(state.db, state.task_id))

@@ -124,6 +124,7 @@ from hub.services.gate_pipeline import Step, capped_at_warn, policy, run_steps
 from hub.services.merged_pr_intake import (
     guard_ordinary_submission,
     require_independent_verdict,
+    reviews_registered_merge,
 )
 from hub.services.orchestration import (
     BASE_UPDATE_CONFLICT_PREFIX,
@@ -173,6 +174,9 @@ from hub.services.submission_delivery_pr import (
 )
 from hub.services.submission_delivery_pr import (
     prepare as _step_delivery_pr,
+)
+from hub.services.submission_delivery_pr import (
+    resume_after_commit as _resume_missing_delivery_pr,
 )
 from hub.services.submission_delivery_pr import (
     write_ensure_notice as _write_pr_ensure_notice,
@@ -3732,12 +3736,16 @@ async def _same_sha_noop_response(state: SubmitContext) -> TaskView:
             )
         await db.commit()
 
+    submission = await repo.get_submission(db, task_id, generation)
+    if submission is not None and submission["delivery_pr_pending"]:
+        await _step_resolve_diff(state)
+        await _resume_missing_delivery_pr(state, generation)
+
     # AC-1 / #1150/#1152: решение о заказе ревью не тронуто этой задачей —
     # тот же вызов, что делает обычная сдача, только на НЕИЗМЕНИВШЕМСЯ
     # поколении. best-effort по контракту: неудача не рвёт этот ответ.
     await _dispatch_cross_model_review(db, task_id)
 
-    submission = await repo.get_submission(db, task_id, generation)
     submitted_at = (submission["submitted_at"] or "") if submission is not None else ""
     who_agent = (state.task.get("assigned_agent") or "").strip() or "—"
     declared_model = (state.task.get("submission_model") or "").strip()
@@ -4160,6 +4168,7 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
             generation=generation,
             sha=submission_sha,
             base_branch=(ledger_ctx.get("base_branch") or config.PAIR_BASE_BRANCH),
+            delivery_pr_pending=state.create_pr_after_transition,
             behavior_snapshot=behavior_snapshot.bind_generation(
                 state.behavior_snapshot, generation
             ),
@@ -4721,6 +4730,8 @@ async def _vstep_branch_tip_matches(state: VerdictContext) -> None:
     state.pinned_sha = (state.task.get("submission_sha") or "").strip()
     state.diverged_tip = ""
     state.sha_note = ""
+    if await reviews_registered_merge(state):
+        return  # The registered PR head is immutable even if its branch moves.
     if state.body.verdict.value == "approved":
         if not state.pinned_sha:
             state.sha_note = (

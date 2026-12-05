@@ -42,9 +42,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from hub import config
+from hub import config, repository_pr_intake
 from hub import repository as repo
-from hub import repository_pr_intake
 
 # Пороги доказательства доставки определены в hub/migrations/sql_constants.py (реэкспорт из hub.db): их применяют ДВА места
 # — живая дверь в этом файле и SQL засыпки, — и пока определений было два,
@@ -52,7 +51,12 @@ from hub import repository_pr_intake
 from hub.db import MIN_EVIDENCE_CHARS, MIN_SHA_CHARS
 from hub.integrations.registry import plugins
 from hub.services import accepted_delivery_retry, defect_release
-from hub.services.delivery_blocker import DELIVERED, UNKNOWN, cached_blocker_delivery
+from hub.services.delivery_blocker import (
+    DELIVERED,
+    UNKNOWN,
+    cached_blocker_delivery,
+    registered_intake_pending,
+)
 from hub.services.result_kind import is_state, state_accepted
 
 log = logging.getLogger("hub")
@@ -759,6 +763,16 @@ async def blocker_delivery(db: Any, blocker: dict[str, Any]) -> dict[str, Any]:
     (#534) has its own opinion about them. Hiding that would trade one silent
     wrong answer for another.
     """
+    pending = await registered_intake_pending(db, blocker["task_id"])
+    if pending is not None:
+        return {
+            **blocker,
+            "delivered": not pending,
+            "delivery_path": "none" if pending else "outside_gate",
+            "reason": repository_pr_intake.PENDING_REVIEW
+            if pending
+            else "хаб подтвердил мерж вне гейта по GitHub и точному CI",
+        }
     if blocker.get("delivered"):
         # Мерж гейта — бесплатный ответ; у задачи-состояния мержей не бывает
         # (pipeline_merges для неё не создаются), так что сюда она не попадает.
@@ -770,13 +784,6 @@ async def blocker_delivery(db: Any, blocker: dict[str, Any]) -> dict[str, Any]:
                 "reason": "хаб подтвердил мерж вне гейта по GitHub и точному CI",
             }
         return {**blocker, "delivery_path": "gate"}
-    if await repository_pr_intake.current(db, blocker["task_id"]):
-        return {
-            **blocker,
-            "delivered": False,
-            "delivery_path": "none",
-            "reason": repository_pr_intake.PENDING_REVIEW,
-        }
     row = await repo.get_task(db, blocker["task_id"])
     task = dict(row) if row is not None else {}
     if task and is_state(task):
@@ -893,6 +900,13 @@ async def task_delivery(db: Any, task: dict[str, Any]) -> dict[str, Any]:
     pr_raw = task.get("pr_number")
     pr_number = int(pr_raw) if pr_raw is not None else None
 
+    if await registered_intake_pending(db, task_id, task):
+        return _task_answer(
+            UNKNOWN,
+            repository_pr_intake.PENDING_REVIEW,
+            pr_number=pr_number,
+            delivery_path="unknown",
+        )
     origin = await repo.last_merge_origin(db, task_id)
     if origin == "outside_gate":
         return _task_answer(
@@ -907,13 +921,6 @@ async def task_delivery(db: Any, task: dict[str, Any]) -> dict[str, Any]:
             "хаб смержил эту задачу сам — работа в базовой ветке",
             pr_number=pr_number,
             delivery_path="gate",
-        )
-    if await repository_pr_intake.current(db, task_id):
-        return _task_answer(
-            UNKNOWN,
-            repository_pr_intake.PENDING_REVIEW,
-            pr_number=pr_number,
-            delivery_path="unknown",
         )
 
     reached, base_note_text = await merged_into_base_detail(db, task)

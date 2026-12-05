@@ -67,7 +67,9 @@ async def _pin(db: aiosqlite.Connection, task: dict[str, Any]) -> _Pin | None:
         return None
     if not project["repo"] or not project["default_branch"]:
         return None
-    intake = await repository_pr_intake.current(db, task_id)
+    intake = await repository_pr_intake.registered(db, task_id)
+    if intake and intake["generation"] != task["submission_generation"]:
+        return None
     snapshot = json.loads(intake["snapshot"]) if intake else None
     merge = snapshot["merge"] if snapshot else {}
     pin = _Pin(

@@ -6,12 +6,11 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
-from hub import merged_pr_api
+from hub import merged_pr_api, repository_pr_intake, services
 from hub import repository as repo
-from hub import repository_pr_intake
-from hub import services
 from hub.config import TokenIdentity
 from hub.db import connect
+from hub.integrations.protocols import CIProbeOutcome
 from hub.models import TaskReviewVerdict
 from hub.services import (
     admin,
@@ -25,7 +24,7 @@ from hub.services import (
 )
 from tests.test_merged_delivery import BASE_TIP, HEAD, MERGE
 from tests.test_merged_delivery import merged as merged  # noqa: F401
-from tests.test_pair_merge_gate import _report_done
+from tests.test_pair_merge_gate import _git, _report_done, _running_pair_task
 
 
 @pytest.fixture
@@ -123,7 +122,7 @@ async def test_confirm_is_idempotent_under_concurrent_requests(
         HEAD,
     )
     assert not task["review_verdict"]
-    record = await repository_pr_intake.current(db, task_id)
+    record = await repository_pr_intake.registered(db, task_id)
     assert record["confirmed_by"] == owner.return_value
     assert await review_dispatch.dispatch_refusal(db, task, {}) == (
         "external_merge_manual_review"
@@ -182,7 +181,7 @@ async def test_confirm_respects_concurrent_submission(
         failure.value.detail["reason"] == "merged_intake_requires_unsubmitted_pair_task"
     )
     assert (await repo.get_task(db, task_id))["submission_sha"] == other_head
-    assert await repository_pr_intake.current(db, task_id) is None
+    assert await repository_pr_intake.registered(db, task_id) is None
 
 
 async def test_signed_tasks_keep_their_normal_submission_path(
@@ -270,9 +269,21 @@ async def test_existing_reconciler_runs_only_after_independent_approval(
     await services.record_review_verdict(
         db, task_id, verdict, principal_id=reviewer["id"]
     )
+    running = dict(await repo.get_task(db, task_id))
+    assert (await orchestration.merge_before_completion(db, running))[0]
+    before_completion = await delivery_state.blocker_delivery(
+        db,
+        {"task_id": task_id, "delivered": True},
+    )
+    assert not before_completion["delivered"]
     await _report_done(db, task_id)
     assert await repo.last_merge_origin(db, task_id) == "outside_gate"
     assert (await repo.get_task(db, task_id))["status"] == "completed"
+    after_completion = await delivery_state.blocker_delivery(
+        db,
+        {"task_id": task_id, "delivered": False},
+    )
+    assert after_completion["delivered"]
     git.merge_pr.assert_not_awaited()
 
 
@@ -313,9 +324,92 @@ async def test_registered_merge_never_uses_ordinary_delivery(
         assert resolved.unusable
     else:
         assert not (await orchestration.merge_before_completion(db, task))[0]
+    step, _ = await orchestration.merge_if_approval_stands(db, task, {})
+    assert step is orchestration.MergeStep.RERUN_HOLD
     find_pr.assert_not_awaited()
     git.merge_pr.assert_not_awaited()
     assert not await repo.last_merge_origin(db, task_id)
+
+
+async def test_registered_mode_cannot_be_lost_when_generation_moves(
+    db, unsubmitted, owner
+):
+    task_id, git, _, _, _ = unsubmitted
+    preview = await merged_pr_intake.preview(db, task_id, 77, HEAD)
+    await merged_pr_intake.confirm(db, task_id, 77, HEAD, preview.fingerprint, owner)
+    await repo.bump_submission_generation(db, task_id)
+    await repo.update_task(db, task_id, status="running", pr_number=81)
+    await db.commit()
+    task = dict(await repo.get_task(db, task_id))
+    with pytest.raises(HTTPException) as failure:
+        await services.submit_for_review(db, task_id)
+    assert failure.value.detail["reason"] == "merged_intake_requires_independent_review"
+    assert (
+        await review_dispatch.dispatch_refusal(db, task, {})
+        == "external_merge_manual_review"
+    )
+    assert not (await orchestration.merge_before_completion(db, task))[0]
+    step, _ = await orchestration.merge_if_approval_stands(db, task, {})
+    assert step is orchestration.MergeStep.RERUN_HOLD
+    git.merge_pr.assert_not_awaited()
+
+
+async def test_pr_lookup_started_before_confirmation_cannot_overwrite_intake(
+    db,
+    unsubmitted,
+    owner,
+    monkeypatch,
+):
+    task_id, git, _, _, _ = unsubmitted
+    await repo.update_task(db, task_id, auto_review=False)
+    await db.commit()
+    preview = await merged_pr_intake.preview(db, task_id, 77, HEAD)
+    assert not preview.target.auto_review
+    task = dict(await repo.get_task(db, task_id))
+
+    async def find_pr(*args, **kwargs):
+        await merged_pr_intake.confirm(
+            db, task_id, 77, HEAD, preview.fingerprint, owner
+        )
+        return 81
+
+    monkeypatch.setattr(git, "pr_for_branch", find_pr)
+    choice = await orchestration.pr_for_delivery(db, task)
+    assert not choice.number and choice.unusable
+    confirmed = await repo.get_task(db, task_id)
+    assert confirmed["pr_number"] == 77
+    assert confirmed["auto_review"]
+
+
+async def test_retry_finishes_pr_creation_after_accepted_submission_interruption(
+    db,
+    monkeypatch,
+):
+    git = _git(CIProbeOutcome.passed, merged=True)
+    monkeypatch.setattr(
+        lifecycle, "resolve_branch_tip", AsyncMock(return_value=(HEAD, ""))
+    )
+    git.pr_for_branch = AsyncMock(return_value=None)
+    git.branch_diff_paths = AsyncMock(return_value=["hub/app.py"])
+    git.push_branch = AsyncMock(return_value=True)
+    git.create_pr = AsyncMock(return_value=512)
+    task_id = await _running_pair_task(db)
+    complete = lifecycle._open_pr_for_accepted_submission
+    monkeypatch.setattr(
+        lifecycle,
+        "_open_pr_for_accepted_submission",
+        AsyncMock(side_effect=asyncio.CancelledError),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await services.submit_for_review(db, task_id)
+    task = await repo.get_task(db, task_id)
+    assert task["status"] == "review" and task["submission_generation"] == 1
+    git.create_pr.assert_not_awaited()
+    monkeypatch.setattr(lifecycle, "_open_pr_for_accepted_submission", complete)
+    await services.submit_for_review(db, task_id)
+    task = await repo.get_task(db, task_id)
+    assert (task["pr_number"], task["submission_generation"]) == (512, 1)
+    git.create_pr.assert_awaited_once()
 
 
 async def test_bound_inactive_project_does_not_fall_back(db, unsubmitted):
@@ -354,7 +448,7 @@ async def test_ci_projection_drift_cannot_confirm_without_version_change(
         )
     assert failure.value.detail["reason"] == "merged_intake_ci_changed"
     assert version == await repo.ci_state_version(db, task_id, HEAD)
-    assert await repository_pr_intake.current(db, task_id) is None
+    assert await repository_pr_intake.registered(db, task_id) is None
 
 
 async def test_api_preview_is_scoped_and_confirmation_requires_owner(
@@ -389,7 +483,7 @@ async def test_api_preview_is_scoped_and_confirmation_requires_owner(
     payload["fingerprint"] = offer.json()["fingerprint"]
     denied = await client.post(path, json=payload)
     assert denied.status_code == 403
-    assert await repository_pr_intake.current(db, task_id) is None
+    assert await repository_pr_intake.registered(db, task_id) is None
 
     await admin.set_principal_roles(db, owner.return_value, ["admin"])
     accepted = await client.post(path, json=payload)
@@ -440,4 +534,4 @@ async def test_confirm_rejects_credential_revoked_during_preview(
     )
     assert response.status_code == 403
     assert response.json()["detail"]["reason"] == "merged_intake_owner_required"
-    assert await repository_pr_intake.current(db, task_id) is None
+    assert await repository_pr_intake.registered(db, task_id) is None

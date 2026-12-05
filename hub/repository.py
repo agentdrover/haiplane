@@ -3485,6 +3485,7 @@ async def record_submission(
     base_branch: str,
     state_snapshot: str = "",
     behavior_snapshot: str = "",
+    delivery_pr_pending: bool = False,
 ) -> None:
     """Remember which commit a submission pinned (#880).
 
@@ -3493,13 +3494,22 @@ async def record_submission(
     """
     await db.execute(
         "INSERT INTO submissions (task_id, generation, sha, base_branch, "
-        "state_snapshot, behavior_snapshot) VALUES (?, ?, ?, ?, ?, ?) "
+        "state_snapshot, behavior_snapshot, delivery_pr_pending) VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(task_id, generation) DO UPDATE SET "
         "sha=excluded.sha, base_branch=excluded.base_branch, "
         "state_snapshot=excluded.state_snapshot, "
         "behavior_snapshot=excluded.behavior_snapshot, "
+        "delivery_pr_pending=excluded.delivery_pr_pending, "
         "submitted_at=datetime('now')",
-        (task_id, generation, sha, base_branch, state_snapshot, behavior_snapshot),
+        (
+            task_id,
+            generation,
+            sha,
+            base_branch,
+            state_snapshot,
+            behavior_snapshot,
+            delivery_pr_pending,
+        ),
     )
 
 

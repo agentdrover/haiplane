@@ -119,4 +119,32 @@ async def open_for_accepted_submission(state: SubmitContext, generation: int) ->
         )
     elif state.pr_ensure_note:
         await write_ensure_notice(state)
+    await _settle_intent(state, generation)
+
+
+async def resume_after_commit(state: SubmitContext, generation: int) -> None:
+    """Recover a missing PR when an accepted submission is retried after interruption."""
+    from hub.services.orchestration import remember_ordinary_delivery_pr
+
+    row = await repo.get_task(state.db, state.task_id)
+    if row is None or row["submission_generation"] != generation:
+        return
+    if row["pr_number"]:
+        await _settle_intent(state, generation)
+        return
+    await prepare(state)
+    if state.discovered_pr:
+        if await remember_ordinary_delivery_pr(
+            state.db, state.task_id, state.discovered_pr
+        ):
+            await _settle_intent(state, generation)
+    elif state.create_pr_after_transition:
+        await open_for_accepted_submission(state, generation)
+
+
+async def _settle_intent(state: SubmitContext, generation: int) -> None:
+    await state.db.execute(
+        "UPDATE submissions SET delivery_pr_pending=0 WHERE task_id=? AND generation=?",
+        (state.task_id, generation),
+    )
     await state.db.commit()

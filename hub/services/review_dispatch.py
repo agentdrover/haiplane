@@ -3241,7 +3241,7 @@ async def dispatch_refusal(
     # the verdict?". Those were the same question only because they shared a
     # key, which forced the hub's own project to choose between no review
     # and no human.
-    if await repository_pr_intake.current(db, int(task["id"])):
+    if await repository_pr_intake.registered(db, int(task["id"])):
         return "external_merge_manual_review"
     if not review_dispatch_enabled(gate_policy_of(project)):
         return REFUSAL_POLICY_OFF
@@ -3310,6 +3310,8 @@ async def _policy_and_novelty_allow(
     if replaces_dispatch_id is not None and await review_retry_source(
         db, task, replaces_dispatch_id
     ):
+        if await repository_pr_intake.registered(db, int(task["id"])):
+            return False
         # A proven unsent subscription dispatch has no reading to deduplicate.
         return not db.in_transaction and await review_ci_gate.review_may_be_bought(
             db, task, project
