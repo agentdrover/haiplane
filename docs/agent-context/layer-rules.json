@@ -21,6 +21,7 @@
         "hub.cli",
         "hub.cli_projects",
         "hub.cli_manual_recovery",
+        "hub.cli_merged_pr",
         "hub.cli_task_fields",
         "hub.cli_epic_plan",
         "hub.cli_owner_minutes",

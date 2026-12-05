@@ -2,51 +2,42 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import secrets
-from functools import partial
+import sqlite3
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from datetime import UTC, datetime
-from collections.abc import AsyncIterator, Awaitable, Callable
+from functools import partial
 from typing import Any
-
-import contextlib
-import sqlite3
 
 import aiosqlite
 from fastapi import HTTPException, status
 
-from hub import commit_scope, config
+from hub import commit_scope, config, repository_pr_intake
 from hub import db as db_module
-from hub.services.refusal_reason import CodedRefusal
+from hub import repository as repo
 from hub.actionable_errors import (
-    empty_resubmission_detail,
     archive_active_work_detail,
-    claim_area_conflict_detail,
-    submission_contract_violated_detail,
     bug_red_test_unproven_detail,
-    ci_before_submit_unproven_detail,
     changes_requested_requires_content_detail,
-    verdict_contradicts_its_text_detail,
-    verdict_repeats_previous_detail,
+    ci_before_submit_unproven_detail,
+    claim_area_conflict_detail,
     claim_without_session_detail,
     done_report_error_detail,
+    empty_resubmission_detail,
     hierarchy_error_detail,
     pair_start_claim_mismatch_detail,
     pair_start_session_mismatch_detail,
     self_review_forbidden_detail,
+    submission_contract_violated_detail,
+    verdict_contradicts_its_text_detail,
+    verdict_repeats_previous_detail,
     withdraw_own_draft_error_detail,
 )
-from hub import repository as repo
-from hub.services.dor_snapshot import DorSnapshot, load_dor_snapshot
-from hub.services.session_project_check import SessionProjectGuard
-from hub.services.sessions import note_session_task
-from hub.services.refusal_publish import scrub_text, update_views
-from hub.services.result_kind import is_state
-from hub.services.return_running import RETURN_RUNNING_STATUSES, return_running_to_open
-from hub.hub_instance import mutation_activity_detail
 from hub.db import (
     committed_if_own,
     deserialize_str_list,
@@ -55,72 +46,32 @@ from hub.db import (
     structured_fields_from_row,
     write_transaction,
 )
+from hub.hub_instance import mutation_activity_detail
+from hub.integrations.git_ops import PairBranchConflictError, canonical_task_branch
 from hub.integrations.registry import plugins
-from hub.services.gate_pipeline import Step, capped_at_warn, policy, run_steps
-from hub.services import (
-    epic_plan_submission,
-    epic_plan_submission_receipt,
-    accepted_delivery_retry,
-    archive_guard,
-    behavior_snapshot,
-    critic_orders,
-    expected_sha_gate,
-    expected_state,
-    prevention_gate,
-    project_policy,
-    ci_green_proof,
-    red_test_gate,
-    spec_archive,
-    submission_contract,
-    verdict_text,
-)
-from hub.services.project_policy import (
-    FREEZE_REFUSED,
-    freeze_admission,
-    risk_map_for_task,
-)
-from hub.services.risk_class import derive_risk_class
-from hub.models import RiskClass, TaskDeclareWait, TaskStatus
 from hub.mcp_envelope import enrich_error_payload
-from hub.services import (
-    finding_outcome,
-    owner_minutes,
-    resubmission_guard,
-    rework_launch,
-    verdict_guard,
-)
-from hub.services import ci_contract, ci_integrity, ci_trust
-from hub.services.ci_report import adopt_ci_run_report
-from hub.services.delivery_state import note_completion_without_delivery
-from hub.services.review_evidence import inflight_verdict_note
-from hub.services.review_limit import (
-    run_allowed_by_review_limit,
-    refuse_opening_over_review_limit,
-)
-from hub.services.outcome_ownership import ownership_for_task
-from hub.services.outcomes import outcome_status_for_task
-from hub.services.steward_apply import double_clean_note, double_clean_payload
 from hub.models import (
     ACTIVE_STATUSES,
+    FINAL_STATUSES,
     BatchApprove,
     BatchApproveResult,
     BatchApproveSkipped,
     BulkChildTasksCreate,
-    FINAL_STATUSES,
     FindingOutcomeItem,
     FindingScope,
     LatestReview,
     PairGitMode,
     ReviewFinding,
+    RiskClass,
     SelfReviewWarning,
     TaskAnswer,
     TaskApprove,
-    TaskClaim,
     TaskBreadcrumb,
     TaskChildSummary,
+    TaskClaim,
     TaskCreate,
     TaskDecide,
-    TaskReturnToWork,
+    TaskDeclareWait,
     TaskForceComplete,
     TaskPairStart,
     TaskProgress,
@@ -130,16 +81,51 @@ from hub.models import (
     TaskReject,
     TaskRelease,
     TaskReorder,
+    TaskReturnToWork,
     TaskReviewVerdict,
     TaskSource,
     TaskStart,
+    TaskStatus,
     TaskSubmitReview,
     TaskType,
     TaskUpdateCreate,
     TaskUpdateView,
     TaskView,
 )
-from hub.integrations.git_ops import PairBranchConflictError, canonical_task_branch
+from hub.services import (
+    accepted_delivery_retry,
+    archive_guard,
+    behavior_snapshot,
+    ci_contract,
+    ci_green_proof,
+    ci_integrity,
+    ci_trust,
+    critic_orders,
+    epic_plan_submission,
+    epic_plan_submission_receipt,
+    expected_sha_gate,
+    expected_state,
+    finding_outcome,
+    owner_minutes,
+    prevention_gate,
+    project_policy,
+    red_test_gate,
+    resubmission_guard,
+    rework_launch,
+    spec_archive,
+    submission_contract,
+    verdict_guard,
+    verdict_text,
+)
+from hub.services.ci_report import adopt_ci_run_report
+from hub.services.delivery_state import note_completion_without_delivery
+from hub.services.dor_snapshot import DorSnapshot, load_dor_snapshot
+from hub.services.gate_pipeline import Step, capped_at_warn, policy, run_steps
+from hub.services.merged_pr_intake import (
+    guard_ordinary_submission,
+    require_independent_verdict,
+    reviews_registered_merge,
+)
 from hub.services.orchestration import (
     BASE_UPDATE_CONFLICT_PREFIX,
     apply_live_worktree,
@@ -157,11 +143,44 @@ from hub.services.orchestration import (
     switch_pair_workspace_to_task,
     transition_after_agent_done,
 )
+from hub.services.outcome_ownership import ownership_for_task
+from hub.services.outcomes import outcome_status_for_task
+from hub.services.project_policy import (
+    FREEZE_REFUSED,
+    freeze_admission,
+    risk_map_for_task,
+)
 from hub.services.refinement import (
     TaskNotFoundError,
     _guard_ac_locator,
     get_readiness,
     list_acceptance_criteria,
+)
+from hub.services.refusal_publish import scrub_text, update_views
+from hub.services.refusal_reason import CodedRefusal
+from hub.services.result_kind import is_state
+from hub.services.return_running import RETURN_RUNNING_STATUSES, return_running_to_open
+from hub.services.review_evidence import inflight_verdict_note
+from hub.services.review_limit import (
+    refuse_opening_over_review_limit,
+    run_allowed_by_review_limit,
+)
+from hub.services.risk_class import derive_risk_class
+from hub.services.session_project_check import SessionProjectGuard
+from hub.services.sessions import note_session_task
+from hub.services.steward_apply import double_clean_note, double_clean_payload
+from hub.services.submission_delivery_pr import (
+    open_for_accepted_submission as _open_pr_for_accepted_submission,
+)
+from hub.services.submission_delivery_pr import pending_notice as _pending_pr_notice
+from hub.services.submission_delivery_pr import (
+    prepare as _step_delivery_pr,
+)
+from hub.services.submission_delivery_pr import (
+    resume_after_commit as _resume_missing_delivery_pr,
+)
+from hub.services.submission_delivery_pr import (
+    write_ensure_notice as _write_pr_ensure_notice,
 )
 
 log = logging.getLogger("hub")
@@ -2682,6 +2701,8 @@ class SubmitContext:
     discovered_pr: int | None = None
     pr_opened_by_hub: bool = False
     pr_ensure_note: str = ""
+    defer_pr_creation: bool = False
+    create_pr_after_transition: bool = False
     #: #1265 — та же вершина ветки пришла повторно из review: сдача не
     #: открывает новое поколение, и вызывающий получает ответ без перехода.
     same_sha_noop: bool = False
@@ -3372,69 +3393,6 @@ async def _step_empty_resubmission(state: SubmitContext) -> None:
         )
 
 
-async def _step_delivery_pr(state: SubmitContext) -> None:
-    """PR, который повезёт работу (#605, #967, #975)."""
-    # #605: record which PR carries this work. The pair flow never sets pr_number (only headless
-    # create_pr does), so the delivery gate would key on a field nobody fills. A discovery
-    # failure records nothing and the submission proceeds: a task with no PR (config work) must
-    # submit as before.
-    from hub.services.network_receipt import dedicated_worker_required
-
-    if await dedicated_worker_required(state.db, state.task_id):
-        return
-    state.discovered_pr = None
-    state.pr_opened_by_hub = False
-    state.pr_ensure_note = ""
-    if not state.task.get("pr_number") and state.canonical:
-        from hub.services.orchestration import ensure_delivery_pr, project_git_context
-
-        try:
-            ctx = await project_git_context(state.db, state.task_id)
-            state.discovered_pr = await plugins.git_ops.pr_for_branch(
-                state.canonical,
-                repo=ctx.get("repo"),
-                gh_repo=ctx.get("gh_repo"),
-                forge=ctx.get("forge", ""),
-            )
-        except Exception as exc:  # noqa: BLE001 - best effort by contract
-            log.warning(
-                "PR discovery failed for #%s (%s): %s",
-                state.task_id,
-                state.canonical,
-                exc,
-            )
-        # #967: discovery finding nothing used to end the question, and commits stayed stranded
-        # on a branch. When THIS submission's diff (#583) shows changes, the hub opens the PR
-        # itself, so CI runs in parallel with review. A refusal is a warning, never a failed
-        # submission; the done gate is where a missing PR becomes a block.
-        if not state.discovered_pr and state.diff_paths and state.signed_order is None:
-            state.discovered_pr, state.pr_ensure_note = await ensure_delivery_pr(
-                state.db, state.task, state.canonical, state.diff_paths
-            )
-            state.pr_opened_by_hub = bool(state.discovered_pr)
-
-    # #975 AC-6: remote pair-start never has a hub-host diff, so None/[] is
-    # the normal observation — not the #498 "could not look, stay silent"
-    # case. A placeholder project (no gh_repo) cannot open a PR either.
-    # Name that on the submit response; do not look like empty success.
-    if (
-        _git_mode_is_remote(state.task)
-        and not state.task.get("pr_number")
-        and not state.discovered_pr
-        and not state.pr_ensure_note
-        and state.canonical
-    ):
-        from hub.services.orchestration import project_git_context as _git_ctx
-
-        remote_ctx = await _git_ctx(state.db, state.task_id)
-        if not (remote_ctx.get("gh_repo") or "").strip():
-            state.pr_ensure_note = (
-                f"diff/PR для ветки {state.canonical} открыть не удалось: "
-                "у проекта нет origin/repo (placeholder workspace). "
-                "git_mode=remote — хаб не читает clone на своём хосте."
-            )
-
-
 # Порядок сдачи. Он несущий — сетевые резолвы до транзакции, отказ до записи, — и теперь его
 # можно сверить тестом и сравнить с набором headless-пути.
 #
@@ -3620,6 +3578,7 @@ async def submit_for_review(
     task = dict(row)
     body = body or TaskSubmitReview()
     await _require_ordinary_workflow(db, task_id, before_submit_transition)
+    await guard_ordinary_submission(db, task)
     if is_state(task):
         # #1647: задача-состояние сдаётся доказательствами, без ветки, CI и
         # ревью; commit-конвейер ниже её не видит. ``principal_id`` — автор
@@ -3637,6 +3596,7 @@ async def submit_for_review(
         body=body,
         before_submit_transition=before_submit_transition,
         submission_identity=submission_identity,
+        defer_pr_creation=True,
     )
     if await epic_plan_submission.prepare(state):
         return epic_plan_submission.replay(row_to_task(row), state.signed_order)
@@ -3777,12 +3737,15 @@ async def _same_sha_noop_response(state: SubmitContext) -> TaskView:
             )
         await db.commit()
 
+    submission = await repo.get_submission(db, task_id, generation)
+    if submission is not None and submission["delivery_pr_pending"]:
+        await _resume_missing_delivery_pr(state, generation, _step_resolve_diff)
+
     # AC-1 / #1150/#1152: решение о заказе ревью не тронуто этой задачей —
     # тот же вызов, что делает обычная сдача, только на НЕИЗМЕНИВШЕМСЯ
     # поколении. best-effort по контракту: неудача не рвёт этот ответ.
     await _dispatch_cross_model_review(db, task_id)
 
-    submission = await repo.get_submission(db, task_id, generation)
     submitted_at = (submission["submitted_at"] or "") if submission is not None else ""
     who_agent = (state.task.get("assigned_agent") or "").strip() or "—"
     declared_model = (state.task.get("submission_model") or "").strip()
@@ -3798,6 +3761,9 @@ async def _same_sha_noop_response(state: SubmitContext) -> TaskView:
         f"(сдал {who}{when}). Код не изменился — новое поколение не "
         "открыто, ревью и вердикт остаются текущими как были (#1265)."
     )
+    if submission is not None and submission["delivery_pr_pending"]:
+        if notice := await _pending_pr_notice(state, generation):
+            view.lifecycle_hint += f"\n{notice}"
     view.wait_baseline = wait_baseline_for(dict(row))
     view.outcome_hint = retry_hint
     # #1589: повтор того же коммита возвращает СОХРАНЁННЫЙ результат поколения
@@ -4001,17 +3967,7 @@ async def _write_submission_notices(
             header + "\n— " + "\n— ".join(report_lines),
         )
     if state.pr_ensure_note:
-        # #967: the refusal half of AC-1 — the reader learns the PR is
-        # missing NOW, at submission, not from the done gate later.
-        await repo.add_task_update(
-            state.db,
-            state.task_id,
-            "hub",
-            "alert",
-            f"{state.pr_ensure_note}. Сдача принята — ревью валидно и без PR, "
-            "но done без него не завершится: гейт откроет PR сам или "
-            "спросит человека (#967).",
-        )
+        await _write_pr_ensure_notice(state)
     if state.risk_alert:
         await repo.add_task_update(
             state.db, state.task_id, "hub", "alert", state.risk_alert
@@ -4087,6 +4043,7 @@ async def _guard_submission_transition(state: SubmitContext) -> dict[str, Any]:
     """Reread ownership and prior submission under the transition's write lock."""
     db = state.db
     live = dict(await repo.get_task(db, state.task_id) or state.task)
+    await guard_ordinary_submission(db, live)
     await ci_trust.recheck_in_transaction(
         db, lambda: epic_plan_submission.recheck(state, live)
     )
@@ -4214,6 +4171,7 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
             generation=generation,
             sha=submission_sha,
             base_branch=(ledger_ctx.get("base_branch") or config.PAIR_BASE_BRANCH),
+            delivery_pr_pending=state.create_pr_after_transition,
             behavior_snapshot=behavior_snapshot.bind_generation(
                 state.behavior_snapshot, generation
             ),
@@ -4259,6 +4217,8 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
             detail=mutation_activity_detail(),
         )
 
+    if state.create_pr_after_transition:
+        await _open_pr_for_accepted_submission(state, generation)
     stacking = await _warn_on_branch_stacking(db, task_id, task.get("branch") or "")
 
     await _dispatch_cross_model_review(db, task_id)
@@ -4267,30 +4227,9 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
     updates = await repo.get_task_updates(db, task_id)
     view = row_to_task(row, updates=updates)
 
-    # Machine-review policy (#382): tell the submitting agent right away
-    # when the harness run is expected before the human verdict.
-    from hub.services.orchestration import machine_review_gap
-
-    gap = await machine_review_gap(db, dict(row))
-    if gap:
-        view.lifecycle_hint = (
-            f"Machine-review требуется ({gap}): hub_get_skill('multi-agent-review') "
-            "→ прогон → hub_submit_machine_review — до человеческого вердикта."
-        )
-    if stacking:
-        view.lifecycle_hint = (
-            f"{view.lifecycle_hint}\n{stacking['message']}"
-            if view.lifecycle_hint
-            else stacking["message"]
-        )
-    if state.pr_ensure_note:
-        # Agent-facing copy of the feed alert: MCP/REST must not look like
-        # a silent success when the PR could not be made (#975 AC-6, #967).
-        view.lifecycle_hint = (
-            f"{view.lifecycle_hint}\n{state.pr_ensure_note}"
-            if view.lifecycle_hint
-            else state.pr_ensure_note
-        )
+    view.lifecycle_hint = await _submission_lifecycle_hint(
+        state, dict(row), stacking, generation
+    )
     # #836: hand back the baseline for waiting on THIS submission's verdict.
     # A snapshot of the current values, never of the desired ones: a baseline
     # describing the future would be the same guess it replaces.
@@ -4302,6 +4241,30 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
 
     await _try_restore_pair_workspace(db, task_id)
     return view
+
+
+async def _submission_lifecycle_hint(
+    state: SubmitContext,
+    task: dict[str, Any],
+    stacking: dict[str, Any] | None,
+    generation: int,
+) -> str:
+    from hub.services.orchestration import machine_review_gap
+
+    hints = []
+    if gap := await machine_review_gap(state.db, task):
+        hints.append(
+            f"Machine-review требуется ({gap}): hub_get_skill('multi-agent-review') "
+            "→ прогон → hub_submit_machine_review — до человеческого вердикта."
+        )
+    if stacking:
+        hints.append(stacking["message"])
+    if state.pr_ensure_note:
+        hints.append(state.pr_ensure_note)
+    if state.create_pr_after_transition:
+        if notice := await _pending_pr_notice(state, generation):
+            hints.append(notice)
+    return "\n".join(hints)
 
 
 def out_of_scope_draft_marker(task_id: int, finding_id: int) -> str:
@@ -4773,6 +4736,8 @@ async def _vstep_branch_tip_matches(state: VerdictContext) -> None:
     state.pinned_sha = (state.task.get("submission_sha") or "").strip()
     state.diverged_tip = ""
     state.sha_note = ""
+    if await reviews_registered_merge(state):
+        return  # The registered PR head is immutable even if its branch moves.
     if state.body.verdict.value == "approved":
         if not state.pinned_sha:
             state.sha_note = (
@@ -4807,16 +4772,18 @@ async def _vstep_approval_blind_spots(state: VerdictContext) -> None:
     state.undisposed_note = ""
     state.inflight_note = ""
     if state.body.verdict.value == "approved":
+        from hub.models import MachineReviewView
+        from hub.services.author_answers import (
+            attach_author_answers,
+        )
+        from hub.services.author_answers import (
+            undisposed_note as _undisposed_note,
+        )
         from hub.services.review_evidence import (
             attach_dispositions,
             attach_observation_closures,
             undisposed_confirmed,
         )
-        from hub.services.author_answers import (
-            attach_author_answers,
-            undisposed_note as _undisposed_note,
-        )
-        from hub.models import MachineReviewView
 
         mr_row = await repo.get_latest_machine_review(state.db, state.task_id)
         if mr_row is not None:
@@ -5213,6 +5180,7 @@ async def _apply_verdict(state: VerdictContext) -> TaskView:
     inflight_note = state.inflight_note
 
     async with write_transaction(db):
+        await require_independent_verdict(state)
         await ci_trust.recheck_in_transaction(
             db, lambda: _ac_tests_gate(state), lambda: _automation_ci_gate(state)
         )
@@ -6423,8 +6391,14 @@ async def prepare_ci_standing(
     if db.in_transaction:
         return task
     task_id = int(task["id"])
-    tip, _ = await resolve_branch_tip(db, task_id, task.get("branch") or "")
     pinned = (task.get("submission_sha") or "").strip()
+    if await repository_pr_intake.registered(db, task_id):
+        if pinned:
+            await ci_trust.refresh_quietly(db, task_id, pinned)
+        fresh = dict(await repo.get_task(db, task_id) or task)
+        fresh[PREPARED_CI_SHA] = pinned
+        return fresh
+    tip, _ = await resolve_branch_tip(db, task_id, task.get("branch") or "")
     for sha in dict.fromkeys(s for s in (tip, pinned) if s):
         await ci_trust.refresh_quietly(db, task_id, sha)
     fresh = dict(await repo.get_task(db, task_id) or task)

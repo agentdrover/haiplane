@@ -9,6 +9,7 @@ from typing import Any
 import aiosqlite
 
 from hub import repository as repo
+from hub import repository_pr_intake
 from hub.db import fetchall, write_transaction
 from hub.integrations.forge import github_merged_delivery
 from hub.services import ci_contract, ci_trust, project_policy
@@ -28,6 +29,8 @@ class _Pin:
     generation: int
     verdict_revision: int
     contract: str
+    intake_merge_sha: str = ""
+    intake_repository_id: int | None = None
 
     def merge_identity(self) -> dict[str, Any]:
         return {
@@ -64,18 +67,45 @@ async def _pin(db: aiosqlite.Connection, task: dict[str, Any]) -> _Pin | None:
         return None
     if not project["repo"] or not project["default_branch"]:
         return None
-    return _Pin(
+    intake = await repository_pr_intake.registered(db, task_id)
+    if intake and intake["generation"] != task["submission_generation"]:
+        return None
+    snapshot = json.loads(intake["snapshot"]) if intake else None
+    merge = snapshot["merge"] if snapshot else {}
+    pin = _Pin(
         task_id,
         project["id"],
         project["repo"],
         project["default_branch"],
-        int(task["pr_number"]),
+        int(task.get("pr_number") or 0),
         task["branch"],
         task["submission_sha"],
         int(task["submission_generation"]),
         int(task["review_verdict_revision"] or 0),
         await ci_contract.fingerprint_for_task(db, task_id),
+        merge.get("merge_sha", ""),
+        merge.get("repository_id"),
     )
+    if snapshot and (
+        not pin.intake_merge_sha
+        or not pin.intake_repository_id
+        or not _matches_intake(pin, snapshot)
+    ):
+        return None
+    return pin if pin.number else None
+
+
+def _matches_intake(pin: _Pin, snapshot: dict[str, Any]) -> bool:
+    target = snapshot["target"]
+    return pin.merge_identity() == {
+        "task_id": target["task_id"],
+        "project_id": target["project_id"],
+        "repository": target["repository"],
+        "base": target["base"],
+        "number": snapshot["number"],
+        "branch": target["branch"],
+        "head": snapshot["head"],
+    }
 
 
 async def reconcile(
@@ -114,6 +144,10 @@ async def reconcile(
         return False, f"merge_commit_unverified: {exc}"
     except github_merged_delivery.UnprovedMerge as exc:
         return False, f"merged_outside_gate: {exc}"
+    if pin.intake_merge_sha and pin.intake_merge_sha != facts.merge_sha:
+        return False, "merged_outside_gate: merged_intake_merge_sha_changed"
+    if pin.intake_repository_id and pin.intake_repository_id != facts.repository_id:
+        return False, "merged_outside_gate: merged_intake_repository_id_changed"
     standing = await ci_trust.refresh_quietly(db, pin.task_id, pin.head)
     if (
         not standing
