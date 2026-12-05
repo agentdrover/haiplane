@@ -1,16 +1,14 @@
 import asyncio
 import json
 import sqlite3
-import time
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
 from hub import config, mcp_server, repository as repo
 from hub.db import connect, fetchall
 from hub.integrations import local_reviewer
-from hub.services import chat_pair, epic_plan, report_binding
+from hub.services import chat_pair, epic_plan, report_binding, review_dispatch
 from hub.services import epic_plan_canary, epic_plan_cursor
 from hub.services.epic_plan_cursor_sandbox import SandboxReceipt
 from hub.services import epic_plan_project_review_evidence as evidence
@@ -47,8 +45,11 @@ PATH = "/api/tasks/2518/epic-plan/project-review-evidence"
 POLICY = f"/api/projects/{epic_plan.PROJECT}/epic-plan/review-policy"
 REDEEM = "/api/auth/chat-pair/redeem"
 REPORT = "/api/tasks/2518/machine-review"
+DISPATCH = "/api/tasks/2518/epic-plan/project-review-dispatch"
 PROOF_JOB = "job-" + "0" * 16
 PROOF_NONCE = "f" * 32
+START_LOCAL_RUN = review_dispatch._start_local_run
+RUN_VIA_RUNNER = local_reviewer._run_via_runner
 
 
 def _proof(job: str = PROOF_JOB, nonce: str = PROOF_NONCE) -> SandboxReceipt:
@@ -546,7 +547,7 @@ async def test_late_previous_report_prevents_new_publication(
     assert same.started_at and not same.published_at
 
 
-async def test_project_worker_requires_its_physical_lane_for_start(
+async def test_project_dispatch_reaches_one_canonical_report_over_the_worker_api(
     client, db, project_review_case, tmp_path, monkeypatch
 ):
     case, _, _, consent = project_review_case
@@ -580,6 +581,10 @@ async def test_project_worker_requires_its_physical_lane_for_start(
     route = transport.configured_route()
     assert route is not None
     assert transport.ready_route() is None
+    before = await client.post(DISPATCH, headers=case.owner)
+    assert before.status_code == 409, before.text
+    assert before.json()["detail"]["reason"] == "project_review_runtime_unverified"
+    assert not await reservations.existing(db, 2518)
 
     async def wire(action, *, headers=None, **data):
         return await client.post(
@@ -607,36 +612,37 @@ async def test_project_worker_requires_its_physical_lane_for_start(
     assert (await heartbeat(sandbox_payload())).status_code == 200
     assert transport.ready_route() == route
 
-    async def reserve_order(bound):
-        dispatch_id, _ = await _insert_review_dispatch(db, bound)
-        return dispatch_id
+    staged = asyncio.Event()
+    wait_remote = local_reviewer._await_remote_review
 
-    order, created = await reservations.reserve(db, 2518, reserve_order)
-    assert created
-    bound = reservations.ProjectAuthority(
-        kind="owner_managed",
-        task_id=2518,
-        generation=1,
-        sha=case.flow.tip,
-        policy_version=consent["version"],
-        dispatch_id=order.dispatch_id,
-        reservation_id=order.reservation_id,
-        terms_fingerprint=route.terms_fingerprint,
+    async def observe_queue(*args, **kwargs):
+        staged.set()
+        return await wait_remote(*args, **kwargs)
+
+    monkeypatch.setattr(local_reviewer, "_await_remote_review", observe_queue)
+    monkeypatch.setattr(local_reviewer, "_run_via_runner", RUN_VIA_RUNNER)
+    case.worker.reset_mock()
+    case.worker.side_effect = START_LOCAL_RUN
+    first, second = await asyncio.gather(
+        client.post(DISPATCH, headers=case.owner),
+        client.post(DISPATCH, headers=case.owner),
     )
-    # Stage only a synthetic job. The HTTP handler performs the real claim and publication.
-    job = Path(
-        local_reviewer._submit_job_unless_draining(
-            str(local_spool),
-            "fixture prompt",
-            120,
-            b"fixture snapshot",
-            subscription=local_reviewer.SubscriptionJob(
-                terms_fingerprint=route.terms_fingerprint,
-                start_before=int(time.time() + 90),
-                authority=bound.model_dump_json().encode(),
-            ),
-        )
-    ).name
+    assert first.status_code == second.status_code == 200, (first.text, second.text)
+    assert first.json() == second.json()
+    order = reservations.Reservation.model_validate(first.json())
+    assert order.policy_version == consent["version"]
+    case.worker.assert_awaited_once()
+    await asyncio.wait_for(staged.wait(), timeout=10)
+    [directory] = list(local_spool.glob("job-*"))
+    job = directory.name
+    authority_path = directory / local_reviewer.SPOOL_SUBSCRIPTION_AUTHORITY
+    bound = reservations.ProjectAuthority.model_validate_json(
+        authority_path.read_text()
+    )
+    assert (bound.reservation_id, bound.dispatch_id) == (
+        order.reservation_id,
+        order.dispatch_id,
+    )
     attempt = {"job": job, "nonce": "f" * 32}
     receipt = sandbox_payload(attempt=attempt)
     assert (await wire("next")).json() == {"job": job}
@@ -658,7 +664,6 @@ async def test_project_worker_requires_its_physical_lane_for_start(
     assert (await heartbeat(receipt)).status_code == 200
 
     stale = bound.model_copy(update={"policy_version": "f" * 64})
-    authority_path = local_spool / job / local_reviewer.SPOOL_SUBSCRIPTION_AUTHORITY
     authority_path.write_text(stale.model_dump_json())
     assert (await wire("start", **attempt, sandbox=receipt)).status_code == 409
     assert not (await reservations.read_status(db, 2518)).reservation.started_at
@@ -672,5 +677,83 @@ async def test_project_worker_requires_its_physical_lane_for_start(
     assert json.loads(stored["sandbox_receipt"]) == sandbox_payload(
         now=receipt["checked_at"]
     )
+
+    code = case.worker.await_args.args[5]
+    redeemed = await client.post(REDEEM, json={"code": code})
+    assert redeemed.status_code == 200, redeemed.text
+    report = await client.post(
+        REPORT,
+        headers={"Authorization": f"Bearer {redeemed.json()['token']}"},
+        json={
+            **_CLEAN_REVIEW,
+            "expected_generation": 1,
+            "reviewed_sha": bound.sha,
+            "model": CURSOR_REVIEW_MODEL,
+        },
+    )
+    assert report.status_code == 200, report.text
+    result = {
+        "status": "ok",
+        "rc": 0,
+        "output": "synthetic result",
+        "dropped": 0,
+        "duration_ms": 0,
+        "timed_out": False,
+        "cancelled": False,
+        "reason": "",
+    }
+    assert (await wire("finish", **attempt, result=result)).status_code == 200
+    await review_dispatch.wait_for_local_runs()
+    [done] = await fetchall(
+        db, "SELECT status FROM review_dispatches WHERE id=?", (order.dispatch_id,)
+    )
+    assert done["status"] == "done"
+    assert not await review_dispatch.maybe_dispatch_review(db, 2518)
+
+    monkeypatch.delenv("HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RUNTIME")
+    unauthorized = await client.post(DISPATCH, headers=worker_headers)
+    assert unauthorized.status_code in {401, 403}
+
+    async def post_api(path):
+        response = await client.post(path, headers=case.owner)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    monkeypatch.setattr(mcp_server, "_api_post", post_api)
+    replay = await mcp_server.hub_epic_plan(2518, project_review_dispatch=True)
+    assert replay.structuredContent["dispatch_id"] == order.dispatch_id
+    case.worker.assert_awaited_once()
+    case.flow.codex.assert_awaited_once()
+    case.flow.grok.assert_not_called()
+
+
+async def test_project_dispatch_replay_after_unconfirmed_queue(
+    client, db, project_review_case, monkeypatch
+):
+    case, _, _, _ = project_review_case
+    await _expire_failed_code(db)
+    runtime = transport.PhysicalRuntime(
+        hub_release_sha="a" * 40,
+        cursor_worker_sha256="c" * 64,
+        physical_receipt_sha256="d" * 64,
+    )
+    route = transport.ProjectRoute("fixture", "a" * 64, "b" * 64, runtime, "c" * 64)
+    monkeypatch.setattr(transport, "ready_route", lambda: route)
+    case.worker.reset_mock()
+    case.worker.side_effect = RuntimeError("queue acknowledgment lost")
+    failed = await client.post(DISPATCH, headers=case.owner)
+    assert failed.status_code == 503, failed.text
+    assert failed.json()["detail"]["reason"] == "project_review_queue_unconfirmed"
+    [effect] = await fetchall(
+        db, "SELECT dispatch_id,started_at FROM epic_plan_project_review_reservations"
+    )
+    assert effect["started_at"] is None
+    monkeypatch.setattr(transport, "ready_route", lambda: None)
+    replay = await client.post(DISPATCH, headers=case.owner)
+    assert (
+        replay.status_code == 200
+        and replay.json()["dispatch_id"] == effect["dispatch_id"]
+    )
+    case.worker.assert_awaited_once()
     case.flow.codex.assert_awaited_once()
     case.flow.grok.assert_not_called()

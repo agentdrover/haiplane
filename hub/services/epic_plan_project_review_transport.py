@@ -11,10 +11,12 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hub import config
-from hub.integrations import local_reviewer
+from hub.integrations import local_reviewer, review_snapshot
+from hub.integrations.protocols import SnapshotArchive
 from hub.services import (
     epic_plan_canary,
     epic_plan_cursor_remote as remote,
+    epic_plan_project_review_reservation,
     epic_plan_subscription as subscription,
 )
 from hub.services.epic_plan_cursor_sandbox import Hash, SandboxReceipt
@@ -45,6 +47,12 @@ class ProjectRoute:
         return receipt.worker == self.runtime.cursor_worker_sha256 and receipt.fresh(
             time.time()
         )
+
+
+@dataclass(frozen=True)
+class ProjectRun:
+    route: ProjectRoute
+    authority: epic_plan_project_review_reservation.ProjectAuthority
 
 
 def _dedicated_spool() -> str | None:
@@ -119,3 +127,47 @@ def ready_route() -> ProjectRoute | None:
     ):
         return None
     return route
+
+
+async def run_review(
+    run: ProjectRun,
+    prompt: str,
+    snapshot: SnapshotArchive | None,
+    dispatch_id: int,
+) -> local_reviewer.LocalRun | None:
+    authority = run.authority
+    local_reviewer._REFUSAL.set("")
+    if (
+        snapshot is None
+        or snapshot.sha != authority.sha
+        or authority.dispatch_id != dispatch_id
+    ):
+        local_reviewer._REFUSAL.set("снимок не соответствует проектному заказу Cursor")
+        return None
+    data = local_reviewer._snapshot_bytes(snapshot)
+    async with local_reviewer._HOST_BUDGET:
+        if (
+            not data
+            or run.route != ready_route()
+            or config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT") != "1"
+        ):
+            local_reviewer._REFUSAL.set(
+                "проектная очередь Cursor или снимок недоступны"
+            )
+            return None
+        return await local_reviewer._run_via_runner(
+            review_snapshot.resolve_path(
+                prompt, snapshot.placeholder, review_snapshot.RUNNER_PATH
+            ),
+            config.LOCAL_REVIEW_TIMEOUT_SEC,
+            data,
+            spool=run.route.spool,
+            subscription=local_reviewer.SubscriptionJob(
+                terms_fingerprint=authority.terms_fingerprint,
+                start_before=int(time.time() + 120),
+                authority=authority.model_dump_json().encode(),
+                dispatch_id=authority.dispatch_id,
+                sha=authority.sha,
+                generation=authority.generation,
+            ),
+        )

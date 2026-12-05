@@ -13,6 +13,8 @@ def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
                 data = api("GET", path)
             case "project-review-evidence":
                 data = api("GET", path + "/project-review-evidence")
+            case "project-review-dispatch":
+                data = api("POST", path + "/project-review-dispatch", {})
             case "approve":
                 data = api("POST", path + "/approve", {"version": args.version})
             case state:
@@ -30,7 +32,14 @@ def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
         description=description,
     )
     actions = plan.add_subparsers(dest="action", required=True)
-    for name in ("show", "approve", "stopped", "revoked", "project-review-evidence"):
+    for name in (
+        "show",
+        "approve",
+        "stopped",
+        "revoked",
+        "project-review-evidence",
+        "project-review-dispatch",
+    ):
         action = actions.add_parser(
             name,
             help="Show signed terms, k8 runtime pins and any predecessor evidence"

@@ -29,7 +29,7 @@ from pydantic import Field
 from hub import brand, config
 from hub.actionable_errors import normalize_api_error_detail
 from hub.expected_sha import put_expected_sha_in
-from hub.mcp_epic_plan import read_target as epic_plan_read_target
+from hub.mcp_epic_plan import request_target as epic_plan_request_target
 from hub.mcp_http_compat import mounted_mcp_request
 from hub.mcp_internal_auth import identity_context_get, identity_is_human
 from hub.services.mcp_telemetry import record_call
@@ -4122,22 +4122,24 @@ async def hub_epic_plan(
     review_successor: bool = False,
     project_review_policy: bool = False,
     project_review_evidence: bool = False,
+    project_review_dispatch: bool = False,
 ) -> CallToolResult:
-    """Read a plan, review grant, or #2518 project policy or recovery evidence."""
+    """Read a plan or request the #2518 review authorized by the standing policy."""
     try:
-        path, message = epic_plan_read_target(
+        path, message, dispatch = epic_plan_request_target(
             epic_id,
             review_only,
             review_successor,
             project_review_policy,
             project_review_evidence,
+            project_review_dispatch,
         )
     except ValueError as exc:
         return structured_error_result(
             {"reason": "invalid_project_review_policy_mode", "message": str(exc)}
         )
     try:
-        data = await _api_get(path)
+        data = await (_api_post(path) if dispatch else _api_get(path))
     except HubApiError as exc:
         return _error_result(exc)
     if message is None:

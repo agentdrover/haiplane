@@ -521,7 +521,12 @@ async def _insert_dispatch(db, signed, context, order):
         )
     except ValueError:
         raise epic_plan.PlanRefusal("review_only_previous_code_live") from None
-    bound = review_only._pin_report(cursor.bind_order_access(order, permit), submission)
+    bound = review_only.pin_report(
+        cursor.bind_order_access(order, permit),
+        generation=submission.generation,
+        sha=submission.sha,
+        model=submission.model,
+    )
     dispatch_id, _ = await review_dispatch._insert_local_dispatch(
         db,
         context.task,

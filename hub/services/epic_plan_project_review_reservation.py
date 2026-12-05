@@ -64,6 +64,22 @@ def _view(row: aiosqlite.Row) -> Reservation:
     return Reservation.model_validate(dict(row))
 
 
+async def existing(db: aiosqlite.Connection, task_id: int) -> Reservation | None:
+    row = await _lookup(db, task_id)
+    return _view(row) if row is not None else None
+
+
+async def owns_slot(db: aiosqlite.Connection, task: dict) -> bool:
+    target = source.TARGET
+    return (
+        task["id"],
+        task.get("submission_generation"),
+        task.get("submission_sha"),
+    ) == (target.task_id, target.generation, target.sha) and await _lookup(
+        db, target.task_id
+    ) is not None
+
+
 async def read_status(db: aiosqlite.Connection, task_id: int) -> EvidenceStatus:
     row = await _lookup(db, task_id)
     canonical_report_id = None
