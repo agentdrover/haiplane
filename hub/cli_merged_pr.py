@@ -1,6 +1,7 @@
 """CLI for read-only inspection and owner confirmation of an external PR."""
 
 import argparse
+import sys
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlencode
@@ -12,10 +13,24 @@ def add_parser(
     def run(args: argparse.Namespace) -> int:
         path = f"/api/tasks/{args.task_id}/merged-pr-intake"
         request = {"number": args.number, "head": args.head}
-        if args.confirm:
-            output(api("POST", path, {**request, "fingerprint": args.confirm}))
-        else:
-            output(api("GET", f"{path}?{urlencode(request)}"))
+        try:
+            if args.confirm:
+                output(
+                    api(
+                        "POST",
+                        path,
+                        {**request, "fingerprint": args.confirm},
+                        timeout=120,
+                    )
+                )
+            else:
+                output(api("GET", f"{path}?{urlencode(request)}", timeout=120))
+        except TimeoutError:
+            print(
+                "Hub не ответил вовремя. Повторите команду с теми же реквизитами.",
+                file=sys.stderr,
+            )
+            return 1
         return 0
 
     parser = sub.add_parser(

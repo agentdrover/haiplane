@@ -25,6 +25,7 @@ class Target:
     base: str
     branch: str
     statement_generation: int
+    implementer_principal_id: int
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class Preview:
     ci_attempt: str
     ci_version: int
     ci_contract: str
+    ci_projection: str
 
     @property
     def fingerprint(self) -> str:
@@ -44,6 +46,13 @@ class Preview:
 
 def _refuse(reason: str) -> HTTPException:
     return HTTPException(409, detail={"reason": reason})
+
+
+async def active_project(db: Any, task_id: int) -> Any:
+    project = await repo.resolve_bound_project(db, task_id)
+    if project is None:
+        project = await repo.get_project_by_slug(db, "default")
+    return project if project and project["status"] == "active" else None
 
 
 async def _target(db: Any, task_id: int) -> Target:
@@ -66,12 +75,13 @@ async def _target(db: Any, task_id: int) -> Target:
         raise _refuse("merged_intake_requires_unsubmitted_pair_task")
     if canonical_task_branch(task_id, task["branch"]) != task["branch"]:
         raise _refuse("merged_intake_branch_not_canonical")
+    if not task["implementer_principal_id"]:
+        raise _refuse("merged_intake_implementer_unverified")
     if await epic_plan_submission.managed(db, task_id):
         raise _refuse("merged_intake_signed_submission_required")
-    project = await repo.resolve_project_for_task(db, task_id)
+    project = await active_project(db, task_id)
     if (
         not project
-        or project["status"] != "active"
         or project_policy.forge_of(project) != "github"
         or not project["repo"]
         or not project["default_branch"]
@@ -84,12 +94,19 @@ async def _target(db: Any, task_id: int) -> Target:
         project["default_branch"],
         task["branch"],
         task["statement_generation"],
+        task["implementer_principal_id"],
     )
 
 
-async def _green_attempt(db: Any, task_id: int, head: str) -> tuple[str, int, str]:
+async def _projection_fingerprint(db: Any, task_id: int, head: str) -> str:
+    row = await repo.get_ci_run_report(db, task_id, head)
+    return ci_contract.fingerprint_json(dict(row) if row is not None else {})
+
+
+async def _green_attempt(db: Any, task_id: int, head: str) -> tuple[str, int, str, str]:
     contract = await ci_contract.contract_for_task(db, task_id)
     version = await repo.ci_state_version(db, task_id, head)
+    stored = await _projection_fingerprint(db, task_id, head)
     projection = await ci_trust.preview_report(db, task_id, head, require_fresh=True)
     row = projection.row
     if (
@@ -100,11 +117,13 @@ async def _green_attempt(db: Any, task_id: int, head: str) -> tuple[str, int, st
         or ci_trust.green_gap(row, contract)
     ):
         raise _refuse("merged_intake_exact_ci_not_green")
-    if version != await repo.ci_state_version(
-        db, task_id, head
-    ) or contract != await ci_contract.contract_for_task(db, task_id):
+    if (
+        version != await repo.ci_state_version(db, task_id, head)
+        or contract != await ci_contract.contract_for_task(db, task_id)
+        or stored != await _projection_fingerprint(db, task_id, head)
+    ):
         raise _refuse("merged_intake_ci_changed")
-    return row["attempt_key"], version, contract.fingerprint
+    return row["attempt_key"], version, contract.fingerprint, stored
 
 
 async def preview(db: Any, task_id: int, number: int, head: str) -> Preview:
@@ -125,10 +144,12 @@ async def preview(db: Any, task_id: int, number: int, head: str) -> Preview:
         raise _refuse(f"merged_intake_{exc}") from exc
     except github_merged_delivery.MergeEvidenceUnavailable as exc:
         raise HTTPException(503, detail={"reason": f"merged_intake_{exc}"}) from exc
-    attempt, version, contract = await _green_attempt(db, task_id, head)
+    if merge.repository_id is None:
+        raise _refuse("merged_intake_repository_id_unverified")
+    attempt, version, contract, stored = await _green_attempt(db, task_id, head)
     if target != await _target(db, task_id):
         raise _refuse("merged_intake_task_changed")
-    return Preview(target, number, head, merge, attempt, version, contract)
+    return Preview(target, number, head, merge, attempt, version, contract, stored)
 
 
 async def _replay(
@@ -182,6 +203,8 @@ async def _check_local_pins(db: Any, candidate: Preview) -> None:
     if (
         await repo.ci_state_version(db, task_id, candidate.head) != candidate.ci_version
         or await ci_contract.fingerprint_for_task(db, task_id) != candidate.ci_contract
+        or await _projection_fingerprint(db, task_id, candidate.head)
+        != candidate.ci_projection
     ):
         raise _refuse("merged_intake_ci_changed")
 
@@ -238,11 +261,18 @@ async def require_independent_verdict(state: Any) -> None:
         return
     if state.expected_generation != intake["generation"]:
         raise _refuse("merged_intake_review_generation_required")
+    author = json.loads(intake["snapshot"])["target"]["implementer_principal_id"]
     if (
-        state.self_approved
+        not author
+        or state.principal_id in {author, intake["confirmed_by"]}
+        or state.self_approved
         or state.principal_id is None
-        or state.principal_id == intake["confirmed_by"]
     ):
         raise HTTPException(
             403, detail={"reason": "merged_intake_independent_reviewer_required"}
         )
+
+
+async def guard_ordinary_submission(db: Any, task: dict[str, Any]) -> None:
+    if await repository_pr_intake.current(db, int(task["id"])):
+        raise _refuse("merged_intake_requires_independent_review")

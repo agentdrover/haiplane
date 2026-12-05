@@ -18,10 +18,12 @@ from hub.services import (
     ci_trust,
     delivery_state,
     epic_plan_submission,
+    lifecycle,
     merged_pr_intake,
+    orchestration,
     review_dispatch,
 )
-from tests.test_merged_delivery import HEAD, MERGE
+from tests.test_merged_delivery import BASE_TIP, HEAD, MERGE
 from tests.test_merged_delivery import merged as merged  # noqa: F401
 from tests.test_pair_merge_gate import _report_done
 
@@ -30,6 +32,9 @@ from tests.test_pair_merge_gate import _report_done
 async def unsubmitted(db, merged, monkeypatch):
     task, _, git, pr, _, _ = merged
     task_id = task["id"]
+    for side in ("head", "base"):
+        pr[side]["repo"]["id"] = 123
+    author = await admin.create_principal(db, kind="human", username="intake_author")
     await repo.update_task(
         db,
         task_id,
@@ -38,6 +43,7 @@ async def unsubmitted(db, merged, monkeypatch):
         submission_generation=0,
         review_verdict=None,
         review_verdict_generation=None,
+        implementer_principal_id=author["id"],
     )
     await db.execute("DELETE FROM submissions WHERE task_id=?", (task_id,))
     await db.commit()
@@ -190,6 +196,48 @@ async def test_signed_tasks_keep_their_normal_submission_path(
     projection.assert_not_awaited()
 
 
+async def test_stale_ordinary_submit_cannot_replace_the_intake(
+    db, unsubmitted, owner, monkeypatch
+):
+    task_id, git, _, _, _ = unsubmitted
+    preview = await merged_pr_intake.preview(db, task_id, 77, HEAD)
+    monkeypatch.setattr(git, "pr_for_branch", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        git, "branch_diff_paths", AsyncMock(return_value=["hub/app.py"])
+    )
+    push = AsyncMock(return_value=True)
+    create = AsyncMock(return_value=81)
+    monkeypatch.setattr(git, "push_branch", push)
+    monkeypatch.setattr(git, "create_pr", create)
+    apply_submission = lifecycle._apply_submission
+
+    async def confirm_before_apply(state):
+        assert state.create_pr_after_transition
+        await merged_pr_intake.confirm(
+            db, task_id, 77, HEAD, preview.fingerprint, owner
+        )
+        reviewer = await admin.create_principal(
+            db, kind="human", username="race_reviewer"
+        )
+        await services.record_review_verdict(
+            db,
+            task_id,
+            TaskReviewVerdict(verdict="approved", expected_generation=1),
+            principal_id=reviewer["id"],
+        )
+        assert (await repo.get_task(db, task_id))["status"] == "running"
+        return await apply_submission(state)
+
+    monkeypatch.setattr(lifecycle, "_apply_submission", confirm_before_apply)
+    with pytest.raises(HTTPException) as failure:
+        await services.submit_for_review(db, task_id)
+    assert failure.value.detail["reason"] == "merged_intake_requires_independent_review"
+    task = await repo.get_task(db, task_id)
+    assert (task["pr_number"], task["submission_generation"]) == (77, 1)
+    push.assert_not_awaited()
+    create.assert_not_awaited()
+
+
 async def test_existing_reconciler_runs_only_after_independent_approval(
     db,
     unsubmitted,
@@ -209,6 +257,15 @@ async def test_existing_reconciler_runs_only_after_independent_approval(
     assert (
         refusal.value.detail["reason"] == "merged_intake_independent_reviewer_required"
     )
+    task = await repo.get_task(db, task_id)
+    with pytest.raises(HTTPException) as author_refusal:
+        await services.record_review_verdict(
+            db, task_id, verdict, principal_id=task["implementer_principal_id"]
+        )
+    assert (
+        author_refusal.value.detail["reason"]
+        == "merged_intake_independent_reviewer_required"
+    )
     reviewer = await admin.create_principal(db, kind="human", username="reviewer")
     await services.record_review_verdict(
         db, task_id, verdict, principal_id=reviewer["id"]
@@ -219,6 +276,87 @@ async def test_existing_reconciler_runs_only_after_independent_approval(
     git.merge_pr.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "drift", ["repository", "repository_id", "open", "number", "merge"]
+)
+async def test_registered_merge_never_uses_ordinary_delivery(
+    db, unsubmitted, owner, drift, monkeypatch
+):
+    task_id, git, pr, _, _ = unsubmitted
+    find_pr = AsyncMock(return_value=81)
+    monkeypatch.setattr(git, "pr_for_branch", find_pr)
+    candidate = await merged_pr_intake.preview(db, task_id, 77, HEAD)
+    await merged_pr_intake.confirm(db, task_id, 77, HEAD, candidate.fingerprint, owner)
+    reviewer = await admin.create_principal(db, kind="human", username="intake_review")
+    await services.record_review_verdict(
+        db,
+        task_id,
+        TaskReviewVerdict(verdict="approved", expected_generation=1),
+        principal_id=reviewer["id"],
+    )
+    if drift == "repository":
+        await repo.update_project(db, candidate.target.project_id, repo="other/repo")
+    elif drift == "repository_id":
+        for side in ("head", "base"):
+            pr[side]["repo"]["id"] = 987
+    elif drift == "number":
+        await repo.update_task(db, task_id, pr_number=81)
+    elif drift == "open":
+        pr.update(state="open", merged=False)
+    else:
+        pr["merge_commit_sha"] = BASE_TIP
+    await db.commit()
+    task = dict(await repo.get_task(db, task_id))
+    resolved = await orchestration.pr_for_delivery(db, task)
+    assert resolved.number == 77
+    if drift == "number":
+        assert resolved.unusable
+    else:
+        assert not (await orchestration.merge_before_completion(db, task))[0]
+    find_pr.assert_not_awaited()
+    git.merge_pr.assert_not_awaited()
+    assert not await repo.last_merge_origin(db, task_id)
+
+
+async def test_bound_inactive_project_does_not_fall_back(db, unsubmitted):
+    task_id, _, _, _, projection = unsubmitted
+    project = await repo.resolve_bound_project(db, task_id)
+    await repo.update_project(db, project["id"], status="pending")
+    await db.commit()
+    with pytest.raises(HTTPException) as failure:
+        await merged_pr_intake.preview(db, task_id, 77, HEAD)
+    assert failure.value.detail["reason"] == "merged_intake_project_unavailable"
+    projection.assert_not_awaited()
+
+
+async def test_ci_projection_drift_cannot_confirm_without_version_change(
+    db,
+    unsubmitted,
+    owner,
+):
+    task_id, _, _, _, _ = unsubmitted
+    candidate = await merged_pr_intake.preview(db, task_id, 77, HEAD)
+    version = await repo.ci_state_version(db, task_id, HEAD)
+
+    async def authorize():
+        if credential.await_count == 2:
+            await db.execute(
+                "UPDATE ci_run_reports SET validation_status='fail' "
+                "WHERE task_id=? AND head_sha=?",
+                (task_id, HEAD),
+            )
+        return owner.return_value
+
+    credential = AsyncMock(side_effect=authorize)
+    with pytest.raises(HTTPException) as failure:
+        await merged_pr_intake.confirm(
+            db, task_id, 77, HEAD, candidate.fingerprint, credential
+        )
+    assert failure.value.detail["reason"] == "merged_intake_ci_changed"
+    assert version == await repo.ci_state_version(db, task_id, HEAD)
+    assert await repository_pr_intake.current(db, task_id) is None
+
+
 async def test_api_preview_is_scoped_and_confirmation_requires_owner(
     db,
     client,
@@ -227,12 +365,14 @@ async def test_api_preview_is_scoped_and_confirmation_requires_owner(
     monkeypatch,
 ):
     task_id, _, _, _, projection = unsubmitted
+    credentials = await admin.create_api_key(db, owner.return_value, name="intake-test")
     identity = TokenIdentity(
         "owner",
         role="human",
         principal_id=owner.return_value,
         permissions=frozenset({"tasks.read", "tasks.human_gate"}),
         auth_source="db_api_key",
+        api_key_id=credentials["id"],
         scopes=("another-project",),
     )
     monkeypatch.setattr(merged_pr_api, "current_identity", lambda _request: identity)
@@ -255,3 +395,49 @@ async def test_api_preview_is_scoped_and_confirmation_requires_owner(
     accepted = await client.post(path, json=payload)
     assert accepted.status_code == 200
     assert accepted.json()["generation"] == 1
+
+
+@pytest.mark.parametrize("source", ["db_api_key", "db_session"])
+async def test_confirm_rejects_credential_revoked_during_preview(
+    db,
+    client,
+    unsubmitted,
+    owner,
+    monkeypatch,
+    source,
+):
+    task_id, _, _, _, _ = unsubmitted
+    principal = owner.return_value
+    await admin.set_principal_roles(db, principal, ["admin"])
+    key = await admin.create_api_key(db, principal, name="intake-race")
+    cookie = await admin.create_browser_session(db, principal)
+    identity = TokenIdentity(
+        "owner",
+        role="human",
+        principal_id=principal,
+        permissions=frozenset({"tasks.read", "tasks.human_gate"}),
+        auth_source=source,
+        api_key_id=key["id"],
+    )
+    monkeypatch.setattr(merged_pr_api, "current_identity", lambda _request: identity)
+    preview = merged_pr_intake.preview
+    candidate = await preview(db, task_id, 77, HEAD)
+
+    async def revoke_during_preview(*args, **kwargs):
+        proof = await preview(*args, **kwargs)
+        if source == "db_api_key":
+            await admin.revoke_api_key(db, key["id"])
+        else:
+            await admin.revoke_browser_session(db, cookie)
+        return proof
+
+    monkeypatch.setattr(merged_pr_intake, "preview", revoke_during_preview)
+    path = f"/api/tasks/{task_id}/merged-pr-intake"
+    response = await client.post(
+        path,
+        json={"number": 77, "head": HEAD, "fingerprint": candidate.fingerprint},
+        headers={"Cookie": f"{merged_pr_api.config.HUB_COOKIE_NAME}={cookie}"},
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["reason"] == "merged_intake_owner_required"
+    assert await repository_pr_intake.current(db, task_id) is None

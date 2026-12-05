@@ -6,7 +6,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from hub import repository as repo
+from hub import config, repository as repo
 from hub.auth import current_identity
 from hub.db import fetchall
 from hub.services import admin, merged_pr_intake, project_access
@@ -32,7 +32,7 @@ async def _check_actor(
     db = _db(request)
     identity = current_identity(request)
     task = await repo.get_task(db, task_id)
-    project = await repo.resolve_project_for_task(db, task_id) if task else None
+    project = await merged_pr_intake.active_project(db, task_id) if task else None
     if (
         not project
         or (project_id is not None and project["id"] != project_id)
@@ -54,7 +54,33 @@ async def _check_actor(
             raise HTTPException(404, detail={"reason": "task_not_found"})
     if confirm:
         await _check_owner(db, identity, task_id, bool(private))
+        if not await _credential_is_current(db, request, identity):
+            raise HTTPException(403, detail={"reason": "merged_intake_owner_required"})
     return identity.principal_id
+
+
+async def _credential_is_current(
+    db: Any, request: Request, identity: config.TokenIdentity
+) -> bool:
+    if identity.auth_source == "db_api_key":
+        return bool(
+            await fetchall(
+                db,
+                "SELECT 1 FROM api_keys WHERE id=? AND principal_id=? AND revoked_at IS NULL "
+                "AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))",
+                (identity.api_key_id, identity.principal_id),
+            )
+        )
+    token = request.cookies.get(config.HUB_COOKIE_NAME, "").strip()
+    return bool(
+        token
+        and await fetchall(
+            db,
+            "SELECT 1 FROM browser_sessions WHERE session_hash=? AND principal_id=? "
+            "AND revoked_at IS NULL AND julianday(expires_at) > julianday('now')",
+            (admin.hash_session_token(token), identity.principal_id),
+        )
+    )
 
 
 async def _check_owner(db: Any, identity: Any, task_id: int, private: bool) -> None:

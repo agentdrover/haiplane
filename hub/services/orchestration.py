@@ -22,6 +22,7 @@ import aiosqlite
 
 from hub import brand, commit_scope, config
 from hub import repository as repo
+from hub import repository_pr_intake
 from hub.db import (
     deserialize_str_list,
     fetchall,
@@ -4230,6 +4231,8 @@ async def _merge_approval_row(
 
     if await dedicated_worker_required(db, task_id):
         return None, "network receipt is delivered on its verified branch"
+    if await repository_pr_intake.current(db, task_id):
+        return None, "registered external PR requires reconciliation"
     if task_id not in epic_plan.LEAVES:
         return await repo.get_task(db, task_id), ""
     # Serialize the last plan authorization with the owner's revoke/stop write.
@@ -5022,6 +5025,15 @@ async def _existing_delivery(
     from hub.services import merged_delivery
 
     task_id = int(task["id"])
+    if await repository_pr_intake.current(db, task_id):
+        ctx = await project_git_context(db, task_id)
+        return await merged_delivery.reconcile(
+            db,
+            task,
+            ctx,
+            state="merged",
+            gate_busy=lambda: (task_id, pr_num) in _gate_merges,
+        )
     if await repo.pipeline_merge_recorded(db, task_id, pr_num, gate_only=True):
         return True, "already delivered"
     ctx = await project_git_context(db, task_id)
@@ -5110,6 +5122,8 @@ async def ensure_delivery_pr(
     if not branch or not diff_paths:
         return None, ""
     task_id = int(task["id"])
+    if await repository_pr_intake.current(db, task_id):
+        return None, "registered external PR requires reconciliation"
     pushed = False
     try:
         ctx = await project_git_context(db, task_id)
@@ -5163,6 +5177,11 @@ async def pr_for_delivery(db: aiosqlite.Connection, task: dict[str, Any]) -> Del
     """
     branch = (task.get("branch") or "").strip()
     recorded = int(task["pr_number"]) if task.get("pr_number") else None
+    if intake := await repository_pr_intake.current(db, int(task["id"])):
+        number = json.loads(intake["snapshot"])["number"]
+        if recorded != number:
+            return DeliveryPR(number, "registered external PR changed", unusable=True)
+        return DeliveryPR(number)
     if recorded is not None:
         # The recorded number is a cached observation, not a fact (#767): a stacked
         # PR dies when its base branch is merged and deleted, which stranded #774.

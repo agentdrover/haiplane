@@ -60,6 +60,7 @@ def _api(
     body: Any | None = None,
     *,
     extra_headers: dict[str, str] | None = None,
+    timeout: float = 30,
 ) -> Any:
     """Call the Hub HTTP API.
 
@@ -81,7 +82,7 @@ def _api(
     try:
         # URL is built from _validated_hub_base_url(), which only permits
         # explicit http/https Hub endpoints.
-        with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
             raw = resp.read().decode()
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:

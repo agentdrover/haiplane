@@ -6607,7 +6607,7 @@ async def hub_merged_pr_preview(task_id: int, number: int, head: str) -> str:
     path = f"/api/tasks/{task_id}/merged-pr-intake"
     query = urllib.parse.urlencode({"number": number, "head": head})
     try:
-        data = await _api_get(path, query_suffix=f"?{query}")
+        data = await _api_get(path, timeout=_TIMEOUT_SUBMIT, query_suffix=f"?{query}")
     except HubApiError as exc:
         return _format_hub_api_error(exc)
     return json.dumps(data, ensure_ascii=False)

@@ -26,6 +26,7 @@ class MergedPullRequest:
     merged_at: str
     merged_by: str
     base_tip: str
+    repository_id: int | None = None
 
 
 def full_sha(value: Any) -> TypeGuard[str]:
@@ -104,9 +105,16 @@ async def verify(
     _check_ref(pr.get("base"), repository, base, "base")
     if _check_ref(pr.get("head"), repository, branch, "head") != head:
         raise UnprovedMerge("approved_head_mismatch")
+    base_id = pr["base"]["repo"].get("id")
+    head_id = pr["head"]["repo"].get("id")
+    if base_id is not None and head_id is not None and base_id != head_id:
+        raise UnprovedMerge("repository_id_mismatch")
+    repository_id = (
+        base_id if type(base_id) is int and base_id > 0 and base_id == head_id else None
+    )
     sha, merged_at, merged_by = _merge_fields(pr)
     tip = await _prove_ancestor(forge, api, workspace, base, sha)
-    return MergedPullRequest(sha, merged_at, merged_by, tip)
+    return MergedPullRequest(sha, merged_at, merged_by, tip, repository_id)
 
 
 async def _prove_ancestor(
