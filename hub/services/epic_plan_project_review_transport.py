@@ -113,7 +113,11 @@ def configured_route() -> ProjectRoute | None:
 
 def ready_route() -> ProjectRoute | None:
     route = configured_route()
-    if route is None or local_reviewer.runner_problem(route.spool):
+    if (
+        route is None
+        or local_reviewer.runner_problem(route.spool)
+        or local_reviewer._fresh_drain_marker(route.spool)
+    ):
         return None
     capabilities = local_reviewer.runner_capabilities(route.spool)
     receipt = remote.sandbox_receipt(Path(route.spool), time.time())
@@ -127,6 +131,26 @@ def ready_route() -> ProjectRoute | None:
     ):
         return None
     return route
+
+
+def publish_start(
+    route: ProjectRoute, job: str, nonce: str, receipt: SandboxReceipt
+) -> bool:
+    """Order the start marker against deploy drain under the spool's lock."""
+    fd = local_reviewer._open_drain_lock(route.spool)
+    if fd is None:
+        return False
+    try:
+        local_reviewer._take_drain_lock(fd)
+        if local_reviewer._fresh_drain_marker(route.spool):
+            raise local_reviewer.DrainActive(
+                "проектная очередь Cursor закрыта на выкладку"
+            )
+        return remote.start_with_sandbox(
+            Path(route.spool), job, nonce, route.terms_fingerprint, receipt
+        )
+    finally:
+        os.close(fd)
 
 
 async def run_review(
@@ -169,5 +193,6 @@ async def run_review(
                 dispatch_id=authority.dispatch_id,
                 sha=authority.sha,
                 generation=authority.generation,
+                retain_unconfirmed_start=True,
             ),
         )

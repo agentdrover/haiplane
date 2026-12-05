@@ -247,9 +247,16 @@ async def _start(
     if not await _authorize_send(db, authority, bound, op):
         raise _failure(409, "cursor_worker_approval_unavailable")
     try:
-        published = await run_in_threadpool(
-            spool.start_with_sandbox, path, op.job, op.nonce, terms, receipt
-        )
+        if project is None:
+            published = await run_in_threadpool(
+                spool.start_with_sandbox, path, op.job, op.nonce, terms, receipt
+            )
+        else:
+            published = await run_in_threadpool(
+                project_transport.publish_start, project, op.job, op.nonce, receipt
+            )
+    except local_reviewer.DrainActive:
+        raise _failure(409, "cursor_worker_spool_draining") from None
     except spool.SandboxPreflightRefused:
         # A committed authorization is one-shot. Reconcile it before any retry.
         log.warning("Cursor sandbox readiness changed before publication: %s", op.job)
