@@ -93,6 +93,48 @@ def calls(hub, action):
     return [payload for name, payload in hub.requested if name == action]
 
 
+@pytest.mark.parametrize("project_review", [False, True])
+def test_negative_heartbeat_identifies_only_the_project_worker(
+    tmp_path, project_review
+):
+    hub = Hub()
+    cfg = SimpleNamespace(subscription_terms_fingerprint="a" * 64)
+    instance = worker_module.Worker(
+        tmp_path, hub, Runner(), cfg, "b" * 64, project_review=project_review
+    )
+    instance.sandbox = worker_module._sandbox_result(
+        {"account": "b" * 64, "status": "cursor_sandbox_preflight_failed"},
+        "b" * 64,
+        worker_module._worker_digest(),
+        time.time(),
+    )
+    instance._heartbeat()
+    (beat,) = calls(hub, "heartbeat")
+    assert beat["sandbox_failure"] == "cursor_sandbox_preflight_failed"
+    if project_review:
+        assert beat["sandbox_worker_sha256"] == worker_module._worker_digest()
+    else:
+        assert "sandbox_worker_sha256" not in beat
+
+
+def test_project_worker_reports_unavailable_after_its_file_changes(
+    tmp_path, monkeypatch
+):
+    hub = Hub()
+    cfg = SimpleNamespace(subscription_terms_fingerprint="a" * 64)
+    instance = worker_module.Worker(
+        tmp_path, hub, Runner(), cfg, "b" * 64, project_review=True
+    )
+    instance.sandbox = worker_module.SandboxStatus(failure=worker_module.SANDBOX_FAILED)
+    monkeypatch.setattr(worker_module, "_worker_digest", lambda: "f" * 64)
+
+    instance._heartbeat()
+
+    (beat,) = calls(hub, "heartbeat")
+    assert beat["sandbox_failure"] == "cursor_sandbox_check_unavailable"
+    assert "sandbox_worker_sha256" not in beat
+
+
 @pytest.mark.asyncio
 async def test_lost_start_never_launches_or_resends(tmp_path):
     hub = Hub(lose="start")

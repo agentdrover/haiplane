@@ -50,6 +50,7 @@ class _Heartbeat(_Wire):
     terms: Hash
     sandbox: SandboxReceipt | None = None
     sandbox_failure: SandboxFailure | None = None
+    sandbox_worker_sha256: Hash | None = None
 
 
 class _Next(_Wire):
@@ -148,6 +149,46 @@ def _input_reply(
     )
 
 
+def _heartbeat_reply(
+    path: Path,
+    account: str | None,
+    terms: str,
+    now: float,
+    op: _Heartbeat,
+    project: project_transport.ProjectRoute | None,
+) -> Response:
+    if op.account != account or op.terms != terms:
+        raise _failure(403, "cursor_worker_subscription_mismatch")
+    if project is not None:
+        if (
+            op.sandbox is None
+            and op.sandbox_failure == "cursor_sandbox_preflight_failed"
+        ):
+            accepted = op.sandbox_worker_sha256 == project.runtime.cursor_worker_sha256
+        elif op.sandbox is None:
+            accepted = (
+                op.sandbox_failure is not None and op.sandbox_worker_sha256 is None
+            )
+        else:
+            accepted = (
+                op.sandbox_failure is None
+                and op.sandbox_worker_sha256 is None
+                and project.accepts(op.sandbox)
+            )
+        if not accepted:
+            raise _failure(409, "cursor_worker_sandbox_preflight_failed")
+    return _checked(
+        spool.heartbeat(
+            path,
+            terms,
+            now,
+            op.sandbox,
+            op.sandbox_failure,
+            sandbox_worker_sha256=op.sandbox_worker_sha256,
+        )
+    )
+
+
 def _handle(
     path: Path,
     account: str | None,
@@ -157,17 +198,7 @@ def _handle(
 ) -> Response:
     now = time.time()
     if isinstance(op, _Heartbeat):
-        if op.account != account or op.terms != terms:
-            raise _failure(403, "cursor_worker_subscription_mismatch")
-        if (
-            project is not None
-            and op.sandbox is not None
-            and not project.accepts(op.sandbox)
-        ):
-            raise _failure(409, "cursor_worker_sandbox_preflight_failed")
-        return _checked(
-            spool.heartbeat(path, terms, now, op.sandbox, op.sandbox_failure)
-        )
+        return _heartbeat_reply(path, account, terms, now, op, project)
     if isinstance(op, _Next):
         ready = (
             project_transport.ready_route() == project

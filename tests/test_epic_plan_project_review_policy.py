@@ -24,9 +24,10 @@ def test_policy_v1_version_uses_stable_serialization():
         previous_version=None,
     )
     stored = snapshot.model_dump_json(exclude={"version"})
-    assert PolicySnapshot.model_validate_json(stored).version == (
-        "c1012190dde262e7de5fb896d2313692757e4aa1e433531c6421236c453087af"
-    )
+    # SHA-256 of the synthetic policy fixture above.
+    # pragma: allowlist nextline secret
+    expected = "c1012190dde262e7de5fb896d2313692757e4aa1e433531c6421236c453087af"
+    assert PolicySnapshot.model_validate_json(stored).version == expected
 
 
 def _configured_account(monkeypatch, fingerprint):

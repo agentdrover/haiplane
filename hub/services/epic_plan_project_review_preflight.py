@@ -16,7 +16,7 @@ class Observation(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
     hub_release_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
-    expected_worker_sha256: Hash
+    worker_sha256: Hash
     account_fingerprint: Hash
     terms_fingerprint: Hash
     received_at: float = Field(gt=0, allow_inf_nan=False)
@@ -46,6 +46,7 @@ class _Heartbeat(BaseModel):
     capabilities: _Capabilities
     sandbox: SandboxReceipt | None
     sandbox_failure: SandboxFailure | None
+    sandbox_worker_sha256: Hash | None = None
 
 
 def _require_staged(route: transport.ProjectRoute) -> None:
@@ -83,6 +84,16 @@ def capture(route: transport.ProjectRoute) -> Observation:
         or not 0 <= now - beat.time < 30
     ):
         raise ValueError("the heartbeat is stale or belongs to another route")
+    if (
+        beat.sandbox is None
+        and beat.sandbox_failure != "cursor_sandbox_preflight_failed"
+    ):
+        raise ValueError("the heartbeat has no native preflight result")
+    worker_sha = (
+        beat.sandbox.worker if beat.sandbox is not None else beat.sandbox_worker_sha256
+    )
+    if worker_sha is None or worker_sha != route.runtime.cursor_worker_sha256:
+        raise ValueError("the heartbeat does not identify the configured Cursor worker")
     if beat.sandbox is not None:
         if (
             beat.sandbox.attempt is not None
@@ -90,11 +101,9 @@ def capture(route: transport.ProjectRoute) -> Observation:
             or not route.accepts(beat.sandbox)
         ):
             raise ValueError("the native heartbeat is not a standalone preflight")
-    elif beat.sandbox_failure != "cursor_sandbox_preflight_failed":
-        raise ValueError("the heartbeat has no native preflight result")
     return Observation(
         hub_release_sha=route.runtime.hub_release_sha,
-        expected_worker_sha256=route.runtime.cursor_worker_sha256,
+        worker_sha256=worker_sha,
         account_fingerprint=route.account_fingerprint,
         terms_fingerprint=route.terms_fingerprint,
         received_at=beat.time,
@@ -115,7 +124,7 @@ def _verified_runtime(
     for item in (denied, accepted):
         if (
             item.hub_release_sha,
-            item.expected_worker_sha256,
+            item.worker_sha256,
             item.account_fingerprint,
             item.terms_fingerprint,
         ) != expected:
@@ -137,7 +146,7 @@ def _verified_runtime(
             "expected an offline sandbox denial followed by a verified acceptance"
         )
     digest = sha256(
-        b"cursor-project-preflight-v1\n"
+        b"cursor-project-preflight-v2\n"
         + denied.model_dump_json().encode()
         + b"\n"
         + accepted.model_dump_json().encode()

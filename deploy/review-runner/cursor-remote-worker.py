@@ -49,6 +49,7 @@ REMOTE_TIMEOUT = 12
 HEARTBEAT_INTERVAL = 5
 SANDBOX_CHECK_INTERVAL = 15
 SANDBOX_FAILED = "cursor_sandbox_preflight_failed"
+SANDBOX_CHECK_UNAVAILABLE = "cursor_sandbox_check_unavailable"
 ACCOUNT_UNVERIFIED = "cursor_account_unverified"
 SANDBOX_HELPER = Path("/opt/haiplane-cursor-cli/2026.11.22-e9042b2/cursorsandbox")
 SANDBOX_PROFILE = Path("/etc/home-infra/haiplane-cursor-sandbox-2026.11.22-e9042b2")
@@ -72,7 +73,7 @@ class JobRefused(Exception):
 
 class SandboxStatus(NamedTuple):
     receipt: dict[str, Any] | None = None
-    failure: str | None = SANDBOX_FAILED
+    failure: str | None = SANDBOX_CHECK_UNAVAILABLE
 
 
 class PublicSnapshotReference(NamedTuple):
@@ -358,27 +359,47 @@ def _json_write(path: Path, value: Any) -> None:
 
 
 class Worker:
-    def __init__(self, state: Path, hub: Hub, runner: Any, cfg: Any, account: str):
+    def __init__(
+        self,
+        state: Path,
+        hub: Hub,
+        runner: Any,
+        cfg: Any,
+        account: str,
+        *,
+        project_review: bool = False,
+    ):
         self.state = state
         self.hub = hub
         self.runner = runner
         self.cfg = cfg
         self.account = account
+        self.project_review = project_review
         self.worker_sha = _worker_digest()
         self.sandbox = SandboxStatus()
         self.next_sandbox_check = 0.0
         self._heartbeat_lock = threading.Lock()
 
+    def _sandbox_failure_for_wire(self, failure: str | None) -> str | None:
+        if not self.project_review and failure == SANDBOX_CHECK_UNAVAILABLE:
+            return SANDBOX_FAILED
+        return failure
+
     def _heartbeat(self) -> None:
         with self._heartbeat_lock:
             receipt, failure = self.sandbox
-            self.hub.call(
-                "heartbeat",
-                account=self.account,
-                terms=self.cfg.subscription_terms_fingerprint,
-                sandbox=receipt,
-                sandbox_failure=failure,
-            )
+            fields = {
+                "account": self.account,
+                "terms": self.cfg.subscription_terms_fingerprint,
+                "sandbox": receipt,
+                "sandbox_failure": self._sandbox_failure_for_wire(failure),
+            }
+            if self.project_review and failure == SANDBOX_FAILED:
+                if _same_worker_revision(self.worker_sha):
+                    fields["sandbox_worker_sha256"] = self.worker_sha
+                else:
+                    fields["sandbox_failure"] = SANDBOX_CHECK_UNAVAILABLE
+            self.hub.call("heartbeat", **fields)
 
     def _probe(self) -> SandboxStatus:
         return _check_cursor_account(self.cfg, self.account, self.worker_sha)
@@ -508,7 +529,8 @@ class Worker:
                 await asyncio.to_thread(self._require_unchanged_sandbox, receipt)
                 result, _ = await self.runner._execute(self.cfg, str(job))
             except JobRefused:
-                result = self.runner._outcome("rejected", reason=self.sandbox.failure)
+                failure = self._sandbox_failure_for_wire(self.sandbox.failure)
+                result = self.runner._outcome("rejected", reason=failure)
             finally:
                 marker.unlink(missing_ok=True)
         _json_write(job / "result.json", result)
@@ -599,6 +621,13 @@ def _worker_digest() -> str:
     return _file_digest(Path(__file__))
 
 
+def _same_worker_revision(expected: str) -> bool:
+    try:
+        return _worker_digest() == expected
+    except OSError:
+        return False
+
+
 def _same_sandbox_runtime(receipt: dict[str, Any]) -> bool:
     try:
         return (
@@ -626,6 +655,8 @@ def _sandbox_result(
         return SandboxStatus(failure=ACCOUNT_UNVERIFIED)
     if payload.get("status") == ACCOUNT_UNVERIFIED:
         return SandboxStatus(failure=ACCOUNT_UNVERIFIED)
+    if payload == {"account": account, "status": SANDBOX_FAILED}:
+        return SandboxStatus(failure=SANDBOX_FAILED)
     fields = {"version", "helper", "profile", "uid", "checked_at"}
     if payload.get("status") != "ready" or set(payload) != fields | {
         "status",
@@ -725,6 +756,7 @@ def main() -> int:
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--account-fingerprint", required=True)
     parser.add_argument("--public-snapshot", action="store_true")
+    parser.add_argument("--project-review", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     _assert_de()
@@ -744,7 +776,14 @@ def main() -> int:
         raise ValueError("dedicated Cursor terms and scratch directory are required")
     validator = _snapshot_validator(runner, cfg) if args.public_snapshot else None
     hub = Hub(_credential(args.credential), public_snapshot=validator)
-    worker = Worker(args.state, hub, runner, cfg, args.account_fingerprint)
+    worker = Worker(
+        args.state,
+        hub,
+        runner,
+        cfg,
+        args.account_fingerprint,
+        project_review=args.project_review,
+    )
     fd = os.open(
         args.state / "worker.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
     )

@@ -2,6 +2,7 @@
 
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -71,9 +72,33 @@ async def test_offline_observation_does_not_open_the_project_worker(
         )
         assert result.status_code == 200, result.text
 
-    await heartbeat(sandbox_failure="cursor_sandbox_preflight_failed")
+    missing = await wire(
+        "heartbeat",
+        account=route.account_fingerprint,
+        terms=route.terms_fingerprint,
+        sandbox_failure="cursor_sandbox_preflight_failed",
+    )
+    assert missing.status_code == 409
+    with pytest.raises(ValueError, match="no valid project Cursor heartbeat"):
+        preflight.capture(route)
+
+    wrong = await wire(
+        "heartbeat",
+        account=route.account_fingerprint,
+        terms=route.terms_fingerprint,
+        sandbox_failure="cursor_sandbox_preflight_failed",
+        sandbox_worker_sha256="d" * 64,
+    )
+    assert wrong.status_code == 409
+    await heartbeat(sandbox_failure="cursor_sandbox_check_unavailable")
+    with pytest.raises(ValueError, match="no native preflight result"):
+        preflight.capture(route)
+    await heartbeat(
+        sandbox_failure="cursor_sandbox_preflight_failed",
+        sandbox_worker_sha256=route.runtime.cursor_worker_sha256,
+    )
     denied = preflight.capture(route)
-    assert denied.sandbox is None and denied.expected_worker_sha256 == "c" * 64
+    assert denied.sandbox is None and denied.worker_sha256 == "c" * 64
     assert (await wire("next")).json() == {"job": None}
 
     await heartbeat(sandbox=sandbox_payload())
@@ -150,6 +175,7 @@ def test_assembly_refuses_wrong_pair_or_evidence_in_the_wrong_order(staged_route
         route.terms_fingerprint,
         now - 1,
         sandbox_failure="cursor_sandbox_preflight_failed",
+        sandbox_worker_sha256=route.runtime.cursor_worker_sha256,
     )
     denied = preflight.capture(route)
     remote.heartbeat(
@@ -164,6 +190,17 @@ def test_assembly_refuses_wrong_pair_or_evidence_in_the_wrong_order(staged_route
         preflight.assemble(
             route, denied, accepted.model_copy(update={"account_fingerprint": "0" * 64})
         )
+    proof = preflight.assemble(route, denied, accepted)
+    active = replace(route, runtime=proof.runtime)
+    assert preflight.matches_configured_runtime(
+        active, proof.model_dump_json().encode()
+    )
+    legacy = proof.model_dump(mode="json")
+    legacy["denied"]["expected_worker_sha256"] = legacy["denied"].pop("worker_sha256")
+    assert not preflight.matches_configured_runtime(active, json.dumps(legacy).encode())
+    mismatched_denial = denied.model_copy(update={"worker_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="exact Hub and Cursor route"):
+        preflight.assemble(route, mismatched_denial, accepted)
     with pytest.raises(ValueError, match="offline sandbox denial"):
         preflight.assemble(route, accepted, denied)
     with pytest.raises(ValueError, match="offline sandbox denial"):

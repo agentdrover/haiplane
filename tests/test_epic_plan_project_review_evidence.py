@@ -600,6 +600,9 @@ async def test_project_dispatch_reaches_one_canonical_report_over_the_worker_api
             terms=route.terms_fingerprint,
             sandbox=receipt,
             sandbox_failure=failure,
+            sandbox_worker_sha256=(
+                route.runtime.cursor_worker_sha256 if failure is not None else None
+            ),
             headers=headers,
         )
 
