@@ -30,6 +30,7 @@ from hub.services.epic_plan_authority import (
     WorkBinding,
 )
 from tests import test_cursor_remote_worker_public_snapshot as public_wire
+from tests.cursor_sandbox_wire_support import seed_sandbox_heartbeat
 from tests.epic_plan_review_successor_wire_support import run_worker_code
 from tests.test_epic_plan_review_successor_provenance import (
     control_candidate as control_candidate,
@@ -694,6 +695,7 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
         )
         return
 
+    proof = seed_sandbox_heartbeat(tmp_path, terms, holder)
     assert (await call("claim")).status_code == 200
     assert (await call("input", part="snapshot")).status_code == 409
     if mode == "revoke-during-snapshot-grant":
@@ -710,7 +712,7 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
                 "input", part="snapshot", accept=cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
             )
         assert refused.status_code == 409, refused.text
-        assert (await call("start")).status_code == 409
+        assert (await call("start", sandbox=proof)).status_code == 409
         return
     descriptor = await call(
         "input", part="snapshot", accept=cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
@@ -726,7 +728,7 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
     }
 
     async def start():
-        return (await call("start")).status_code
+        return (await call("start", sandbox=proof)).status_code
 
     if mode == "revoked":
         await recovery.revoke(db, 2518, snapshot.version, identity)

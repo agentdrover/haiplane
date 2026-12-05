@@ -2,10 +2,13 @@ import importlib.util
 import json
 import threading
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from tests.cursor_sandbox_wire_support import sandbox_payload, stub_sandbox
 
 path = (
     Path(__file__).resolve().parents[1] / "deploy/review-runner/cursor-remote-worker.py"
@@ -81,7 +84,9 @@ def worker(state, hub, runner):
     scratch = state / "scratch"
     scratch.mkdir(exist_ok=True)
     cfg = SimpleNamespace(subscription_terms_fingerprint="a" * 64, scratch=str(scratch))
-    return worker_module.Worker(state, hub, runner, cfg, "b" * 64)
+    return stub_sandbox(
+        worker_module, worker_module.Worker(state, hub, runner, cfg, "b" * 64)
+    )
 
 
 def calls(hub, action):
@@ -109,7 +114,9 @@ async def test_lost_finish_reuses_receipt_after_restart(tmp_path):
     with pytest.raises(worker_module.HubUnavailable):
         await worker(tmp_path, hub, runner).tick()
     assert json.loads((tmp_path / JOB / "result.json").read_bytes()) == RESULT
-    await worker(tmp_path, hub, runner).tick()
+    retry = worker(tmp_path, hub, runner)
+    retry._probe = lambda: worker_module.SandboxStatus()
+    await retry.tick()
     first, second = calls(hub, "finish")
     assert first == second
     assert first["result"] == RESULT
@@ -126,7 +133,9 @@ async def test_lost_claim_resumes_same_nonce(tmp_path):
         await worker(tmp_path, hub, runner).tick()
     await worker(tmp_path, hub, runner).tick()
     first, second = calls(hub, "claim")
-    assert first == second == calls(hub, "start")[0]
+    start = calls(hub, "start")[0]
+    assert first == second == {key: start[key] for key in ("job", "nonce")}
+    assert start["sandbox"]["uid"] == 994
     assert len(runner.calls) == 1
 
 
@@ -160,19 +169,27 @@ def test_credential_requires_regular_private_file(tmp_path):
 def test_startup_verifies_account_without_review_command(monkeypatch):
     observed = []
     account = "b" * 64
+    worker_sha = worker_module._worker_digest()
+    receipt = sandbox_payload(worker=worker_sha)
+    report = {key: value for key, value in receipt.items() if key != "worker"}
 
     def check(command, **kwargs):
         observed.append(command)
         assert "Authorization" not in kwargs["env"]
         return SimpleNamespace(
-            returncode=0, stdout=f"cursor_subscription_ready {account}\n".encode()
+            returncode=0,
+            stdout=json.dumps(
+                {**report, "status": "ready", "account": account}
+            ).encode(),
         )
 
     monkeypatch.setattr(worker_module.subprocess, "run", check)
     cfg = SimpleNamespace(
         argv=("/usr/bin/sudo", "-n", "-u", "cursor-user", "/review-wrapper")
     )
-    worker_module._check_cursor_account(cfg, account)
+    assert (
+        worker_module._check_cursor_account(cfg, account, worker_sha).receipt == receipt
+    )
     assert observed == [
         [
             "/usr/bin/sudo",
@@ -182,8 +199,118 @@ def test_startup_verifies_account_without_review_command(monkeypatch):
             "/usr/local/libexec/haiplane-cursor-de-check",
         ]
     ]
-    with pytest.raises(ValueError, match="subscription account"):
-        worker_module._check_cursor_account(cfg, "c" * 64)
+    mismatch = worker_module._check_cursor_account(cfg, "c" * 64, worker_sha)
+    assert mismatch.failure == worker_module.ACCOUNT_UNVERIFIED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["sandbox", "helper", "profile", "worker", "uid"])
+async def test_preflight_failure_and_runtime_drift_never_start(tmp_path, change):
+    hub = Hub()
+    runner = Runner()
+    subject = worker(tmp_path, hub, runner)
+    probe = subject._probe()
+    changed = worker_module.SandboxStatus()
+    if change != "sandbox":
+        replacement = 995 if change == "uid" else "d" * 64
+        changed = worker_module.SandboxStatus(
+            {**probe.receipt, change: replacement}, None
+        )
+    receipts = iter([probe, changed])
+    subject._probe = lambda: next(receipts)
+    await subject.tick()
+    assert not calls(hub, "start")
+    assert not runner.calls
+    assert (
+        calls(hub, "heartbeat")[-1]["sandbox_failure"]
+        == "cursor_sandbox_preflight_failed"
+    )
+    assert not (tmp_path / JOB / "start-requested").exists()
+
+
+def test_stale_check_only_result_refuses_start():
+    account = "b" * 64
+    payload = sandbox_payload(time.time() - 60)
+    worker_sha = payload.pop("worker")
+    proof = {"account": account, "status": "ready", **payload}
+    assert (
+        worker_module._sandbox_result(proof, account, worker_sha, time.time()).receipt
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "changed", ["helper", "profile", "worker", "restrict", "expired"]
+)
+def test_last_runtime_check_refuses_drift(tmp_path, monkeypatch, changed):
+    helper, profile, restrict = [
+        tmp_path / name for name in ("helper", "profile", "restrict")
+    ]
+    helper.write_bytes(b"synthetic helper")
+    profile.write_bytes(b"synthetic profile")
+    restrict.write_text("1")
+    monkeypatch.setattr(worker_module, "SANDBOX_HELPER", helper)
+    monkeypatch.setattr(worker_module, "SANDBOX_PROFILE", profile)
+    monkeypatch.setattr(worker_module, "APPARMOR_RESTRICT", restrict)
+    proof = sandbox_payload(worker=worker_module._worker_digest())
+    proof["helper"] = worker_module._file_digest(helper)
+    proof["profile"] = worker_module._file_digest(profile)
+    runner = Runner()
+    hub = Hub()
+    subject = worker(tmp_path, hub, runner)
+    del subject._require_unchanged_sandbox
+    subject._require_unchanged_sandbox(proof)
+    if changed in {"helper", "profile"}:
+        (tmp_path / changed).write_bytes(b"changed")
+    elif changed == "worker":
+        monkeypatch.setattr(worker_module, "_worker_digest", lambda: "d" * 64)
+    elif changed == "restrict":
+        restrict.write_text("0")
+    else:
+        proof["checked_at"] -= 30
+    with pytest.raises(worker_module.JobRefused):
+        subject._require_unchanged_sandbox(proof)
+    assert (
+        calls(hub, "heartbeat")[-1]["sandbox_failure"]
+        == "cursor_sandbox_preflight_failed"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["start-requested", "start-confirmed"])
+async def test_worker_drift_while_persisting_start_never_launches(
+    tmp_path, monkeypatch, marker
+):
+    hub = Hub()
+    runner = Runner()
+    subject = worker(tmp_path, hub, runner)
+    del subject._require_unchanged_sandbox
+    observed_worker = subject.worker_sha
+    original_write = worker_module._durable_write
+
+    def write(path, data, *args):
+        nonlocal observed_worker
+        original_write(path, data, *args)
+        if path.name == marker:
+            observed_worker = "f" * 64
+
+    monkeypatch.setattr(worker_module, "_durable_write", write)
+    monkeypatch.setattr(
+        worker_module,
+        "_same_sandbox_runtime",
+        lambda receipt: receipt["worker"] == observed_worker,
+    )
+    await subject.tick()
+    assert not runner.calls
+    if marker == "start-requested":
+        assert not calls(hub, "start")
+        assert not calls(hub, "finish")
+    else:
+        assert len(calls(hub, "start")) == 1
+        assert (
+            calls(hub, "finish")[0]["result"]["reason"]
+            == "cursor_sandbox_preflight_failed"
+        )
 
 
 @pytest.mark.asyncio
@@ -201,13 +328,13 @@ async def test_unavailable_hub_leaves_the_same_review_waiting(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reject_at", [1, 2])
+@pytest.mark.parametrize("reject_at", [1, 2, 3])
 async def test_deadline_expiry_is_known_before_model(tmp_path, reject_at):
     hub = Hub()
     runner = Runner(reject_at=reject_at)
     await worker(tmp_path, hub, runner).tick()
     assert not runner.calls
-    if reject_at == 1:
+    if reject_at < 3:
         assert not calls(hub, "start")
         assert not calls(hub, "finish")
     else:
