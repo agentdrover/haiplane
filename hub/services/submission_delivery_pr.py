@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 _PR_LEASE_SECONDS = 180
+_PR_OPERATION_SECONDS = 150
 
 
 async def prepare(state: SubmitContext) -> None:
@@ -164,6 +166,7 @@ async def resume_after_commit(
 async def _intent_claim(state: SubmitContext, generation: int):
     # 0 = settled, 1 = pending. An active claim is its expiry time.
     db = state.db
+    deadline = asyncio.get_running_loop().time() + _PR_OPERATION_SECONDS
     async with write_transaction(db):
         async with db.execute(
             "UPDATE submissions SET delivery_pr_pending=unixepoch('now')+? "
@@ -173,16 +176,33 @@ async def _intent_claim(state: SubmitContext, generation: int):
         ) as cursor:
             row = await cursor.fetchone()
     claim = int(row[0]) if row else None
+    outcome_uncertain = False
     try:
-        yield claim
+        async with asyncio.timeout_at(deadline):
+            yield claim
+    except TimeoutError:
+        outcome_uncertain = True
+        log.warning(
+            "PR creation timed out on task #%s generation %s", state.task_id, generation
+        )
+    except asyncio.CancelledError:
+        outcome_uncertain = True
+        raise
     finally:
-        if claim is not None:
+        if claim is not None and not outcome_uncertain:
             async with write_transaction(db):
                 await db.execute(
                     "UPDATE submissions SET delivery_pr_pending=1 "
                     "WHERE task_id=? AND generation=? AND delivery_pr_pending=?",
                     (state.task_id, generation, claim),
                 )
+
+
+async def pending_notice(state: SubmitContext, generation: int) -> str:
+    submission = await repo.get_submission(state.db, state.task_id, generation)
+    if submission is None or not submission["delivery_pr_pending"]:
+        return ""
+    return "Открытие PR ещё проверяется. Повтор этой же сдачи завершит открытие после окончания ожидания."
 
 
 async def _settle_intent(state: SubmitContext, generation: int, claim: int) -> None:

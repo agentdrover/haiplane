@@ -303,8 +303,13 @@ async def test_registered_head_anchors_review_and_done(
     await merged_pr_intake.confirm(db, task_id, 77, HEAD, preview.fingerprint, owner)
     branch_moved = AsyncMock(return_value=("d" * 40, ""))
     monkeypatch.setattr(lifecycle, "resolve_branch_tip", branch_moved)
+    original = review_brief.build_call_sites_section
+    scan = AsyncMock(wraps=original)
+    monkeypatch.setattr(review_brief, "build_call_sites_section", scan)
     brief = await review_brief.build_review_brief(db, task_id)
     assert brief.diff_command == f"gh pr diff 77 --repo {preview.target.repository}"
+    assert scan.await_args.args[2].branch == HEAD
+    assert scan.await_args.args[3]["base"] == BASE_TIP
     task = dict(await repo.get_task(db, task_id))
     prepared = await lifecycle.prepare_ci_standing(db, task)
     assert prepared[lifecycle.PREPARED_CI_SHA] == HEAD
@@ -498,6 +503,7 @@ async def test_concurrent_retry_does_not_duplicate_pr_creation(db, db_dsn, monke
         finally:
             await other.close()
         assert repeated.submission_generation == 1
+        assert "Открытие PR ещё проверяется" in repeated.lifecycle_hint
         git.push_branch.assert_awaited_once()
         git.create_pr.assert_not_awaited()
     finally:

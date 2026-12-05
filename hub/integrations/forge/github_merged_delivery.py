@@ -27,6 +27,7 @@ class MergedPullRequest:
     merged_by: str
     base_tip: str
     repository_id: int | None = None
+    pr_base_sha: str = ""
 
 
 def full_sha(value: Any) -> TypeGuard[str]:
@@ -102,7 +103,7 @@ async def verify(
         raise MergeEvidenceUnavailable("pull_request_incomplete")
     if pr["state"] != "closed" or pr["merged"] is not True:
         raise UnprovedMerge("merge_not_confirmed")
-    _check_ref(pr.get("base"), repository, base, "base")
+    pr_base_sha = _check_ref(pr.get("base"), repository, base, "base")
     if _check_ref(pr.get("head"), repository, branch, "head") != head:
         raise UnprovedMerge("approved_head_mismatch")
     base_id = pr["base"]["repo"].get("id")
@@ -114,7 +115,7 @@ async def verify(
     )
     sha, merged_at, merged_by = _merge_fields(pr)
     tip = await _prove_ancestor(forge, api, workspace, base, sha)
-    return MergedPullRequest(sha, merged_at, merged_by, tip, repository_id)
+    return MergedPullRequest(sha, merged_at, merged_by, tip, repository_id, pr_base_sha)
 
 
 async def _prove_ancestor(

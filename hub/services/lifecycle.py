@@ -172,6 +172,7 @@ from hub.services.steward_apply import double_clean_note, double_clean_payload
 from hub.services.submission_delivery_pr import (
     open_for_accepted_submission as _open_pr_for_accepted_submission,
 )
+from hub.services.submission_delivery_pr import pending_notice as _pending_pr_notice
 from hub.services.submission_delivery_pr import (
     prepare as _step_delivery_pr,
 )
@@ -3760,6 +3761,9 @@ async def _same_sha_noop_response(state: SubmitContext) -> TaskView:
         f"(сдал {who}{when}). Код не изменился — новое поколение не "
         "открыто, ревью и вердикт остаются текущими как были (#1265)."
     )
+    if submission is not None and submission["delivery_pr_pending"]:
+        if notice := await _pending_pr_notice(state, generation):
+            view.lifecycle_hint += f"\n{notice}"
     view.wait_baseline = wait_baseline_for(dict(row))
     view.outcome_hint = retry_hint
     # #1589: повтор того же коммита возвращает СОХРАНЁННЫЙ результат поколения
@@ -4223,30 +4227,9 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
     updates = await repo.get_task_updates(db, task_id)
     view = row_to_task(row, updates=updates)
 
-    # Machine-review policy (#382): tell the submitting agent right away
-    # when the harness run is expected before the human verdict.
-    from hub.services.orchestration import machine_review_gap
-
-    gap = await machine_review_gap(db, dict(row))
-    if gap:
-        view.lifecycle_hint = (
-            f"Machine-review требуется ({gap}): hub_get_skill('multi-agent-review') "
-            "→ прогон → hub_submit_machine_review — до человеческого вердикта."
-        )
-    if stacking:
-        view.lifecycle_hint = (
-            f"{view.lifecycle_hint}\n{stacking['message']}"
-            if view.lifecycle_hint
-            else stacking["message"]
-        )
-    if state.pr_ensure_note:
-        # Agent-facing copy of the feed alert: MCP/REST must not look like
-        # a silent success when the PR could not be made (#975 AC-6, #967).
-        view.lifecycle_hint = (
-            f"{view.lifecycle_hint}\n{state.pr_ensure_note}"
-            if view.lifecycle_hint
-            else state.pr_ensure_note
-        )
+    view.lifecycle_hint = await _submission_lifecycle_hint(
+        state, dict(row), stacking, generation
+    )
     # #836: hand back the baseline for waiting on THIS submission's verdict.
     # A snapshot of the current values, never of the desired ones: a baseline
     # describing the future would be the same guess it replaces.
@@ -4258,6 +4241,30 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
 
     await _try_restore_pair_workspace(db, task_id)
     return view
+
+
+async def _submission_lifecycle_hint(
+    state: SubmitContext,
+    task: dict[str, Any],
+    stacking: dict[str, Any] | None,
+    generation: int,
+) -> str:
+    from hub.services.orchestration import machine_review_gap
+
+    hints = []
+    if gap := await machine_review_gap(state.db, task):
+        hints.append(
+            f"Machine-review требуется ({gap}): hub_get_skill('multi-agent-review') "
+            "→ прогон → hub_submit_machine_review — до человеческого вердикта."
+        )
+    if stacking:
+        hints.append(stacking["message"])
+    if state.pr_ensure_note:
+        hints.append(state.pr_ensure_note)
+    if state.create_pr_after_transition:
+        if notice := await _pending_pr_notice(state, generation):
+            hints.append(notice)
+    return "\n".join(hints)
 
 
 def out_of_scope_draft_marker(task_id: int, finding_id: int) -> str:
