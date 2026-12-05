@@ -6601,6 +6601,18 @@ async def hub_admin_my_identity() -> str:
     return _format_identity_diagnostics(data)
 
 
+@mcp.tool()
+async def hub_merged_pr_preview(task_id: int, number: int, head: str) -> str:
+    """Verify an already merged PR and exact CI. Read-only owner handoff."""
+    path = f"/api/tasks/{task_id}/merged-pr-intake"
+    query = urllib.parse.urlencode({"number": number, "head": head})
+    try:
+        data = await _api_get(path, timeout=_TIMEOUT_SUBMIT, query_suffix=f"?{query}")
+    except HubApiError as exc:
+        return _format_hub_api_error(exc)
+    return json.dumps(data, ensure_ascii=False)
+
+
 def main():
     mcp.run(transport="stdio")
 

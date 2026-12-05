@@ -60,6 +60,7 @@ def _api(
     body: Any | None = None,
     *,
     extra_headers: dict[str, str] | None = None,
+    timeout: float = 30,
 ) -> Any:
     """Call the Hub HTTP API.
 
@@ -81,7 +82,7 @@ def _api(
     try:
         # URL is built from _validated_hub_base_url(), which only permits
         # explicit http/https Hub endpoints.
-        with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
             raw = resp.read().decode()
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
@@ -2343,6 +2344,50 @@ def _add_refine_passport_options(p: Any) -> None:
     )
 
 
+def _add_review_submission_parsers(sub: Any) -> None:
+    from hub.cli_merged_pr import add_parser
+
+    p_submit_review = sub.add_parser(
+        "submit-review",
+        help="Submit a running pair task for client-driven review (status=review)",
+        epilog=SUBMIT_REVIEW_EPILOG,
+    )
+    p_submit_review.add_argument("task_id", type=int)
+    p_submit_review.add_argument("--agent", default="", help="Submitting agent name")
+    p_submit_review.add_argument(
+        "--summary", default="", help="Short note on what is being submitted"
+    )
+    p_submit_review.add_argument(
+        "--model",
+        default="",
+        help="Model that wrote this submission (#758); required by submission_contract",
+    )
+    p_submit_review.add_argument(
+        "--mutations",
+        default="",
+        help=(
+            "JSON list, one per AC with verifiable_by=test (#1436): "
+            '[{"ac": "AC-1", "mutation": "...", "failed_test": "<test_ref of AC-1>"}]'
+        ),
+    )
+    p_submit_review.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help=(
+            "Check the submission without recording it (#1975): the same refusal "
+            "as the real one (rc != 0) or would_submit and passed_steps (rc 0). "
+            "A success does not promise that the real submission passes."
+        ),
+    )
+    expected_sha_cli.add_expected_sha_option(p_submit_review)
+    _done_report_options(p_submit_review)
+    _add_state_submit_args(p_submit_review)
+    p_submit_review.set_defaults(func=cmd_submit_review)
+
+    add_parser(sub, _api, _print_json)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hp-hub", description="CLI for Haiplane Hub")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2620,43 +2665,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_approve_batch.add_argument("--comment", default="")
     p_approve_batch.set_defaults(func=cmd_approve_batch)
 
-    p_submit_review = sub.add_parser(
-        "submit-review",
-        help="Submit a running pair task for client-driven review (status=review)",
-        epilog=SUBMIT_REVIEW_EPILOG,
-    )
-    p_submit_review.add_argument("task_id", type=int)
-    p_submit_review.add_argument("--agent", default="", help="Submitting agent name")
-    p_submit_review.add_argument(
-        "--summary", default="", help="Short note on what is being submitted"
-    )
-    p_submit_review.add_argument(
-        "--model",
-        default="",
-        help="Model that wrote this submission (#758); required by submission_contract",
-    )
-    p_submit_review.add_argument(
-        "--mutations",
-        default="",
-        help=(
-            "JSON list, one per AC with verifiable_by=test (#1436): "
-            '[{"ac": "AC-1", "mutation": "...", "failed_test": "<test_ref of AC-1>"}]'
-        ),
-    )
-    p_submit_review.add_argument(
-        "--dry-run",
-        dest="dry_run",
-        action="store_true",
-        help=(
-            "Check the submission without recording it (#1975): the same refusal "
-            "as the real one (rc != 0) or would_submit and passed_steps (rc 0). "
-            "A success does not promise that the real submission passes."
-        ),
-    )
-    expected_sha_cli.add_expected_sha_option(p_submit_review)
-    _done_report_options(p_submit_review)
-    _add_state_submit_args(p_submit_review)
-    p_submit_review.set_defaults(func=cmd_submit_review)
+    _add_review_submission_parsers(sub)
 
     p_review_brief = sub.add_parser(
         "review-brief",
