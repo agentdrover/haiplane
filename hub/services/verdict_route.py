@@ -380,11 +380,14 @@ async def _decide_route(
         # автопилота не доходим: она ищет машинный отчёт, которого у такой
         # задачи нет, и отвечала бы «нет отчёта» вместо настоящей причины.
         return _human(AUTOMATION_REFUSAL_CODE, AUTOMATION_REFUSAL)
-    from hub.services.epic_plan_gates import approval_refusal, review_blocker
+    from hub.services.epic_plan_gates import (
+        approval_refusal,
+        review_blocker,
+        verdict_scope_refusal,
+    )
 
-    if blocker := await review_blocker(
-        db, task, await repo.resolve_project_for_task(db, task_id)
-    ):
+    project = await repo.resolve_project_for_task(db, task_id)
+    if blocker := await review_blocker(db, task, project):
         return VerdictRoute(
             DECIDER_NONE,
             DECIDER_NONE,
@@ -406,6 +409,8 @@ async def _decide_route(
         if not code.replace("_", "").isalnum() or not code.islower():
             code, detail = CODE_OWNER_WRITTEN, owner_reason
         return _human(code, detail or owner_reason)
+    if refusal := await verdict_scope_refusal(db, task_id, project):
+        return _human(*refusal)
     stance = await auto_verdict.autopilot_stance(db, task_id, observe=observe)
     if stance.outcome == auto_verdict.OUTCOME_APPROVE:
         return VerdictRoute(
@@ -417,7 +422,6 @@ async def _decide_route(
             _condition_of(stance.pending),
             stance.pending,
         )
-    project = await repo.resolve_project_for_task(db, task_id)
     if project is not None and steward_dispatch._policy_wants_steward(project):
         # #1587: отчёт, переписанный хабом из текста прогона, стюарду не
         # передаётся — автопилот до него не доходит (проект не auto), поэтому

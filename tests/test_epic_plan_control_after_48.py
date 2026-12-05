@@ -260,11 +260,19 @@ async def control_candidate(
 
 @pytest.fixture
 async def signed_flow_after_48(
-    client, db, keys, prepared, tmp_path, control_candidate, monkeypatch
+    client, db, db_dsn, keys, prepared, tmp_path, control_candidate, monkeypatch
 ):
     owner, previous_order, target = control_candidate
     flow = await build_approved_flow(
-        client, db, keys, target, owner, prepared[2], tmp_path, monkeypatch
+        client,
+        db,
+        keys,
+        target,
+        owner,
+        prepared[2],
+        tmp_path,
+        monkeypatch,
+        db_dsn=db_dsn,
     )
     lease = await android_lease(db, flow.decision.version, target)
     flow.order_id, refusal = await dispatch.start_next(db, mapping_lease=lease)
