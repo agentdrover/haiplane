@@ -23,10 +23,12 @@ class Reservation(BaseModel):
     billing: Literal["owner_managed"] = "owner_managed"
     reserved_at: AwareDatetime
     started_at: AwareDatetime | None
+    published_at: AwareDatetime | None = None
 
 
 class EvidenceStatus(evidence.ProjectReviewEvidence):
     reservation: Reservation | None
+    canonical_report_id: int | None = None
 
 
 async def _lookup(db: aiosqlite.Connection, task_id: int) -> aiosqlite.Row | None:
@@ -34,8 +36,10 @@ async def _lookup(db: aiosqlite.Connection, task_id: int) -> aiosqlite.Row | Non
         raise epic_plan.PlanRefusal("review_only_target_mismatch", 404)
     return await source.one(
         db,
-        """SELECT id AS reservation_id, * FROM epic_plan_project_review_reservations
-            WHERE task_id=? AND generation=?""",
+        """SELECT r.id AS reservation_id, r.*, p.published_at
+             FROM epic_plan_project_review_reservations r
+             LEFT JOIN epic_plan_project_review_publications p ON p.reservation_id=r.id
+            WHERE r.task_id=? AND r.generation=?""",
         (task_id, source.TARGET.generation),
     )
 
@@ -46,23 +50,31 @@ def _view(row: aiosqlite.Row) -> Reservation:
 
 async def read_status(db: aiosqlite.Connection, task_id: int) -> EvidenceStatus:
     row = await _lookup(db, task_id)
-    current = await evidence.read_evidence(
-        db, task_id, linked_dispatch_id=row["dispatch_id"] if row is not None else None
-    )
+    canonical_report_id = None
+    if row is not None and row["published_at"]:
+        current = _stored_evidence(row)
+        canonical_report_id = await _canonical_report(db, row, current)
+    else:
+        current = await evidence.read_evidence(
+            db,
+            task_id,
+            linked_dispatch_id=row["dispatch_id"] if row is not None else None,
+        )
     return EvidenceStatus(
         **current.model_dump(),
         reservation=_view(row) if row is not None else None,
+        canonical_report_id=canonical_report_id,
     )
 
 
-async def _require_active_dispatch(
+async def _active_code_id(
     db: aiosqlite.Connection,
     dispatch_id: int,
     current: evidence.ProjectReviewEvidence,
-) -> None:
+) -> int:
     dispatch = await source.one(
         db,
-        """SELECT 1 FROM review_dispatches r
+        """SELECT MIN(c.id) AS id, COUNT(*) AS code_count FROM review_dispatches r
             JOIN chat_pair_codes c ON c.dispatch_id=r.id
               AND c.principal_id=r.reviewer_principal_id
               AND c.bound_task_id=r.task_id AND c.bound_generation=r.submission_generation
@@ -80,8 +92,9 @@ async def _require_active_dispatch(
             subscription.CURSOR_REVIEW_MODEL,
         ),
     )
-    if dispatch is None:
+    if dispatch is None or dispatch["code_count"] != 1:
         raise epic_plan.PlanRefusal("project_review_dispatch_unverified")
+    return int(dispatch["id"])
 
 
 async def reserve(
@@ -98,15 +111,16 @@ async def reserve(
             return _view(stored), False
         current = await evidence.read_evidence(db, task_id)
         dispatch_id = await insert_dispatch(current)
-        await _require_active_dispatch(db, dispatch_id, current)
+        code_id = await _active_code_id(db, dispatch_id, current)
         async with db.execute(
             """INSERT INTO epic_plan_project_review_reservations
-                       (task_id,generation,dispatch_id,policy_version,evidence,reserved_at)
-               VALUES (?,?,?,?,?,?) RETURNING id AS reservation_id, *""",
+                       (task_id,generation,dispatch_id,reviewer_code_id,policy_version,evidence,reserved_at)
+               VALUES (?,?,?,?,?,?,?) RETURNING id AS reservation_id, *""",
             (
                 task_id,
                 current.generation,
                 dispatch_id,
+                code_id,
                 current.policy_version,
                 current.model_dump_json(),
                 epic_plan._now().isoformat(),
@@ -115,18 +129,29 @@ async def reserve(
             return _view(await result.fetchone()), True
 
 
+def _stored_evidence(row: aiosqlite.Row) -> evidence.ProjectReviewEvidence:
+    try:
+        frozen = evidence.ProjectReviewEvidence.model_validate_json(row["evidence"])
+    except ValidationError:
+        raise epic_plan.PlanRefusal("project_review_reservation_changed") from None
+    if (frozen.task_id, frozen.generation, frozen.policy_version) != (
+        row["task_id"],
+        row["generation"],
+        row["policy_version"],
+    ):
+        raise epic_plan.PlanRefusal("project_review_reservation_changed")
+    return frozen
+
+
 async def _require_current(db: aiosqlite.Connection, row: aiosqlite.Row) -> None:
     dispatch_id = row["dispatch_id"]
     current = await evidence.read_evidence(
         db, row["task_id"], linked_dispatch_id=dispatch_id
     )
-    try:
-        frozen = evidence.ProjectReviewEvidence.model_validate_json(row["evidence"])
-    except ValidationError:
-        raise epic_plan.PlanRefusal("project_review_reservation_changed") from None
-    if frozen != current or row["policy_version"] != current.policy_version:
+    if _stored_evidence(row) != current:
         raise epic_plan.PlanRefusal("project_review_reservation_changed")
-    await _require_active_dispatch(db, dispatch_id, current)
+    if await _active_code_id(db, dispatch_id, current) != row["reviewer_code_id"]:
+        raise epic_plan.PlanRefusal("project_review_dispatch_unverified")
 
 
 async def begin_send(
@@ -159,3 +184,90 @@ async def begin_send(
             ),
         )
         return True
+
+
+async def confirm_publication(
+    db: aiosqlite.Connection, task_id: int, dispatch_id: int, job: str, nonce: str
+) -> bool:
+    """Confirm a published start before returning an acknowledgment to the worker."""
+    if db.in_transaction:
+        raise RuntimeError(
+            "The project review publication must commit before acknowledgment"
+        )
+    async with write_transaction(db):
+        row = await _lookup(db, task_id)
+        if (
+            row is None
+            or row["dispatch_id"] != dispatch_id
+            or row["published_at"]
+            or row["start_job"] != job
+            or row["start_nonce_sha256"] != sha256(nonce.encode()).hexdigest()
+        ):
+            return False
+        await _require_current(db, row)
+        await db.execute(
+            """INSERT INTO epic_plan_project_review_publications (reservation_id,published_at)
+               VALUES (?,?)""",
+            (row["reservation_id"], epic_plan._now().isoformat()),
+        )
+        return True
+
+
+async def _canonical_report(
+    db: aiosqlite.Connection, row: aiosqlite.Row, bound: evidence.ProjectReviewEvidence
+) -> int | None:
+    report = await source.one(
+        db,
+        """SELECT id FROM machine_reviews
+            WHERE task_id=? AND submission_generation=? AND dispatch_id=? AND code_id=?
+              AND principal_id=? AND model=? AND reviewed_sha=? AND pin_verified=1""",
+        (
+            bound.task_id,
+            bound.generation,
+            row["dispatch_id"],
+            row["reviewer_code_id"],
+            bound.reviewer_principal_id,
+            subscription.CURSOR_REVIEW_MODEL,
+            bound.sha,
+        ),
+    )
+    return int(report["id"]) if report is not None else None
+
+
+async def require_report_binding(
+    db: aiosqlite.Connection,
+    task,
+    body,
+    principal_id: int | None,
+    dispatch_id: int | None,
+    code_id: int | None,
+) -> bool:
+    """Protect the report slot between start publication and canonical intake."""
+    task_id, generation = task["id"], task["submission_generation"]
+    if (task_id, generation) != (source.TARGET.task_id, source.TARGET.generation):
+        return False
+    row = await _lookup(db, task_id)
+    if row is None or (
+        row["published_at"] is None and dispatch_id != row["dispatch_id"]
+    ):
+        return False
+    bound = _stored_evidence(row)
+    if (
+        not row["published_at"]
+        or not row["started_at"]
+        or row["dispatch_id"] != dispatch_id
+        or row["reviewer_code_id"] != code_id
+        or principal_id != bound.reviewer_principal_id
+        or body.model != subscription.CURSOR_REVIEW_MODEL
+        or body.reviewed_sha != bound.sha
+        or task["submission_sha"] != bound.sha
+        or task["status"] != "review"
+    ):
+        raise epic_plan.PlanRefusal("project_review_report_refused")
+    if await source.one(
+        db,
+        "SELECT 1 FROM machine_reviews WHERE task_id=? AND submission_generation=?",
+        (task_id, generation),
+    ):
+        raise epic_plan.PlanRefusal("project_review_report_already_recorded")
+    return True

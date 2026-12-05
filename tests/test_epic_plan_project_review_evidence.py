@@ -12,6 +12,7 @@ from hub.services import epic_plan_project_review_evidence as evidence
 from hub.services import epic_plan_project_review_policy as project_review
 from hub.services import epic_plan_project_review_reservation as reservations
 from hub.services.epic_plan_subscription import CURSOR_REVIEW_MODEL
+from tests.test_auto_verdict import _CLEAN_REVIEW
 from tests.test_epic_plan_review_only import _worker_job
 from tests.test_epic_plan_review_successor_provenance import (
     assert_worker_publishes_reserved_code,
@@ -37,6 +38,8 @@ from tests.test_epic_plan_review_successor_provenance import (
 
 PATH = "/api/tasks/2518/epic-plan/project-review-evidence"
 POLICY = f"/api/projects/{epic_plan.PROJECT}/epic-plan/review-policy"
+REDEEM = "/api/auth/chat-pair/redeem"
+REPORT = "/api/tasks/2518/machine-review"
 
 
 @pytest.fixture
@@ -218,7 +221,7 @@ async def _insert_review_dispatch(db, bound):
         bound.generation,
         bound.reviewer_principal_id,
     )
-    return dispatch_id
+    return dispatch_id, code
 
 
 async def _expire_failed_code(db):
@@ -242,7 +245,8 @@ async def test_project_review_has_one_linked_order_and_one_send_marker(
     async def insert(bound):
         entered.set()
         await resume.wait()
-        return await _insert_review_dispatch(db, bound)
+        dispatch_id, _ = await _insert_review_dispatch(db, bound)
+        return dispatch_id
 
     async def duplicate_insert(_bound):
         pytest.fail("A replay must never create a second order")
@@ -332,7 +336,8 @@ async def test_project_review_reservation_rolls_back_and_rechecks_late_changes(
     await _expire_failed_code(db)
 
     async def insert(bound):
-        return await _insert_review_dispatch(db, bound)
+        dispatch_id, _ = await _insert_review_dispatch(db, bound)
+        return dispatch_id
 
     async def fail(bound):
         await insert(bound)
@@ -406,3 +411,125 @@ async def test_project_review_reservation_rolls_back_and_rechecks_late_changes(
     assert not created and replay == order
     case.flow.codex.assert_awaited_once()
     case.flow.grok.assert_not_called()
+
+
+async def test_project_review_publishes_one_canonical_report(
+    client, db, project_review_case
+):
+    case, _, _, _ = project_review_case
+    prior = case.worker.await_args.kwargs["subscription_run"].permit
+    old_session = await client.post(REDEEM, json={"code": prior.access_code})
+    assert old_session.status_code == 200, old_session.text
+    codes = []
+
+    async def insert(bound):
+        dispatch_id, code = await _insert_review_dispatch(db, bound)
+        codes.append(code)
+        return dispatch_id
+
+    order, created = await reservations.reserve(db, 2518, insert)
+    assert created
+    dispatch_id = order.dispatch_id
+    token_request = {"code": codes[0]}
+    payload = {
+        **_CLEAN_REVIEW,
+        "expected_generation": 1,
+        "reviewed_sha": case.flow.tip,
+        "model": CURSOR_REVIEW_MODEL,
+    }
+
+    assert not await reservations.confirm_publication(
+        db, 2518, dispatch_id, "job", "nonce"
+    )
+    assert (await client.post(REDEEM, json=token_request)).status_code == 401
+    assert await reservations.begin_send(db, 2518, dispatch_id, "job", "nonce")
+    assert (await client.post(REDEEM, json=token_request)).status_code == 401
+    assert not await reservations.confirm_publication(
+        db, 2518, dispatch_id, "other", "nonce"
+    )
+    assert not await reservations.confirm_publication(
+        db, 2518, dispatch_id, "job", "other"
+    )
+    assert await reservations.confirm_publication(db, 2518, dispatch_id, "job", "nonce")
+    assert not await reservations.confirm_publication(
+        db, 2518, dispatch_id, "job", "nonce"
+    )
+    wrong_reviewer = await client.post(REPORT, headers=case.owner, json=payload)
+    assert wrong_reviewer.status_code == 409, wrong_reviewer.text
+    previous_order = await client.post(
+        REPORT,
+        headers={"Authorization": f"Bearer {old_session.json()['token']}"},
+        json=payload,
+    )
+    assert previous_order.status_code == 409, previous_order.text
+
+    redeemed = await client.post(REDEEM, json=token_request)
+    assert redeemed.status_code == 200, redeemed.text
+    headers = {"Authorization": f"Bearer {redeemed.json()['token']}"}
+    wrong_model = await client.post(
+        REPORT, headers=headers, json={**payload, "model": "grok-latest"}
+    )
+    assert wrong_model.status_code == 409, wrong_model.text
+    wrong_sha = await client.post(
+        REPORT, headers=headers, json={**payload, "reviewed_sha": "f" * 40}
+    )
+    assert wrong_sha.status_code == 409, wrong_sha.text
+    assert wrong_sha.json()["detail"]["reason"] == "review_pin_mismatch"
+    report, replay = await asyncio.gather(
+        client.post(REPORT, headers=headers, json=payload),
+        client.post(REPORT, headers=headers, json=payload),
+    )
+    assert sorted([report.status_code, replay.status_code]) in ([200, 403], [200, 409])
+    [stored] = await fetchall(
+        db,
+        "SELECT id,dispatch_id,reviewed_sha,pin_verified FROM machine_reviews WHERE task_id=2518",
+    )
+    assert (stored["dispatch_id"], stored["reviewed_sha"], stored["pin_verified"]) == (
+        dispatch_id,
+        case.flow.tip,
+        1,
+    )
+    state = await client.get(PATH, headers=case.owner)
+    assert state.status_code == 200, state.text
+    assert state.json()["canonical_report_id"] == stored["id"]
+    assert state.json()["reservation"]["published_at"]
+    case.flow.codex.assert_awaited_once()
+    case.flow.grok.assert_not_called()
+
+
+async def test_late_previous_report_prevents_new_publication(
+    client, db, project_review_case
+):
+    case, _, _, _ = project_review_case
+    prior = case.worker.await_args.kwargs["subscription_run"].permit
+    old_session = await client.post(REDEEM, json={"code": prior.access_code})
+    assert old_session.status_code == 200, old_session.text
+    codes = []
+
+    async def insert(bound):
+        dispatch_id, code = await _insert_review_dispatch(db, bound)
+        codes.append(code)
+        return dispatch_id
+
+    order, created = await reservations.reserve(db, 2518, insert)
+    assert created
+    assert await reservations.begin_send(db, 2518, order.dispatch_id, "job", "nonce")
+    late = await client.post(
+        REPORT,
+        headers={"Authorization": f"Bearer {old_session.json()['token']}"},
+        json={
+            **_CLEAN_REVIEW,
+            "expected_generation": 1,
+            "reviewed_sha": case.flow.tip,
+            "model": CURSOR_REVIEW_MODEL,
+        },
+    )
+    assert late.status_code == 200, late.text
+    with pytest.raises(epic_plan.PlanRefusal, match="project_review_competing_effect"):
+        await reservations.confirm_publication(
+            db, 2518, order.dispatch_id, "job", "nonce"
+        )
+    assert (await client.post(REDEEM, json={"code": codes[0]})).status_code == 401
+    same, created = await reservations.reserve(db, 2518, insert)
+    assert not created and same.reservation_id == order.reservation_id
+    assert same.started_at and not same.published_at
