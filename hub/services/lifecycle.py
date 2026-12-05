@@ -17,7 +17,7 @@ from typing import Any
 import aiosqlite
 from fastapi import HTTPException, status
 
-from hub import commit_scope, config
+from hub import commit_scope, config, repository_pr_intake
 from hub import db as db_module
 from hub import repository as repo
 from hub.actionable_errors import (
@@ -3738,8 +3738,7 @@ async def _same_sha_noop_response(state: SubmitContext) -> TaskView:
 
     submission = await repo.get_submission(db, task_id, generation)
     if submission is not None and submission["delivery_pr_pending"]:
-        await _step_resolve_diff(state)
-        await _resume_missing_delivery_pr(state, generation)
+        await _resume_missing_delivery_pr(state, generation, _step_resolve_diff)
 
     # AC-1 / #1150/#1152: решение о заказе ревью не тронуто этой задачей —
     # тот же вызов, что делает обычная сдача, только на НЕИЗМЕНИВШЕМСЯ
@@ -6385,8 +6384,14 @@ async def prepare_ci_standing(
     if db.in_transaction:
         return task
     task_id = int(task["id"])
-    tip, _ = await resolve_branch_tip(db, task_id, task.get("branch") or "")
     pinned = (task.get("submission_sha") or "").strip()
+    if await repository_pr_intake.registered(db, task_id):
+        if pinned:
+            await ci_trust.refresh_quietly(db, task_id, pinned)
+        fresh = dict(await repo.get_task(db, task_id) or task)
+        fresh[PREPARED_CI_SHA] = pinned
+        return fresh
+    tip, _ = await resolve_branch_tip(db, task_id, task.get("branch") or "")
     for sha in dict.fromkeys(s for s in (tip, pinned) if s):
         await ci_trust.refresh_quietly(db, task_id, sha)
     fresh = dict(await repo.get_task(db, task_id) or task)

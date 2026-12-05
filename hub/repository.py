@@ -4231,14 +4231,16 @@ async def undelivered_blockers(
     rows = await _fetchall_with_current_merges(
         db,
         "SELECT t.id AS task_id, t.title, t.status, t.pr_number, "
-        "(SELECT COUNT(*) FROM current_pipeline_merges m WHERE m.task_id = t.id) AS merges "
+        "(SELECT COUNT(*) FROM current_pipeline_merges m WHERE m.task_id = t.id) AS merges, "
+        "i.task_id AS registered_external_pr "
         "FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on_task_id "
+        "LEFT JOIN external_pr_intakes i ON i.task_id = t.id "
         "WHERE d.task_id = ? ORDER BY t.id",
         (task_id,),
     )
     blockers: list[dict[str, Any]] = []
     for row in rows:
-        if row["merges"]:
+        if row["merges"] and not row["registered_external_pr"]:
             continue
         pr_number = row["pr_number"]
         reason = f"PR #{pr_number} не смержен гейтом" if pr_number else "PR не заявлен"

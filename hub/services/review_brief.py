@@ -28,31 +28,28 @@ import time
 from contextlib import contextmanager
 from typing import Any, Awaitable, Iterator
 
-from hub import commit_scope, config
-from hub.db import fetchall
+from hub import commit_scope, config, repository_pr_intake
 from hub import repository as repo
-from hub.services.behavior_snapshot import for_brief as behavior_snapshot_for_brief
-from hub.services.outcome_ownership import ownership_for_task
-from hub.services.outcomes import outcome_status_for_task
-from hub.integrations.registry import plugins
 from hub.cause_task_view import CauseTaskView
+from hub.db import fetchall
+from hub.integrations.registry import plugins
 from hub.models import (
     ACLocatorResolution,
     ACTestResultView,
     BaseMergeState,
-    CallSiteEntry,
-    CatalogueRuleView,
-    CallSiteSection,
-    OnlyTestsOutcomeView,
-    ProfileDowngradeView,
     BriefTimings,
+    CallSiteEntry,
+    CallSiteSection,
+    CatalogueRuleView,
     CIRunReportState,
     DiffBaseState,
     EvidenceCoverage,
     LiveCheckState,
+    OnlyTestsOutcomeView,
+    ProfileDowngradeView,
     ReviewBrief,
-    ReviewerHarnessSkill,
     ReviewCircleView,
+    ReviewerHarnessSkill,
     SelfReviewWarning,
     TaskProjectRef,
     TaskStatus,
@@ -66,16 +63,19 @@ from hub.services import (
     review_evidence,
 )
 from hub.services.ac_tests import current_ac_test_results
-from hub.services.evidence_states import downgrade_rules
+from hub.services.behavior_snapshot import for_brief as behavior_snapshot_for_brief
 from hub.services.brief_failure import BriefFailure, failure_from, scrub_strings
 from hub.services.ci_report import PROVENANCE_NOTE, ci_report_state, stored_provenance
+from hub.services.evidence_states import downgrade_rules
+from hub.services.outcome_ownership import ownership_for_task
+from hub.services.outcomes import outcome_status_for_task
 from hub.services.result_kind import automation_not_applicable
 from hub.services.review_availability import generation_review
 from hub.services.rule_catalogue import rules_for_areas
 from hub.services.statement_freshness import statement_freshness
-from hub.services.validation_standing import validation_standing
 from hub.services.task_diff import _is_missing
 from hub.services.test_existence import resolve_locators_at_ref
+from hub.services.validation_standing import validation_standing
 
 log = logging.getLogger("hub")
 
@@ -790,6 +790,15 @@ async def build_review_brief(
         ),
     )
     diff_command = review_evidence.diff_command_for(diff_base, task_view.branch or "")
+    if intake := await repository_pr_intake.registered(db, task_id):
+        snapshot = json.loads(intake["snapshot"])
+        repository, number = snapshot["target"]["repository"], snapshot["number"]
+        diff_command = (
+            f"gh pr diff {number} --repo {repository}"
+            if intake["generation"] == task_view.submission_generation
+            and snapshot["head"] == task_view.submission_sha
+            else ""
+        )
 
     # #1266 (round 2 fix, c0babbdf6d557c91): the report is built ONCE, by
     # review_evidence.review_report() below — it already fills is_current,

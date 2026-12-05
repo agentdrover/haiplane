@@ -294,3 +294,20 @@ async def guard_ordinary_submission(db: Any, task: dict[str, Any]) -> None:
 
 async def reviews_registered_merge(state: Any) -> bool:
     return bool(await repository_pr_intake.registered(state.db, state.task_id))
+
+
+async def require_registered_done_approval(db: Any, task: dict[str, Any]) -> bool:
+    intake = await repository_pr_intake.registered(db, int(task["id"]))
+    if intake is None:
+        return False
+    snapshot = json.loads(intake["snapshot"])
+    if (
+        task["submission_generation"] != intake["generation"]
+        or task["review_verdict_generation"] != intake["generation"]
+        or task["review_verdict"] != "approved"
+        or task["review_self_approved"]
+        or task["submission_sha"] != snapshot["head"]
+        or task["pr_number"] != snapshot["number"]
+    ):
+        raise _refuse("merged_intake_independent_verdict_required")
+    return True

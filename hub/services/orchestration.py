@@ -6195,6 +6195,9 @@ async def transition_after_agent_done(
     result_text: str | None = None,
 ) -> str:
     """Post-done lifecycle shared by headless poller and pair mode."""
+    from hub.services.merged_pr_intake import require_registered_done_approval
+
+    registered_done = has_done and await require_registered_done_approval(db, task)
     if not db.in_transaction:
         # #1687: GitHub is asked about the commit that will be pinned BEFORE
         # anything here opens a transaction (pair mode arrives with this done).
@@ -6217,14 +6220,22 @@ async def transition_after_agent_done(
         )
         return str(task.get("status") or "")
 
-    if has_done and (halted := await stop_empty_done(db, task, tail_pending=True)):
+    if (
+        has_done
+        and not registered_done
+        and (halted := await stop_empty_done(db, task, tail_pending=True))
+    ):
         return halted
 
     # #1953: приём облачной сдачи - в момент принятия, до bump (он внутри приёма)
-    if has_done and not await critic_orders.accept_done(db, task):
+    if (
+        has_done
+        and not registered_done
+        and not await critic_orders.accept_done(db, task)
+    ):
         return "needs_decision"
 
-    if has_done and not completion_requires_review(task):
+    if has_done and (registered_done or not completion_requires_review(task)):
         # Delivery gate (#605): a task that owns a PR completes only once
         # that PR is merged — "completed" must mean delivered, the invariant
         # #363 established for headless and the pair flow never had. Tasks

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from hub import repository as repo
+from hub.db import write_transaction
 from hub.integrations.registry import plugins
 from hub.models import PairGitMode
 
@@ -13,6 +16,7 @@ if TYPE_CHECKING:
     from hub.services.lifecycle import SubmitContext
 
 log = logging.getLogger(__name__)
+_PR_LEASE_SECONDS = 180
 
 
 async def prepare(state: SubmitContext) -> None:
@@ -94,6 +98,12 @@ async def write_ensure_notice(state: SubmitContext) -> None:
 
 
 async def open_for_accepted_submission(state: SubmitContext, generation: int) -> None:
+    async with _intent_claim(state, generation) as claim:
+        if claim is not None:
+            await _open_claimed_pr(state, generation, claim)
+
+
+async def _open_claimed_pr(state: SubmitContext, generation: int, claim: int) -> None:
     from hub.services.orchestration import ensure_delivery_pr
 
     row = await repo.get_task(state.db, state.task_id)
@@ -119,32 +129,66 @@ async def open_for_accepted_submission(state: SubmitContext, generation: int) ->
         )
     elif state.pr_ensure_note:
         await write_ensure_notice(state)
-    await _settle_intent(state, generation)
+    await _settle_intent(state, generation, claim)
 
 
-async def resume_after_commit(state: SubmitContext, generation: int) -> None:
+async def resume_after_commit(
+    state: SubmitContext,
+    generation: int,
+    resolve_diff: Callable[[SubmitContext], Awaitable[None]],
+) -> None:
     """Recover a missing PR when an accepted submission is retried after interruption."""
     from hub.services.orchestration import remember_ordinary_delivery_pr
 
-    row = await repo.get_task(state.db, state.task_id)
-    if row is None or row["submission_generation"] != generation:
-        return
-    if row["pr_number"]:
-        await _settle_intent(state, generation)
-        return
-    await prepare(state)
-    if state.discovered_pr:
-        if await remember_ordinary_delivery_pr(
-            state.db, state.task_id, state.discovered_pr
-        ):
-            await _settle_intent(state, generation)
-    elif state.create_pr_after_transition:
-        await open_for_accepted_submission(state, generation)
+    async with _intent_claim(state, generation) as claim:
+        if claim is None:
+            return
+        row = await repo.get_task(state.db, state.task_id)
+        if row is None or row["submission_generation"] != generation:
+            return
+        if row["pr_number"]:
+            await _settle_intent(state, generation, claim)
+            return
+        await resolve_diff(state)
+        await prepare(state)
+        if state.discovered_pr:
+            if await remember_ordinary_delivery_pr(
+                state.db, state.task_id, state.discovered_pr
+            ):
+                await _settle_intent(state, generation, claim)
+        elif state.create_pr_after_transition:
+            await _open_claimed_pr(state, generation, claim)
 
 
-async def _settle_intent(state: SubmitContext, generation: int) -> None:
+@asynccontextmanager
+async def _intent_claim(state: SubmitContext, generation: int):
+    # 0 = settled, 1 = pending. An active claim is its expiry time.
+    db = state.db
+    async with write_transaction(db):
+        async with db.execute(
+            "UPDATE submissions SET delivery_pr_pending=unixepoch('now')+? "
+            "WHERE task_id=? AND generation=? AND delivery_pr_pending BETWEEN 1 AND unixepoch('now') "
+            "RETURNING delivery_pr_pending",
+            (_PR_LEASE_SECONDS, state.task_id, generation),
+        ) as cursor:
+            row = await cursor.fetchone()
+    claim = int(row[0]) if row else None
+    try:
+        yield claim
+    finally:
+        if claim is not None:
+            async with write_transaction(db):
+                await db.execute(
+                    "UPDATE submissions SET delivery_pr_pending=1 "
+                    "WHERE task_id=? AND generation=? AND delivery_pr_pending=?",
+                    (state.task_id, generation, claim),
+                )
+
+
+async def _settle_intent(state: SubmitContext, generation: int, claim: int) -> None:
     await state.db.execute(
-        "UPDATE submissions SET delivery_pr_pending=0 WHERE task_id=? AND generation=?",
-        (state.task_id, generation),
+        "UPDATE submissions SET delivery_pr_pending=0 "
+        "WHERE task_id=? AND generation=? AND delivery_pr_pending=?",
+        (state.task_id, generation, claim),
     )
     await state.db.commit()

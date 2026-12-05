@@ -20,6 +20,7 @@ from hub.services import (
     lifecycle,
     merged_pr_intake,
     orchestration,
+    review_brief,
     review_dispatch,
 )
 from tests.test_merged_delivery import BASE_TIP, HEAD, MERGE
@@ -271,6 +272,12 @@ async def test_existing_reconciler_runs_only_after_independent_approval(
     )
     running = dict(await repo.get_task(db, task_id))
     assert (await orchestration.merge_before_completion(db, running))[0]
+    dependent = await _running_pair_task(db)
+    await repo.add_task_dependency(db, dependent, task_id)
+    assert [
+        b["task_id"]
+        for b in await lifecycle.warn_about_undelivered_blockers(db, dependent)
+    ] == [task_id]
     before_completion = await delivery_state.blocker_delivery(
         db,
         {"task_id": task_id, "delivered": True},
@@ -284,6 +291,58 @@ async def test_existing_reconciler_runs_only_after_independent_approval(
         {"task_id": task_id, "delivered": False},
     )
     assert after_completion["delivered"]
+    assert not await lifecycle.warn_about_undelivered_blockers(db, dependent)
+    git.merge_pr.assert_not_awaited()
+
+
+async def test_registered_head_anchors_review_and_done(
+    db, unsubmitted, owner, monkeypatch
+):
+    task_id, _, _, _, _ = unsubmitted
+    preview = await merged_pr_intake.preview(db, task_id, 77, HEAD)
+    await merged_pr_intake.confirm(db, task_id, 77, HEAD, preview.fingerprint, owner)
+    branch_moved = AsyncMock(return_value=("d" * 40, ""))
+    monkeypatch.setattr(lifecycle, "resolve_branch_tip", branch_moved)
+    brief = await review_brief.build_review_brief(db, task_id)
+    assert brief.diff_command == f"gh pr diff 77 --repo {preview.target.repository}"
+    task = dict(await repo.get_task(db, task_id))
+    prepared = await lifecycle.prepare_ci_standing(db, task)
+    assert prepared[lifecycle.PREPARED_CI_SHA] == HEAD
+    branch_moved.assert_not_awaited()
+
+
+async def test_registered_changes_requested_cannot_start_new_done_submission(
+    db,
+    unsubmitted,
+    owner,
+):
+    task_id, git, _, _, _ = unsubmitted
+    preview = await merged_pr_intake.preview(db, task_id, 77, HEAD)
+    await merged_pr_intake.confirm(db, task_id, 77, HEAD, preview.fingerprint, owner)
+    reviewer = await admin.create_principal(
+        db, kind="human", username="changes_reviewer"
+    )
+    await services.record_review_verdict(
+        db,
+        task_id,
+        TaskReviewVerdict(
+            verdict="changes_requested",
+            expected_generation=1,
+            comments="External PR needs a separate follow-up.",
+        ),
+        principal_id=reviewer["id"],
+    )
+    with pytest.raises(HTTPException) as failure:
+        await _report_done(db, task_id)
+    assert (
+        failure.value.detail["reason"] == "merged_intake_independent_verdict_required"
+    )
+    task = await repo.get_task(db, task_id)
+    assert (
+        task["pr_number"],
+        task["submission_generation"],
+        task["submission_sha"],
+    ) == (77, 1, HEAD)
     git.merge_pr.assert_not_awaited()
 
 
@@ -409,6 +468,41 @@ async def test_retry_finishes_pr_creation_after_accepted_submission_interruption
     await services.submit_for_review(db, task_id)
     task = await repo.get_task(db, task_id)
     assert (task["pr_number"], task["submission_generation"]) == (512, 1)
+    git.create_pr.assert_awaited_once()
+
+
+async def test_concurrent_retry_does_not_duplicate_pr_creation(db, db_dsn, monkeypatch):
+    git = _git(CIProbeOutcome.passed, merged=True)
+    monkeypatch.setattr(
+        lifecycle, "resolve_branch_tip", AsyncMock(return_value=(HEAD, ""))
+    )
+    git.pr_for_branch = AsyncMock(return_value=None)
+    git.branch_diff_paths = AsyncMock(return_value=["hub/app.py"])
+    git.create_pr = AsyncMock(return_value=512)
+    pushing = asyncio.Event()
+    pushed = asyncio.Event()
+
+    async def push(*args, **kwargs):
+        pushing.set()
+        await pushed.wait()
+        return True
+
+    git.push_branch = AsyncMock(side_effect=push)
+    task_id = await _running_pair_task(db)
+    first = asyncio.create_task(services.submit_for_review(db, task_id))
+    try:
+        await asyncio.wait_for(pushing.wait(), timeout=10)
+        other = await connect(db_dsn)
+        try:
+            repeated = await services.submit_for_review(other, task_id)
+        finally:
+            await other.close()
+        assert repeated.submission_generation == 1
+        git.push_branch.assert_awaited_once()
+        git.create_pr.assert_not_awaited()
+    finally:
+        pushed.set()
+        await first
     git.create_pr.assert_awaited_once()
 
 
