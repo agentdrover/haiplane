@@ -3,7 +3,7 @@
 MIGRATIONS: list[tuple[str, str]] = [
     (
         "create_external_pr_intakes",
-        """CREATE TABLE external_pr_intakes (
+        """CREATE TABLE IF NOT EXISTS external_pr_intakes (
             task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
             generation INTEGER NOT NULL,
             fingerprint TEXT NOT NULL,
