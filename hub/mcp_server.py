@@ -4120,17 +4120,23 @@ async def hub_epic_plan(
     review_only: bool = False,
     review_successor: bool = False,
     project_review_policy: bool = False,
+    project_review_evidence: bool = False,
 ) -> CallToolResult:
-    """Read plan or review grant by ID; project_review_policy reads Cursor policy for #2518."""
-    if project_review_policy:
-        if epic_id != 2518 or review_only or review_successor:
+    """Read a plan, review grant, or #2518 project policy or recovery evidence."""
+    if project_review_policy or project_review_evidence:
+        if (
+            epic_id != 2518
+            or review_only
+            or review_successor
+            or project_review_policy == project_review_evidence
+        ):
             return structured_error_result(
                 {
                     "reason": "invalid_project_review_policy_mode",
-                    "message": "Use epic_id=2518 and no other mode for project_review_policy.",
+                    "message": "Use epic_id=2518 and exactly one project review mode.",
                 }
             )
-        return await _read_project_review_policy()
+        return await _read_project_review(project_review_evidence)
     path = f"/api/tasks/{epic_id}/epic-plan"
     if review_only or review_successor:
         path += "/review-only"
@@ -4144,14 +4150,18 @@ async def hub_epic_plan(
     return structured_echo_result(data[key], **data)
 
 
-async def _read_project_review_policy() -> CallToolResult:
+async def _read_project_review(evidence: bool) -> CallToolResult:
+    if evidence:
+        path = "/api/tasks/2518/epic-plan/project-review-evidence"
+        message = "Cursor project review recovery evidence"
+    else:
+        path = "/api/projects/receipt-split-calculator/epic-plan/review-policy"
+        message = "Cursor project review policy"
     try:
-        data = await _api_get(
-            "/api/projects/receipt-split-calculator/epic-plan/review-policy"
-        )
+        data = await _api_get(path)
     except HubApiError as exc:
         return _error_result(exc)
-    return structured_echo_result("Cursor project review policy", **data)
+    return structured_echo_result(message, **data)
 
 
 @mcp.tool()

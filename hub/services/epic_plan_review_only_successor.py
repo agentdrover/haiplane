@@ -209,7 +209,10 @@ def _same_submission(a: ReviewOnlySnapshot, b: ReviewOnlySnapshot) -> bool:
 
 
 async def _closed_successor(
-    db: aiosqlite.Connection, submission: ReviewOnlySnapshot
+    db: aiosqlite.Connection,
+    submission: ReviewOnlySnapshot,
+    *,
+    historical_authority_source: str | None = None,
 ) -> bool:
     """Prove the exact revoked #1612, including its original closed ancestor."""
     row = await source.one(
@@ -258,9 +261,14 @@ async def _closed_successor(
     ):
         return False
     permit = grant(previous)
+    authority_source = (
+        spend.source_for(permit)
+        if historical_authority_source is None
+        else historical_authority_source
+    )
     return bool(
         row["authority_ref"] == permit.reference
-        and row["authority_source"] == spend.source_for(permit)
+        and row["authority_source"] == authority_source
         and await closed_predecessor(db, previous) is not None
     )
 
