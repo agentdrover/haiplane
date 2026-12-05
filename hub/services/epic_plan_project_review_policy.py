@@ -22,6 +22,7 @@ from hub.db import fetchall, write_transaction
 from hub.services import epic_plan, epic_plan_cursor, epic_plan_subscription
 
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+OWNER_SETTING = "EPIC_PLAN_CURSOR_PROJECT_REVIEW_OWNER_PRINCIPAL_ID"
 
 
 class PolicyChoice(BaseModel):
@@ -182,7 +183,7 @@ async def preview(
     enabled: bool | None,
 ) -> PolicyView:
     project = await _project(db, slug)
-    owner = await epic_plan._owner(db)
+    owner = await epic_plan._owner(db, setting=OWNER_SETTING)
     current = await _latest(db, project["id"])
     can_decide = epic_plan.can_decide(identity, owner)
     effective_status = _effective_status(project, owner, current)
@@ -190,7 +191,7 @@ async def preview(
         return PolicyView(
             current=current, can_decide=can_decide, effective_status=effective_status
         )
-    owner = await epic_plan._authorize(db, identity)
+    owner = await epic_plan._authorize(db, identity, setting=OWNER_SETTING)
     return PolicyView(
         current=current,
         proposal=_proposal(project, owner, current, enabled),
@@ -206,7 +207,7 @@ async def change(
     identity: config.TokenIdentity,
 ) -> PolicyDecision:
     async with write_transaction(db):
-        owner = await epic_plan._authorize(db, identity)
+        owner = await epic_plan._authorize(db, identity, setting=OWNER_SETTING)
         project = await _project(db, slug)
         current = await _latest(db, project["id"])
         if (

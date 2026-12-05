@@ -8,7 +8,7 @@ import pytest
 from hub import brand, config, repository as repo
 from hub.db import fetchall
 from hub.services import admin, epic_plan
-from hub.services.epic_plan_project_review_policy import PolicySnapshot
+from hub.services.epic_plan_project_review_policy import OWNER_SETTING, PolicySnapshot
 
 POLICY = f"/api/projects/{epic_plan.PROJECT}/epic-plan/review-policy"
 PAGE = POLICY.removeprefix("/api")
@@ -63,7 +63,7 @@ async def project_policy(db, monkeypatch):
         headers[role] = {"Authorization": f"Bearer {key['plaintext_key']}"}
         if role == "operator":
             owner_id = principal["id"]
-            monkeypatch.setenv("HAIPLANE_EPIC_PLAN_OWNER_PRINCIPAL_ID", str(owner_id))
+            monkeypatch.setenv("HAIPLANE_" + OWNER_SETTING, str(owner_id))
     monkeypatch.setattr(config, "HUB_AUTH_DISABLED", False)
     monkeypatch.setattr(
         config, "HUB_TOKENS", {"fixture-auth": config.TokenIdentity("fixture")}
@@ -198,3 +198,16 @@ async def test_project_archival_invalidates_preview_and_existing_policy(
     assert read.json()["effective_status"] == "stale"
     disabled = await client.get(POLICY, headers=owner, params={"enabled": "true"})
     assert disabled.status_code == 409
+
+
+async def test_old_pilot_owner_setting_does_not_authorize_project_policy(
+    client, project_policy, monkeypatch
+):
+    monkeypatch.delenv("HAIPLANE_" + OWNER_SETTING)
+    monkeypatch.setenv(
+        "HAIPLANE_EPIC_PLAN_OWNER_PRINCIPAL_ID", str(project_policy.owner_id)
+    )
+    owner = project_policy.headers["operator"]
+    response = await client.get(POLICY, headers=owner, params={"enabled": "true"})
+    assert response.status_code == 403
+    assert response.json()["detail"]["reason"] == "owner_unassigned"

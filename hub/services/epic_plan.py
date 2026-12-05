@@ -86,8 +86,10 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def _owner(db: aiosqlite.Connection) -> int | None:
-    value = config.env_get("EPIC_PLAN_OWNER_PRINCIPAL_ID", "") or ""
+async def _owner(
+    db: aiosqlite.Connection, *, setting: str = "EPIC_PLAN_OWNER_PRINCIPAL_ID"
+) -> int | None:
+    value = config.env_get(setting, "") or ""
     try:
         principal_id = int(value)
     except ValueError:
@@ -540,8 +542,13 @@ def _check_scope(current: PlanSnapshot) -> None:
         _refuse("plan_root_changed")
 
 
-async def _authorize(db: aiosqlite.Connection, identity: config.TokenIdentity) -> int:
-    owner = await _owner(db)
+async def _authorize(
+    db: aiosqlite.Connection,
+    identity: config.TokenIdentity,
+    *,
+    setting: str = "EPIC_PLAN_OWNER_PRINCIPAL_ID",
+) -> int:
+    owner = await _owner(db, setting=setting)
     if owner is None:
         _refuse("owner_unassigned", 403)
     if not can_decide(identity, owner):
