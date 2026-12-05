@@ -90,6 +90,7 @@ from hub.services import (
     verdict_guard,
 )
 from hub.services import ci_contract, ci_integrity, ci_trust
+from hub.services.merged_pr_intake import require_independent_verdict
 from hub.services.ci_report import adopt_ci_run_report
 from hub.services.delivery_state import note_completion_without_delivery
 from hub.services.review_evidence import inflight_verdict_note
@@ -5213,6 +5214,7 @@ async def _apply_verdict(state: VerdictContext) -> TaskView:
     inflight_note = state.inflight_note
 
     async with write_transaction(db):
+        await require_independent_verdict(state)
         await ci_trust.recheck_in_transaction(
             db, lambda: _ac_tests_gate(state), lambda: _automation_ci_gate(state)
         )

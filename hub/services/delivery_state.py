@@ -44,6 +44,7 @@ from typing import Any
 
 from hub import config
 from hub import repository as repo
+from hub import repository_pr_intake
 
 # Пороги доказательства доставки определены в hub/migrations/sql_constants.py (реэкспорт из hub.db): их применяют ДВА места
 # — живая дверь в этом файле и SQL засыпки, — и пока определений было два,
@@ -51,13 +52,13 @@ from hub import repository as repo
 from hub.db import MIN_EVIDENCE_CHARS, MIN_SHA_CHARS
 from hub.integrations.registry import plugins
 from hub.services import accepted_delivery_retry, defect_release
+from hub.services.delivery_blocker import DELIVERED, UNKNOWN, cached_blocker_delivery
 from hub.services.result_kind import is_state, state_accepted
 
 log = logging.getLogger("hub")
 
 IN_PROD = "in_prod"
 NOT_IN_PROD = "not_in_prod"
-UNKNOWN = "unknown"
 
 # #937: the ANSWER is still computed, never stored — what is cached is the
 # FACT of a failed network fetch for (workspace, sha), so a dashboard that
@@ -769,6 +770,13 @@ async def blocker_delivery(db: Any, blocker: dict[str, Any]) -> dict[str, Any]:
                 "reason": "хаб подтвердил мерж вне гейта по GitHub и точному CI",
             }
         return {**blocker, "delivery_path": "gate"}
+    if await repository_pr_intake.current(db, blocker["task_id"]):
+        return {
+            **blocker,
+            "delivered": False,
+            "delivery_path": "none",
+            "reason": repository_pr_intake.PENDING_REVIEW,
+        }
     row = await repo.get_task(db, blocker["task_id"])
     task = dict(row) if row is not None else {}
     if task and is_state(task):
@@ -825,7 +833,6 @@ async def with_delivery(
 # allowed in every form — it is the owner's way out, sometimes because the work
 # is deliberately cancelled.
 
-DELIVERED = "delivered"
 PR_OPEN = "pr_open"
 PR_CLOSED = "pr_closed"
 # UNKNOWN, defined above for #497, is reused verbatim: one vocabulary for
@@ -900,6 +907,13 @@ async def task_delivery(db: Any, task: dict[str, Any]) -> dict[str, Any]:
             "хаб смержил эту задачу сам — работа в базовой ветке",
             pr_number=pr_number,
             delivery_path="gate",
+        )
+    if await repository_pr_intake.current(db, task_id):
+        return _task_answer(
+            UNKNOWN,
+            repository_pr_intake.PENDING_REVIEW,
+            pr_number=pr_number,
+            delivery_path="unknown",
         )
 
     reached, base_note_text = await merged_into_base_detail(db, task)
@@ -1087,66 +1101,9 @@ async def _answer_past_closed_number(
 
 
 async def blocker_delivery_cached(db: Any, blocker: dict[str, Any]) -> dict[str, Any]:
-    """Доставка одного блокера БЕЗ вопроса провайдеру (#1281).
-
-    Не второе определение «доставлено», а тот же читатель с другим бюджетом.
-    Ответ собирается из трёх источников, и все три уже существуют:
-
-    1. ``blocker_delivery`` (#885) — мерж гейта (бесплатно) и базовая ветка
-       локальным git; сети здесь нет;
-    2. записанный ответ свипа (#897) — та самая строка, которую читает
-       ``undelivered_completed_tasks``, и единственное место, где за этот
-       вопрос платят вызовом провайдера. Squash-доставка видна только
-       отсюда: ancestry её не сохраняет, и на squash-конвейере шаг 1 даже
-       не спрашивает git — он отвечает ``BASE_UNANSWERABLE_NOTE``, то есть
-       честным незнанием вместо ненаблюдённого «нет» (#1214);
-    3. если не записано ничего — остаётся ответ шага 1, и его незнание
-       остаётся незнанием.
-
-    Отличие от ``with_delivery`` одно и оно в типе: ``delivered`` здесь
-    ТРЁХЗНАЧЕН — ``True``, ``False`` и ``None`` = «узнать не удалось», ровно
-    триада ``merged_into_base`` (#725/#885). Схлопывать ``None`` в любой из
-    двух определённых ответов здесь нельзя: это та самая ошибка, которую
-    реестр уже перестал делать дважды (#897, #1198).
-    """
-    enriched = await blocker_delivery(db, blocker)
-    if enriched.get("delivered"):
-        return {**enriched, "delivered": True}
-
-    stored = await repo.get_delivery_discrepancy(db, int(blocker["task_id"])) or {}
-    state = (stored.get("state") or "").strip()
-    reason = (stored.get("reason") or "").strip()
-    path = (stored.get("delivery_path") or "").strip()
-    if state == DELIVERED:
-        return {
-            **enriched,
-            "delivered": True,
-            "delivery_path": path or "outside_gate",
-            "reason": reason,
-        }
-    if state == UNKNOWN:
-        return {
-            **enriched,
-            "delivered": None,
-            "delivery_path": "unknown",
-            "reason": reason or enriched.get("reason", ""),
-        }
-    if state:
-        # pr_open и pr_closed — оба «работы в базовой ветке нет», и оба
-        # названы своими словами свипа: закрытый без мержа PR и открытый
-        # требуют разных следующих шагов.
-        return {
-            **enriched,
-            "delivered": False,
-            "delivery_path": path or enriched.get("delivery_path", "none"),
-            "reason": reason or enriched.get("reason", ""),
-        }
-
-    # Про эту задачу свип ещё не отвечал. Тогда говорит шаг 1 — и его
-    # «посмотреть не удалось» остаётся незнанием, а не отказом.
-    if enriched.get("delivery_path") == "unknown":
-        return {**enriched, "delivered": None}
-    return {**enriched, "delivered": False}
+    return await cached_blocker_delivery(
+        db, blocker, await blocker_delivery(db, blocker)
+    )
 
 
 async def with_cached_delivery(

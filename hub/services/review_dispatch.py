@@ -74,6 +74,7 @@ from hub.services.review_oversized import (
 from hub.services.result_kind import automation_not_applicable
 from hub.services.orchestration import ORIGINAL_READ_SQL
 from hub.services.project_policy import gate_policy_of, review_dispatch_enabled
+from hub import repository_pr_intake
 
 log = logging.getLogger(__name__)
 
@@ -3240,6 +3241,8 @@ async def dispatch_refusal(
     # the verdict?". Those were the same question only because they shared a
     # key, which forced the hub's own project to choose between no review
     # and no human.
+    if await repository_pr_intake.current(db, int(task["id"])):
+        return "external_merge_manual_review"
     if not review_dispatch_enabled(gate_policy_of(project)):
         return REFUSAL_POLICY_OFF
     # #1405: прогон не покупается на красном CI закреплённого коммита.
