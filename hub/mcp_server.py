@@ -4116,9 +4116,21 @@ async def hub_executor_slots() -> CallToolResult:
 
 @mcp.tool()
 async def hub_epic_plan(
-    epic_id: int, review_only: bool = False, review_successor: bool = False
+    epic_id: int,
+    review_only: bool = False,
+    review_successor: bool = False,
+    project_review_policy: bool = False,
 ) -> CallToolResult:
-    """Read a signed plan, review_only grant, or review_successor by task ID."""
+    """Read plan or review grant by ID; project_review_policy reads Cursor policy for #2518."""
+    if project_review_policy:
+        if epic_id != 2518 or review_only or review_successor:
+            return structured_error_result(
+                {
+                    "reason": "invalid_project_review_policy_mode",
+                    "message": "Use epic_id=2518 and no other mode for project_review_policy.",
+                }
+            )
+        return await _read_project_review_policy()
     path = f"/api/tasks/{epic_id}/epic-plan"
     if review_only or review_successor:
         path += "/review-only"
@@ -4130,6 +4142,16 @@ async def hub_epic_plan(
         return _error_result(exc)
     key = "version" if review_only or review_successor else "reason"
     return structured_echo_result(data[key], **data)
+
+
+async def _read_project_review_policy() -> CallToolResult:
+    try:
+        data = await _api_get(
+            "/api/projects/receipt-split-calculator/epic-plan/review-policy"
+        )
+    except HubApiError as exc:
+        return _error_result(exc)
+    return structured_echo_result("Cursor project review policy", **data)
 
 
 @mcp.tool()

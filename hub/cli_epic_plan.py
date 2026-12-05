@@ -42,6 +42,34 @@ def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
             action.add_argument("--reason", required=True)
         action.set_defaults(func=run)
     _add_review_only_actions(actions, api)
+    _add_project_review_policy_action(actions, api)
+
+
+def _add_project_review_policy_action(actions: Any, api: Any) -> None:
+    action = actions.add_parser(
+        "project-review-policy", help="Show or decide the standing Cursor review policy"
+    )
+    direction = action.add_mutually_exclusive_group()
+    direction.add_argument("--enable", dest="enabled", action="store_const", const=True)
+    direction.add_argument(
+        "--disable", dest="enabled", action="store_const", const=False
+    )
+    action.add_argument("--version")
+
+    def run(args: Any) -> int:
+        path = "/api/projects/receipt-split-calculator/epic-plan/review-policy"
+        if args.version:
+            if args.enabled is None:
+                action.error("--version requires --enable or --disable")
+            data = api("POST", path, {"enabled": args.enabled, "version": args.version})
+        else:
+            if args.enabled is not None:
+                path += "?" + urlencode({"enabled": str(args.enabled).lower()})
+            data = api("GET", path)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    action.set_defaults(func=run)
 
 
 def _add_review_only_actions(actions: Any, api: Any) -> None:

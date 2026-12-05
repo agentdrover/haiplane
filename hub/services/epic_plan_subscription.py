@@ -53,6 +53,29 @@ class SubscriptionProfiles(BaseModel):
         return SOURCE_PREFIX + sha256(self.model_dump_json().encode()).hexdigest()
 
 
+class ReviewIdentity(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    login: Literal["cursor_subscription"]
+    model: Literal["grok-4.7-high"]
+    account_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class _ConfiguredReviewIdentity(BaseModel):
+    review: ReviewIdentity
+
+
+def configured_review_identity() -> ReviewIdentity | None:
+    """Read the account and model configured for the Cursor route."""
+    raw = config.env_get("EPIC_PLAN_SUBSCRIPTION_PROFILES", "") or ""
+    if not raw or len(raw) > 8192:
+        return None
+    try:
+        return _ConfiguredReviewIdentity.model_validate_json(raw).review
+    except ValidationError:
+        return None
+
+
 def configured_profiles() -> SubscriptionProfiles | None:
     """Read the deployment's verified settings, without polling provider usage."""
     raw = config.env_get("EPIC_PLAN_SUBSCRIPTION_PROFILES", "") or ""

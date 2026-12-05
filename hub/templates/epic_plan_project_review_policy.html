@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Проектный допуск Cursor{% endblock %}
+{% block content %}
+<header class="page-header">
+    <h1>Проектный допуск Cursor</h1>
+    <a href="/tasks/2518">Карточка задачи #2518</a>
+</header>
+{% if policy.effective_status == "unconfirmed" %}
+<p>Решение владельца ещё не записано.</p>
+{% elif policy.effective_status == "stale" %}
+<p>Условия записанного допуска изменились. Нужно подтвердить актуальную версию.</p>
+{% else %}
+<p>{{ "Допуск выдан" if policy.effective_status == "enabled" else "Допуск отозван" }} · {{ policy.current.recorded_at }}</p>
+{% endif %}
+{% set snapshot = policy.proposal or (policy.current.snapshot if policy.current else none) %}
+{% if snapshot %}
+<dl>
+    <dt>Репозиторий</dt><dd>{{ snapshot.repository }} · GitHub #{{ snapshot.repository_id }}</dd>
+    <dt>Маршрут и модель</dt><dd>Cursor DE · {{ snapshot.model }}</dd>
+    <dt>Отпечаток аккаунта</dt><dd><code style="overflow-wrap:anywhere">{{ snapshot.account_fingerprint }}</code></dd>
+    <dt>Расходы</dt><dd>Владелец управляет ими в Cursor. Hub не задаёт долларовый лимит для этого допуска.</dd>
+    <dt>Предыдущая попытка #2518</dt><dd>Расходы неизвестны.</dd>
+    <dt>Версия решения</dt><dd><code style="overflow-wrap:anywhere">{{ snapshot.version }}</code></dd>
+</dl>
+{% endif %}
+{% if policy.proposal %}
+<form method="post">
+    {{ csrf_field() }}
+    <input type="hidden" name="version" value="{{ policy.proposal.version }}">
+    <button name="enabled" value="{{ 'true' if policy.proposal.enabled else 'false' }}" type="submit">{{ "Подтвердить допуск" if policy.proposal.enabled else "Подтвердить отзыв" }}</button>
+</form>
+{% elif policy.can_decide %}
+<a href="?enabled=true">Проверить условия допуска</a>
+{% if policy.current and policy.current.snapshot.enabled %}
+<a href="?enabled=false">Отозвать допуск</a>
+{% endif %}
+{% endif %}
+{% endblock %}
