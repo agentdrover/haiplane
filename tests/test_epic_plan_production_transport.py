@@ -635,12 +635,13 @@ def test_cursor_deadline_checked_after_oauth_without_calling_model(
     )
     main = runpy.run_path(str(path))["main"]
     monkeypatch.setitem(main.__globals__, "_authenticated", lambda *_args: True)
+    monkeypatch.setitem(main.__globals__, "_sandbox_preflight", lambda: True)
     monkeypatch.setattr(
         "sys.argv",
         [
             str(path),
             "--binary",
-            "/usr/local/bin/cursor-agent",
+            "/usr/local/libexec/haiplane-cursor-agent",
             "--workspace",
             str(tmp_path),
             "--account-fingerprint",
@@ -662,12 +663,13 @@ def test_cursor_starts_under_absolute_runtime_limit(monkeypatch, tmp_path):
     )
     main = runpy.run_path(str(path))["main"]
     monkeypatch.setitem(main.__globals__, "_authenticated", lambda *_args: True)
+    monkeypatch.setitem(main.__globals__, "_sandbox_preflight", lambda: True)
     monkeypatch.setattr(
         "sys.argv",
         [
             str(path),
             "--binary",
-            "/usr/local/bin/cursor-agent",
+            "/usr/local/libexec/haiplane-cursor-agent",
             "--workspace",
             str(tmp_path),
             "--account-fingerprint",
@@ -691,7 +693,7 @@ def test_cursor_starts_under_absolute_runtime_limit(monkeypatch, tmp_path):
         binary,
         "--kill-after=5s",
         "1800s",
-        "/usr/local/bin/cursor-agent",
+        "/usr/local/libexec/haiplane-cursor-agent",
     ]
     assert argv[argv.index("--model") + 1] == "grok-4.7-high"
 

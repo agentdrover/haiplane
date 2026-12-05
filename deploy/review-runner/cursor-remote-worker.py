@@ -24,13 +24,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import zlib
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NoReturn
 
 ENDPOINT = "https://agenthai.ru/api/subscription-review-runner/v1"
 JOB = re.compile(r"job-[0-9a-f]{16}")
@@ -46,6 +47,12 @@ DEADLINE_MARKER = ".subscription-start-before"
 SCRATCH = "/var/lib/haiplane-cursor-scratch"
 REMOTE_TIMEOUT = 12
 HEARTBEAT_INTERVAL = 5
+SANDBOX_CHECK_INTERVAL = 15
+SANDBOX_FAILED = "cursor_sandbox_preflight_failed"
+ACCOUNT_UNVERIFIED = "cursor_account_unverified"
+SANDBOX_HELPER = Path("/opt/haiplane-cursor-cli/2026.11.22-e9042b2/cursorsandbox")
+SANDBOX_PROFILE = Path("/etc/home-infra/haiplane-cursor-sandbox-2026.11.22-e9042b2")
+APPARMOR_RESTRICT = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
 LOG = logging.getLogger("cursor-remote-worker")
 PUBLIC_SNAPSHOT_MEDIA_TYPE = "application/vnd.haiplane.public-review-snapshot.v1+json"
 PUBLIC_SNAPSHOT_REPOSITORY = "agentdrover/receipt-split-calculator"
@@ -61,6 +68,11 @@ class HubUnavailable(Exception):
 
 class JobRefused(Exception):
     """Hub positively refused the requested operation."""
+
+
+class SandboxStatus(NamedTuple):
+    receipt: dict[str, Any] | None = None
+    failure: str | None = SANDBOX_FAILED
 
 
 class PublicSnapshotReference(NamedTuple):
@@ -352,13 +364,61 @@ class Worker:
         self.runner = runner
         self.cfg = cfg
         self.account = account
+        self.worker_sha = _worker_digest()
+        self.sandbox = SandboxStatus()
+        self.next_sandbox_check = 0.0
+        self._heartbeat_lock = threading.Lock()
 
     def _heartbeat(self) -> None:
-        self.hub.call(
-            "heartbeat",
-            account=self.account,
-            terms=self.cfg.subscription_terms_fingerprint,
-        )
+        with self._heartbeat_lock:
+            receipt, failure = self.sandbox
+            self.hub.call(
+                "heartbeat",
+                account=self.account,
+                terms=self.cfg.subscription_terms_fingerprint,
+                sandbox=receipt,
+                sandbox_failure=failure,
+            )
+
+    def _probe(self) -> SandboxStatus:
+        return _check_cursor_account(self.cfg, self.account, self.worker_sha)
+
+    def _refresh_sandbox(self) -> None:
+        if time.monotonic() >= self.next_sandbox_check:
+            self.sandbox = self._probe()
+            self.next_sandbox_check = time.monotonic() + SANDBOX_CHECK_INTERVAL
+
+    def _refuse_sandbox(self) -> NoReturn:
+        # A transport error must not replace a known local refusal.
+        with contextlib.suppress(HubUnavailable, JobRefused):
+            self._heartbeat()
+        LOG.warning("Cursor review preflight refused: %s", self.sandbox.failure)
+        raise JobRefused
+
+    def _sandbox_before_start(self, identity: dict[str, str]) -> dict[str, Any]:
+        current = self._probe()
+        receipt, previous = current.receipt, self.sandbox.receipt
+        if receipt is not None and _sandbox_identity(receipt) != _sandbox_identity(
+            previous
+        ):
+            current = SandboxStatus()
+        if current.receipt is not None:
+            current = SandboxStatus({**current.receipt, "attempt": identity}, None)
+        self.sandbox = current
+        self.next_sandbox_check = time.monotonic() + SANDBOX_CHECK_INTERVAL
+        if current.receipt is None:
+            self._refuse_sandbox()
+        self._heartbeat()
+        return current.receipt
+
+    def _require_unchanged_sandbox(self, receipt: dict[str, Any]) -> None:
+        if (
+            _same_sandbox_runtime(receipt)
+            and 0 <= time.time() - receipt["checked_at"] < 30
+        ):
+            return
+        self.sandbox = SandboxStatus()
+        self._refuse_sandbox()
 
     def _pending(self) -> tuple[Path, dict[str, str]] | None:
         pointer = self.state / "pending.json"
@@ -389,7 +449,7 @@ class Worker:
         job.mkdir(mode=0o700)
         return job, identity
 
-    def _prepare(self, job: Path, identity: dict[str, str]) -> None:
+    def _prepare(self, job: Path, identity: dict[str, str]) -> dict[str, Any]:
         self.hub.call("claim", **identity)
         try:
             for part, (name, _limit) in PARTS.items():
@@ -406,11 +466,15 @@ class Worker:
                     )
                 _durable_write(job / name, raw)
             self._deadline(job)
+            receipt = self._sandbox_before_start(identity)
+            self._deadline(job)
         except self.runner.JobRejected:
             raise JobRefused from None
         _durable_write(job / "start-requested", b"")
-        self.hub.call("start", **identity)
+        self._require_unchanged_sandbox(receipt)
+        self.hub.call("start", sandbox=receipt, **identity)
         _durable_write(job / "start-confirmed", b"")
+        return receipt
 
     async def _monitor(self, job: Path, identity: dict[str, str]) -> None:
         while True:
@@ -432,7 +496,7 @@ class Worker:
             (job / "job.json").read_bytes(),
         )
 
-    async def _execute(self, job: Path) -> None:
+    async def _execute(self, job: Path, receipt: dict[str, Any]) -> None:
         try:
             deadline = self._deadline(job)
         except self.runner.JobRejected as exc:
@@ -441,7 +505,10 @@ class Worker:
             marker = Path(self.cfg.scratch) / DEADLINE_MARKER
             _durable_write(marker, f"{deadline}\n".encode(), 0o440)
             try:
+                await asyncio.to_thread(self._require_unchanged_sandbox, receipt)
                 result, _ = await self.runner._execute(self.cfg, str(job))
+            except JobRefused:
+                result = self.runner._outcome("rejected", reason=self.sandbox.failure)
             finally:
                 marker.unlink(missing_ok=True)
         _json_write(job / "result.json", result)
@@ -449,8 +516,8 @@ class Worker:
     async def _prepare_and_execute(self, job: Path, identity: dict[str, str]) -> None:
         monitor = asyncio.create_task(self._monitor(job, identity))
         try:
-            await asyncio.to_thread(self._prepare, job, identity)
-            await self._execute(job)
+            receipt = await asyncio.to_thread(self._prepare, job, identity)
+            await self._execute(job, receipt)
         finally:
             monitor.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -483,6 +550,7 @@ class Worker:
         self._close(job, "delivered")
 
     async def tick(self) -> None:
+        await asyncio.to_thread(self._refresh_sandbox)
         await asyncio.to_thread(self._heartbeat)
         pending = await asyncio.to_thread(self._pending)
         if pending is None:
@@ -492,7 +560,7 @@ class Worker:
             await self._step(job, identity)
         except JobRefused:
             self._close(job, "refused")
-            LOG.warning("review %s refused by Hub", identity["job"])
+            LOG.warning("review %s refused", identity["job"])
 
 
 def _credential(path: Path) -> str:
@@ -522,22 +590,90 @@ def _runner() -> Any:
     return module
 
 
-def _check_cursor_account(cfg: Any, account: str) -> None:
-    if cfg.argv[0] != "/usr/bin/sudo":
-        raise ValueError("the Cursor worker requires the system sudo binary")
-    result = subprocess.run(
-        [*cfg.argv[:4], "/usr/local/libexec/haiplane-cursor-de-check"],
-        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=15,
-        check=False,
-    )
-    if result.returncode != 0 or result.stdout != (
-        f"cursor_subscription_ready {account}\n".encode("ascii")
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _worker_digest() -> str:
+    return _file_digest(Path(__file__))
+
+
+def _same_sandbox_runtime(receipt: dict[str, Any]) -> bool:
+    try:
+        return (
+            receipt["worker"] == _worker_digest()
+            and SANDBOX_HELPER.resolve(strict=True) == SANDBOX_HELPER
+            and receipt["helper"] == _file_digest(SANDBOX_HELPER)
+            and SANDBOX_PROFILE.resolve(strict=True) == SANDBOX_PROFILE
+            and receipt["profile"] == _file_digest(SANDBOX_PROFILE)
+            and APPARMOR_RESTRICT.read_text().strip() == "1"
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _sandbox_identity(receipt: dict[str, Any] | None) -> tuple[Any, ...]:
+    if receipt is None:
+        return ()
+    return tuple(receipt[key] for key in ("helper", "profile", "worker", "uid"))
+
+
+def _sandbox_result(
+    payload: Any, account: str, worker_sha: str, began: float
+) -> SandboxStatus:
+    if not isinstance(payload, dict) or payload.get("account") != account:
+        return SandboxStatus(failure=ACCOUNT_UNVERIFIED)
+    if payload.get("status") == ACCOUNT_UNVERIFIED:
+        return SandboxStatus(failure=ACCOUNT_UNVERIFIED)
+    fields = {"version", "helper", "profile", "uid", "checked_at"}
+    if payload.get("status") != "ready" or set(payload) != fields | {
+        "status",
+        "account",
+    }:
+        return SandboxStatus()
+    checked_at, uid = payload["checked_at"], payload["uid"]
+    if type(payload["version"]) is not int or payload["version"] != 1:
+        return SandboxStatus()
+    if type(uid) is not int or uid <= 0:
+        return SandboxStatus()
+    if type(checked_at) is not int or not began - 1 <= checked_at <= time.time():
+        return SandboxStatus()
+    if not all(
+        isinstance(payload[key], str) and IDENTITY.fullmatch(payload[key])
+        for key in ("helper", "profile")
     ):
-        raise ValueError("the Cursor worker subscription account was not verified")
+        return SandboxStatus()
+    return SandboxStatus(
+        {key: payload[key] for key in fields} | {"worker": worker_sha}, None
+    )
+
+
+def _check_cursor_account(cfg: Any, account: str, worker_sha: str) -> SandboxStatus:
+    if not cfg.argv or cfg.argv[0] != "/usr/bin/sudo":
+        return SandboxStatus()
+    try:
+        began = time.time()
+        if _worker_digest() != worker_sha:
+            return SandboxStatus()
+        result = subprocess.run(
+            [*cfg.argv[:4], "/usr/local/libexec/haiplane-cursor-de-check"],
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=22,
+            check=False,
+        )
+        if (
+            result.returncode != 0
+            or len(result.stdout) > 1024
+            or _worker_digest() != worker_sha
+        ):
+            return SandboxStatus()
+        return _sandbox_result(json.loads(result.stdout), account, worker_sha, began)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return SandboxStatus()
 
 
 def _assert_de() -> None:
@@ -614,7 +750,6 @@ def main() -> int:
     )
     with os.fdopen(fd, "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _check_cursor_account(cfg, args.account_fingerprint)
         with contextlib.suppress(asyncio.CancelledError, KeyboardInterrupt):
             asyncio.run(_serve(worker))
     return 0
