@@ -182,3 +182,19 @@ async def test_owner_browser_signs_the_exact_review_policy(
     assert (await client.get(POLICY)).json()["current"]["snapshot"][
         "version"
     ] == version[1]
+
+
+async def test_project_archival_invalidates_preview_and_existing_policy(
+    client, db, project_policy
+):
+    owner = project_policy.headers["operator"]
+    payload = await _preview(client, owner, True)
+    recorded = await client.post(POLICY, headers=owner, json=payload)
+    assert recorded.status_code == 200
+    await db.execute(
+        "UPDATE projects SET archived=1 WHERE id=?", (project_policy.project_id,)
+    )
+    read = await client.get(POLICY, headers=owner)
+    assert read.json()["effective_status"] == "stale"
+    disabled = await client.get(POLICY, headers=owner, params={"enabled": "true"})
+    assert disabled.status_code == 409

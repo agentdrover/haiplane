@@ -109,6 +109,14 @@ async def _latest(db: aiosqlite.Connection, project_id: int) -> PolicyDecision |
     return decision
 
 
+def _configured_project(project: aiosqlite.Row) -> bool:
+    return (
+        project["status"] == "active"
+        and not project["archived"]
+        and epic_plan_cursor._is_public_project(project, epic_plan.PROJECT)
+    )
+
+
 def _proposal(
     project: aiosqlite.Row,
     owner: int,
@@ -126,9 +134,7 @@ def _proposal(
                 "previous_version": previous.version,
             }
         )
-    if project["status"] != "active" or not epic_plan_cursor._is_public_project(
-        project, epic_plan.PROJECT
-    ):
+    if not _configured_project(project):
         raise epic_plan.PlanRefusal("project_review_policy_repository_changed")
     account = epic_plan_subscription.configured_review_identity()
     if account is None:
@@ -161,8 +167,7 @@ def _effective_status(
     account = epic_plan_subscription.configured_review_identity()
     if (
         snapshot.owner_principal_id != owner
-        or project["status"] != "active"
-        or not epic_plan_cursor._is_public_project(project, epic_plan.PROJECT)
+        or not _configured_project(project)
         or account is None
         or account.account_fingerprint != snapshot.account_fingerprint
     ):
