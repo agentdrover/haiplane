@@ -16,6 +16,7 @@ from hub.task_id_admission import (
     WriterAdmissionDenied,
     WriterRange,
 )
+from hub.task_id_open_guard import guarded_native_open
 
 _RANGE = "haiplane_task_id_range"
 _INSERT = "haiplane_task_id_insert"
@@ -418,7 +419,8 @@ def admitted_factory(admission: WriterAdmission):
         with _DATABASE_OPEN_LOCK:
             for attempt in range(2):
                 before = _open_regular_files()
-                connection = AdmittedConnection(database, **kwargs)
+                with guarded_native_open(admission.database.path):
+                    connection = AdmittedConnection(database, **kwargs)
                 try:
                     _check_open_file(admission.database, before, _open_regular_files())
                     if DatabaseIdentity.read(database) != admission.database:

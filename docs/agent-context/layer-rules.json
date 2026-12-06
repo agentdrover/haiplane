@@ -71,6 +71,7 @@
       "modules": [
         "hub.db",
         "hub.db_connection",
+        "hub.task_id_open_guard",
         "hub.task_id_sqlite"
       ],
       "trees": [

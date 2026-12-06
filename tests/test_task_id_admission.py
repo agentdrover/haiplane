@@ -731,6 +731,7 @@ def test_guarded_launcher_pins_the_server_to_the_claimed_process(monkeypatch, tm
     import sys
 
     from hub import app as application
+    from hub import task_id_open_guard
 
     script = Path(__file__).resolve().parents[1] / "deploy" / "guarded-hub.py"
     spec = importlib.util.spec_from_file_location("guarded_launch_workers", script)
@@ -757,9 +758,13 @@ def test_guarded_launcher_pins_the_server_to_the_claimed_process(monkeypatch, tm
     monkeypatch.setattr(launcher, "_claim_before_imports", lambda _path: None)
     monkeypatch.setattr(launcher, "bind_hub_imports", lambda *_args: None)
 
-    arguments = []
+    events = []
     monkeypatch.setattr(
-        application.uvicorn, "run", lambda *args, **kwargs: arguments.append(kwargs)
+        task_id_open_guard, "install_open_guard", lambda: events.append("sqlite")
+    )
+    monkeypatch.setattr(
+        application.uvicorn, "run", lambda *args, **kwargs: events.append(kwargs)
     )
     launcher.main()
-    assert arguments[0]["workers"] == 1
+    assert events[0] == "sqlite"
+    assert events[1]["workers"] == 1

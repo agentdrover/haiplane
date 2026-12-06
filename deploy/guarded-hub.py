@@ -178,6 +178,10 @@ def main() -> None:
     sys.path.append(str(args.dependencies))
     bind_hub_imports(args.release, files)
 
+    from hub.task_id_open_guard import install_open_guard
+
+    install_open_guard()
+
     import uvicorn
 
     from hub.app import app

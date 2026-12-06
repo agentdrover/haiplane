@@ -21,6 +21,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import aiosqlite
@@ -150,7 +151,9 @@ async def _reader(db: aiosqlite.Connection) -> AsyncIterator[aiosqlite.Connectio
     if not path:
         yield db
         return
-    conn = await aiosqlite.connect(path)
+    conn = await aiosqlite.connect(
+        f"{Path(path).absolute().as_uri()}?mode=ro", uri=True
+    )
     try:
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA busy_timeout = 5000")
