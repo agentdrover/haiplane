@@ -71,6 +71,9 @@
       "modules": [
         "hub.db",
         "hub.db_connection",
+        "hub.db_remote",
+        "hub.db_wire",
+        "hub.db_worker",
         "hub.task_id_open_guard",
         "hub.task_id_sqlite"
       ],

@@ -18,7 +18,7 @@ from hub.role_catalog import (
     SYSTEM_ROLES as SYSTEM_ROLES,
 )
 from hub.config import CHAT_PAIR_AGENT, HUB_DB_PATH
-from hub.db_connection import open_connection
+from hub.db_connection import open_connection, uses_database_worker
 
 # Список миграций и SQL-константы живут в hub/migrations (#1809). Имена
 # реэкспортируются: на них ссылаются сервисы и тесты (``from hub.db import …``),
@@ -578,7 +578,16 @@ async def get_db() -> aiosqlite.Connection:
     HUB_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = await connect()
     try:
-        await bootstrap(db)
+        if uses_database_worker():
+            applied = {
+                row[0] for row in await fetchall(db, "SELECT name FROM _migrations")
+            }
+            if any(name not in applied for name, _ in _MIGRATIONS):
+                raise RuntimeError(
+                    "database worker requires the migrated release schema"
+                )
+        else:
+            await bootstrap(db)
     except BaseException:
         await db.close()
         raise

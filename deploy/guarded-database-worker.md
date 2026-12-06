@@ -1,0 +1,42 @@
+# Guarded database worker
+
+The guarded production launcher has two processes. The database worker owns
+the SQLite file, its WAL and SHM, and the admitted SQLite connections. The
+web process runs as a different uid and reaches the database over a Unix
+socket. Its mount namespace lacks the database directory and the worker's
+file descriptors. The ordinary Hub entrypoint continues to use local
+aiosqlite.
+
+The worker claims the measured release and prepared database before loading
+the application package. It authorizes each applicable write and commit
+against the controller. Runtime connections deny schema changes, extension
+loading and additional database attachments. The updater prepares the schema
+under its own trusted process while the production writer is fenced. At web
+startup the Hub checks that the worker's database includes the required
+migration records.
+
+The socket has a versioned, size-limited protocol. Supported commands open
+an independent session, execute a single statement or batch, fetch a bounded
+number of rows, close a cursor, commit or roll back. The connection's active
+transaction state and SQLite row metadata are returned with replies. A read
+session opens the worker's canonical database in read-only mode. The server
+checks Linux peer credentials before reading requests. The client checks the
+configured worker or trusted local proxy uid. A socket disconnect closes the
+SQLite connection and rolls back an unfinished transaction. The client
+reports an interrupted request and leaves retry decisions to the normal Hub
+operation. The guarded launcher requires a worker socket, including after a
+worker outage.
+
+Deployment must restrict the database directory, worker procfs entries,
+snapshots, and the private worker socket. A systemd socket with mode 0660
+and a fixed site-specific service group may front the worker through the
+distribution's socket proxy. On systems with minimal `PrivateUsers` mappings,
+the proxy authenticates as root to the private worker socket. The public
+socket grants access only to the web service group. The private socket is
+owned by the worker and uses mode 0600. The expected web-visible peer uid is
+then zero. The deployment keeps the proxy restricted to Unix sockets.
+
+The trusted side includes the worker, the operating system, and the external
+admission controller. Web requests still use the Hub's normal business
+authorization. The database boundary protects the prepared file and the
+write permit regardless of the connection APIs available in the web process.

@@ -2,12 +2,50 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+from typing import cast
+
 import aiosqlite
 
 from hub.task_id_admission import WriterAdmissionDenied, from_environment
 
 
+def uses_database_worker() -> bool:
+    return bool(os.environ.get("HAIPLANE_TASK_ID_DB_SOCKET"))
+
+
+async def _open_worker(target: str, *, read_only: bool) -> aiosqlite.Connection:
+    from hub.db_remote import RemoteConnection
+
+    try:
+        socket_path = Path(os.environ["HAIPLANE_TASK_ID_DB_SOCKET"])
+        database_path = Path(os.environ["HAIPLANE_HUB_DB"])
+        worker_uid = int(os.environ["HAIPLANE_TASK_ID_DB_WORKER_UID"])
+    except (KeyError, ValueError) as exc:
+        raise WriterAdmissionDenied("database worker settings are incomplete") from exc
+    if not socket_path.is_absolute() or Path(target) != database_path or worker_uid < 0:
+        raise WriterAdmissionDenied("database worker target is not authorized")
+    connection = await RemoteConnection.connect(
+        str(socket_path), read_only=read_only, worker_uid=worker_uid
+    )
+    # The adapter preserves Hub's supported connection and cursor operations.
+    return cast(aiosqlite.Connection, connection)
+
+
+async def open_read_connection(path: Path) -> aiosqlite.Connection:
+    if uses_database_worker():
+        return await _open_worker(str(path), read_only=True)
+    connection = await aiosqlite.connect(
+        f"{path.absolute().as_uri()}?mode=ro", uri=True
+    )
+    connection.row_factory = aiosqlite.Row
+    return connection
+
+
 async def open_connection(target: str, busy_timeout_ms: int) -> aiosqlite.Connection:
+    if uses_database_worker():
+        return await _open_worker(target, read_only=False)
     admission = from_environment(target)
     if admission is None:
         db = await aiosqlite.connect(target, uri=True, isolation_level="IMMEDIATE")

@@ -699,6 +699,7 @@ def test_launcher_claims_before_candidate_code_is_imported(monkeypatch, tmp_path
         "argv",
         [
             str(script),
+            "--database-worker",
             "--release",
             str(release),
             "--manifest",
@@ -724,14 +725,15 @@ def test_launcher_claims_before_candidate_code_is_imported(monkeypatch, tmp_path
     assert called == [release]
 
 
-def test_guarded_launcher_pins_the_server_to_the_claimed_process(monkeypatch, tmp_path):
+def test_guarded_web_launcher_requires_remote_worker_without_claiming(
+    monkeypatch, tmp_path
+):
     import importlib.util
     from pathlib import Path
     from types import SimpleNamespace
     import sys
 
     from hub import app as application
-    from hub import task_id_open_guard
 
     script = Path(__file__).resolve().parents[1] / "deploy" / "guarded-hub.py"
     spec = importlib.util.spec_from_file_location("guarded_launch_workers", script)
@@ -755,16 +757,20 @@ def test_guarded_launcher_pins_the_server_to_the_claimed_process(monkeypatch, tm
     monkeypatch.setenv("WEB_CONCURRENCY", "2")
     monkeypatch.setattr(launcher, "_sealed_directory", lambda _path: None)
     monkeypatch.setattr(launcher, "_manifest", lambda _path, _digest: {})
-    monkeypatch.setattr(launcher, "_claim_before_imports", lambda _path: None)
+    monkeypatch.setattr(
+        launcher,
+        "_claim_before_imports",
+        lambda _path: pytest.fail("web claimed SQLite"),
+    )
     monkeypatch.setattr(launcher, "bind_hub_imports", lambda *_args: None)
 
+    monkeypatch.delenv("HAIPLANE_TASK_ID_DB_SOCKET", raising=False)
+    with pytest.raises(launcher.LaunchRefused, match="requires the separate"):
+        launcher.main()
+    monkeypatch.setenv("HAIPLANE_TASK_ID_DB_SOCKET", "/run/hub-db.sock")
     events = []
-    monkeypatch.setattr(
-        task_id_open_guard, "install_open_guard", lambda: events.append("sqlite")
-    )
     monkeypatch.setattr(
         application.uvicorn, "run", lambda *args, **kwargs: events.append(kwargs)
     )
     launcher.main()
-    assert events[0] == "sqlite"
-    assert events[1]["workers"] == 1
+    assert events[0]["workers"] == 1

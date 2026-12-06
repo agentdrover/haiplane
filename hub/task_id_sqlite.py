@@ -79,6 +79,11 @@ _READ_PRAGMAS = _SCHEMA_PRAGMAS | {
     "foreign_key_check",
 }
 _RANGE_WRITES = {sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE}
+_TRANSACTION_ACTIONS = {sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT}
+_RUNTIME_ACTIONS = (
+    _READ_ONLY | _RANGE_WRITES | _TRANSACTION_ACTIONS | {sqlite3.SQLITE_PRAGMA}
+)
+_UNSAFE_FUNCTIONS = {"load_extension", "readfile", "writefile"}
 _SCHEMA_DENIES = {sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH}
 _DROP_ACTIONS = {sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_TRIGGER}
 _TEMP_ACTIONS = {
@@ -238,6 +243,8 @@ class AdmittedCursor(sqlite3.Cursor):
 
 
 class AdmittedConnection(sqlite3.Connection):
+    runtime_only = False
+
     def initialize_admission(
         self, admission: WriterAdmission, writer_range: WriterRange
     ) -> None:
@@ -262,6 +269,13 @@ class AdmittedConnection(sqlite3.Connection):
             return self.deny("SQLite authorization failed")
 
     def authorize_statement(self, action, first, second, database, source):
+        if self.runtime_only and (
+            action not in _RUNTIME_ACTIONS
+            or (action == sqlite3.SQLITE_FUNCTION and second in _UNSAFE_FUNCTIONS)
+        ):
+            return self.deny(
+                "database runtime cannot change schema or enable extensions"
+            )
         if action in _READ_ONLY:
             return sqlite3.SQLITE_OK
         if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT):

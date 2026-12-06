@@ -157,11 +157,35 @@ def _claim_before_imports(release: Path) -> None:
     permit.check("claim")
 
 
+def _serve_database_worker() -> None:
+    from hub.db import BUSY_TIMEOUT_MS
+    from hub.db_worker import serve
+    from hub.task_id_open_guard import install_open_guard
+
+    try:
+        socket_path = Path(os.environ["HAIPLANE_TASK_ID_DB_SOCKET"])
+        database = Path(os.environ["HAIPLANE_HUB_DB"])
+        peer_uid = int(os.environ["HAIPLANE_TASK_ID_DB_PEER_UID"])
+        peer_gid = int(os.environ["HAIPLANE_TASK_ID_DB_PEER_GID"])
+    except (KeyError, ValueError) as exc:
+        raise LaunchRefused("database worker configuration is incomplete") from exc
+    if not (
+        socket_path.is_absolute()
+        and database.is_absolute()
+        and peer_uid >= 0
+        and peer_gid >= 0
+    ):
+        raise LaunchRefused("invalid database worker configuration")
+    install_open_guard()
+    serve(str(socket_path), database, BUSY_TIMEOUT_MS, peer_uid, peer_gid)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--dependencies", type=Path, required=True)
+    parser.add_argument("--database-worker", action="store_true")
     args = parser.parse_args()
     if not (sys.flags.isolated and sys.flags.no_site):
         raise LaunchRefused("use the guarded launcher with python -I -S")
@@ -172,22 +196,25 @@ def main() -> None:
     for relative, digest in files.items():
         _verify_source(args.release, args.release / relative, digest)
 
-    _claim_before_imports(args.release)
+    if args.database_worker:
+        _claim_before_imports(args.release)
+    elif not os.environ.get("HAIPLANE_TASK_ID_DB_SOCKET"):
+        raise LaunchRefused("guarded Hub requires the separate database worker")
     # App imports stay constrained to the manifest. The sealed dependencies
     # directory is added without executing sitecustomize or any .pth file.
     sys.path.append(str(args.dependencies))
     bind_hub_imports(args.release, files)
 
-    from hub.task_id_open_guard import install_open_guard
-
-    install_open_guard()
+    if args.database_worker:
+        _serve_database_worker()
+        return
 
     import uvicorn
 
     from hub.app import app
     from hub.config import HUB_HOST, HUB_PORT
 
-    # Admission and the measured imports belong to this exact kernel process.
+    # The measured web process can reach the database only through its worker.
     uvicorn.run(app, host=HUB_HOST, port=HUB_PORT, reload=False, workers=1)
 
 

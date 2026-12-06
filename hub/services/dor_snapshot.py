@@ -151,11 +151,10 @@ async def _reader(db: aiosqlite.Connection) -> AsyncIterator[aiosqlite.Connectio
     if not path:
         yield db
         return
-    conn = await aiosqlite.connect(
-        f"{Path(path).absolute().as_uri()}?mode=ro", uri=True
-    )
+    from hub.db_connection import open_read_connection
+
+    conn = await open_read_connection(Path(path))
     try:
-        conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA busy_timeout = 5000")
         await conn.execute("BEGIN")
         try:
