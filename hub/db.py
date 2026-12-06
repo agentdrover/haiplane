@@ -18,7 +18,12 @@ from hub.role_catalog import (
     SYSTEM_ROLES as SYSTEM_ROLES,
 )
 from hub.config import CHAT_PAIR_AGENT, HUB_DB_PATH
-from hub.db_connection import open_connection, uses_database_worker
+from hub.db_connection import (
+    open_connection,
+    require_hidden_database,
+    uses_database_worker,
+)
+from hub.db_wire import BUSY_TIMEOUT_MS as BUSY_TIMEOUT_MS
 
 # Список миграций и SQL-константы живут в hub/migrations (#1809). Имена
 # реэкспортируются: на них ссылаются сервисы и тесты (``from hub.db import …``),
@@ -33,13 +38,6 @@ from hub.migrations.sql_constants import (  # noqa: F401
 )
 
 log = logging.getLogger("hub.db")
-
-# Сколько писатель ждёт занятую базу, прежде чем сдаться (#1065). По умолчанию
-# SQLite не ждёт вовсе: конкурентная запись сразу возвращает "database is
-# locked". Пока соединение было одно на процесс, конкурировать было некому —
-# очередь держал asyncio.Lock в коде. С соединением на запрос очередь держит
-# сама база, и ей нужно сказать, что ожидание законно.
-BUSY_TIMEOUT_MS = 5000
 
 
 async def fetchall(
@@ -576,7 +574,9 @@ async def get_db() -> aiosqlite.Connection:
     полностью готовая база одним вызовом.
     """
     guarded = uses_database_worker()
-    if not guarded:
+    if guarded:
+        require_hidden_database(HUB_DB_PATH)
+    else:
         HUB_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = await connect()
     try:

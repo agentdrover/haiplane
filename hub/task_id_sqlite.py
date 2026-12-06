@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack
 import fcntl
 import os
@@ -9,6 +10,7 @@ import sqlite3
 import stat
 from pathlib import Path
 from threading import Lock
+from typing import TypeVar
 
 from hub.task_id_admission import (
     DatabaseIdentity,
@@ -94,6 +96,7 @@ _TEMP_ACTIONS = {
 }
 _PROTECTED_NAMES = {*GUARD_SCHEMA, "tasks"}
 _DATABASE_OPEN_LOCK = Lock()
+_Connection = TypeVar("_Connection", bound=sqlite3.Connection)
 
 
 def _verify_schema(db: sqlite3.Connection) -> None:
@@ -260,7 +263,10 @@ class AdmittedConnection(sqlite3.Connection):
             1,
             lambda generation: int(generation == writer_range.generation),
         )
-        self.set_authorizer(self.authorize)
+        super().set_authorizer(self.authorize)
+
+    def set_authorizer(self, _callback):
+        raise WriterAdmissionDenied("the admitted SQLite authorizer cannot be replaced")
 
     def authorize(self, action, first, second, database, source):
         try:
@@ -422,6 +428,32 @@ def _check_open_file(
         raise _AmbiguousSQLiteDescriptor("no approved SQLite descriptor was opened")
 
 
+def open_attested_database(
+    database: DatabaseIdentity, *, read_only: bool, connect: Callable[[], _Connection]
+) -> _Connection:
+    with _DATABASE_OPEN_LOCK:
+        for attempt in range(2):
+            if DatabaseIdentity.read(str(database.path)) != database:
+                raise WriterAdmissionDenied("database changed before opening")
+            before = _open_regular_files()
+            with guarded_native_open(database.path, read_only=read_only):
+                connection = connect()
+            try:
+                _check_open_file(database, before, _open_regular_files())
+                if DatabaseIdentity.read(str(database.path)) != database:
+                    raise WriterAdmissionDenied("database changed while opening")
+                return connection
+            except _AmbiguousSQLiteDescriptor:
+                connection.close()
+                if attempt:
+                    raise
+                # Retry once with a fresh FD snapshot. No SQL ran on this connection.
+            except BaseException:
+                connection.close()
+                raise
+    raise WriterAdmissionDenied("cannot attest the SQLite file descriptor")
+
+
 def admitted_factory(admission: WriterAdmission):
     def open_database(database, *args, **kwargs):
         if DatabaseIdentity.read(database) != admission.database or args:
@@ -430,26 +462,16 @@ def admitted_factory(admission: WriterAdmission):
         if "autocommit" in kwargs:
             raise WriterAdmissionDenied("custom SQLite autocommit is not authorized")
         writer_range = admission.check("open")
-        with _DATABASE_OPEN_LOCK:
-            for attempt in range(2):
-                before = _open_regular_files()
-                with guarded_native_open(admission.database.path):
-                    connection = AdmittedConnection(database, **kwargs)
-                try:
-                    _check_open_file(admission.database, before, _open_regular_files())
-                    if DatabaseIdentity.read(database) != admission.database:
-                        raise WriterAdmissionDenied("database changed while opening")
-                    connection.initialize_admission(admission, writer_range)
-                    return connection
-                except _AmbiguousSQLiteDescriptor:
-                    connection.close()
-                    if attempt:
-                        raise
-                    # Retry once with a fresh FD snapshot. No SQL ran on an
-                    # ambiguous connection and the same attestation still applies.
-                except BaseException:
-                    connection.close()
-                    raise
-        raise WriterAdmissionDenied("cannot attest the SQLite file descriptor")
+        connection = open_attested_database(
+            admission.database,
+            read_only=False,
+            connect=lambda: AdmittedConnection(database, **kwargs),
+        )
+        try:
+            connection.initialize_admission(admission, writer_range)
+        except BaseException:
+            connection.close()
+            raise
+        return connection
 
     return open_database

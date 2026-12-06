@@ -85,13 +85,13 @@ def writer(monkeypatch, tmp_path):
 
     path = tmp_path / "hub.db"
     guard_database(path)
-    monkeypatch.setenv(MODE, "production")
+    monkeypatch.setenv(MODE, "rehearsal")
     monkeypatch.setenv("HAIPLANE_TASK_ID_ADMISSION_RECEIPT", "c" * 64)
     monkeypatch.setenv("HAIPLANE_TASK_ID_ADMISSION_RELEASE", "d" * 64)
     state = {"revoked": False, "generation": 7, "operations": []}
 
     def request(endpoint, packet):
-        assert endpoint.name == "writer.sock"
+        assert endpoint.name == "writer-rehearsal.sock"
         assert packet["database"]["path"] == str(path)
         state["operations"].append(packet["operation"])
         return nullcontext(
@@ -235,7 +235,7 @@ async def test_bootstrap_retains_guard_through_real_hub_schema(monkeypatch, tmp_
         )
 
     monkeypatch.setattr(task_id_admission, "_controller_lease", request)
-    monkeypatch.setenv(MODE, "production")
+    monkeypatch.setenv(MODE, "rehearsal")
     monkeypatch.setenv("HAIPLANE_TASK_ID_ADMISSION_RECEIPT", "c" * 64)
     monkeypatch.setenv("HAIPLANE_TASK_ID_ADMISSION_RELEASE", "d" * 64)
     connection = await db.get_db()
@@ -335,7 +335,7 @@ async def test_guarded_runtime_uses_the_admitted_database(monkeypatch, tmp_path)
         )
 
     monkeypatch.setattr(task_id_admission, "_controller_lease", request)
-    monkeypatch.setenv(MODE, "production")
+    monkeypatch.setenv(MODE, "rehearsal")
     monkeypatch.setenv("HAIPLANE_TASK_ID_ADMISSION_RECEIPT", "c" * 64)
     monkeypatch.setenv("HAIPLANE_TASK_ID_ADMISSION_RELEASE", "d" * 64)
     async with app.router.lifespan_context(app):
@@ -452,7 +452,7 @@ def test_factory_checks_the_database_descriptor(writer, monkeypatch):
     ("field", "replacement"),
     [
         ("nonce", "0" * 32),
-        ("mode", "rehearsal"),
+        ("mode", "production"),
         ("pid", -1),
         ("receipt", "a" * 64),
         ("release", "a" * 64),
@@ -598,11 +598,11 @@ async def test_partial_configuration_cannot_open_an_ordinary_writer(
     path = tmp_path / "hub.db"
     monkeypatch.delenv(MODE, raising=False)
     monkeypatch.setenv("HAIPLANE_TASK_ID_ADMISSION_RECEIPT", "c" * 64)
-    with pytest.raises(RuntimeError, match="missing or unknown admission mode"):
+    with pytest.raises(RuntimeError, match="requires a database worker"):
         await db.connect(str(path))
     assert not path.exists()
     monkeypatch.setenv(MODE, "")
-    with pytest.raises(RuntimeError, match="missing or unknown admission mode"):
+    with pytest.raises(RuntimeError, match="unknown database admission mode"):
         await db.connect(str(path))
     assert not path.exists()
 
@@ -687,11 +687,14 @@ def test_launcher_claims_before_candidate_code_is_imported(monkeypatch, tmp_path
     (package / "__init__.py").write_bytes(
         b"raise AssertionError('candidate imported before claim')\n"
     )
+    (package / "task_id_admission.py").write_bytes(b"# fixture writer protocol\n")
     files = {
-        "hub/__init__.py": sha256((package / "__init__.py").read_bytes()).hexdigest()
+        f"hub/{path.name}": sha256(path.read_bytes()).hexdigest()
+        for path in package.iterdir()
     }
     monkeypatch.setattr(sys, "flags", SimpleNamespace(isolated=True, no_site=True))
     monkeypatch.setattr(launcher, "_sealed_directory", lambda path: None)
+    monkeypatch.setattr(launcher, "_sealed_dependencies", lambda path: None)
     monkeypatch.setattr(launcher, "_sealed_file", Path.read_bytes)
     monkeypatch.setattr(launcher, "_manifest", lambda _path, _digest: files)
     monkeypatch.setattr(
@@ -710,7 +713,8 @@ def test_launcher_claims_before_candidate_code_is_imported(monkeypatch, tmp_path
     )
     called = []
 
-    def refuse(path):
+    def refuse(path, protocol_digest):
+        assert protocol_digest == files["hub/task_id_admission.py"]
         called.append(path)
         raise launcher.LaunchRefused("controller denied claim")
 
@@ -760,7 +764,7 @@ def test_guarded_web_launcher_requires_remote_worker_without_claiming(
     monkeypatch.setattr(
         launcher,
         "_claim_before_imports",
-        lambda _path: pytest.fail("web claimed SQLite"),
+        lambda *_args: pytest.fail("web claimed SQLite"),
     )
     monkeypatch.setattr(launcher, "bind_hub_imports", lambda *_args: None)
 

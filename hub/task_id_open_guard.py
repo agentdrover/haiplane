@@ -62,7 +62,8 @@ def _in_memory(_data, action, _first, _second, _database, _source):
 
 
 class _OpenGuard:
-    def __init__(self) -> None:
+    def __init__(self, strict: bool) -> None:
+        self.strict = strict
         # Some Python builds export the built-in SQLite module's symbols
         # from the process rather than from a separately loaded module.
         library = ctypes.CDLL(getattr(_sqlite3, "__file__", None))
@@ -75,6 +76,9 @@ class _OpenGuard:
         self.authorizer = library.sqlite3_set_authorizer
         self.authorizer.argtypes = [ctypes.c_void_p, _Authorizer, ctypes.c_void_p]
         self.authorizer.restype = ctypes.c_int
+        self.limit = library.sqlite3_limit
+        self.limit.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self.limit.restype = ctypes.c_int
         register = library.sqlite3_auto_extension
         register.argtypes = [ctypes.c_void_p]
         register.restype = ctypes.c_int
@@ -85,17 +89,20 @@ class _OpenGuard:
     def check(self, connection, _error, _api) -> int:
         try:
             _LOCAL.callback_seen = True
-            writable = getattr(_LOCAL, "writable", None)
-            _LOCAL.writable = None
+            permit = getattr(_LOCAL, "open_permit", None)
+            _LOCAL.open_permit = None
             filename = self.filename(connection, _MAIN)
-            if filename == b"" and writable is None:
-                return self.authorizer(connection, _in_memory, None)
-            if filename and writable == filename:
-                # The guarded connection replaces this provisional authorizer
-                # after it has verified the file and installed its write guard.
+            # Keep attachment disabled at the SQLite connection limit as well as
+            # in the temporary and runtime SQL authorization callbacks.
+            self.limit(connection, sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+            readonly = self.readonly(connection, _MAIN) == 1
+            if filename and (filename, readonly) == permit:
                 return self.authorizer(connection, _read_only, None)
-            if filename and self.readonly(connection, _MAIN) == 1:
-                return self.authorizer(connection, _read_only, None)
+            if not self.strict:
+                if filename == b"" and permit is None:
+                    return self.authorizer(connection, _in_memory, None)
+                if filename and readonly and permit is None:
+                    return self.authorizer(connection, _read_only, None)
         except BaseException:
             # Never let an exception escape a ctypes callback into SQLite.
             return sqlite3.SQLITE_AUTH
@@ -106,15 +113,19 @@ _guard: _OpenGuard | None = None  # The registered native callback must stay ali
 _guard_ready = False
 
 
-def _check_open_policy() -> None:
-    _LOCAL.callback_seen = False
-    sqlite3.connect(":memory:").close()
-    if not _LOCAL.callback_seen:
-        raise WriterAdmissionDenied("SQLite did not invoke the open policy")
+def _check_open_policy(strict: bool) -> None:
     with tempfile.TemporaryDirectory(prefix="haiplane-sqlite-policy-") as directory:
+        path = Path(directory).resolve(strict=True) / "probe.db"
+        path.touch()
+        with guarded_native_open(path, read_only=True):
+            _LOCAL.callback_seen = False
+            sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True).close()
+        if not _LOCAL.callback_seen:
+            raise WriterAdmissionDenied("SQLite did not invoke the open policy")
         _LOCAL.callback_seen = False
+        candidate = ":memory:" if strict else str(path)
         try:
-            sqlite3.connect(Path(directory) / "probe.db").close()
+            sqlite3.connect(candidate).close()
         except sqlite3.DatabaseError:
             if _LOCAL.callback_seen:
                 return
@@ -122,16 +133,16 @@ def _check_open_policy() -> None:
     raise WriterAdmissionDenied("SQLite open policy admitted an unguarded file")
 
 
-def install_open_guard() -> None:
+def install_open_guard(*, strict: bool = False) -> None:
     global _guard, _guard_ready
     with _INSTALL_LOCK:
         if _guard is not None:
-            if not _guard_ready:
+            if not _guard_ready or _guard.strict != strict:
                 raise WriterAdmissionDenied("SQLite open policy did not initialize")
             return
         try:
-            _guard = _OpenGuard()
-            _check_open_policy()
+            _guard = _OpenGuard(strict)
+            _check_open_policy(strict)
         except (AttributeError, OSError, sqlite3.Error) as exc:
             raise WriterAdmissionDenied(
                 "could not initialize the SQLite open policy"
@@ -140,12 +151,12 @@ def install_open_guard() -> None:
 
 
 @contextmanager
-def guarded_native_open(path: Path):
+def guarded_native_open(path: Path, *, read_only: bool = False):
     """Permit one native open on a thread after the broker's open check."""
-    if getattr(_LOCAL, "writable", None) is not None:
-        raise WriterAdmissionDenied("nested SQLite writer open")
-    _LOCAL.writable = os.fsencode(path)
+    if getattr(_LOCAL, "open_permit", None) is not None:
+        raise WriterAdmissionDenied("nested SQLite open")
+    _LOCAL.open_permit = (os.fsencode(path), read_only)
     try:
         yield
     finally:
-        _LOCAL.writable = None
+        _LOCAL.open_permit = None

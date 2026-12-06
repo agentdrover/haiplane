@@ -85,7 +85,7 @@ def test_native_policy_requires_admission_for_persistent_writers(tmp_path, with_
 
                 async def write_through_hub():
                     os.environ.update({
-                        "HAIPLANE_TASK_ID_ADMISSION_MODE": "production",
+                        "HAIPLANE_TASK_ID_ADMISSION_MODE": "rehearsal",
                         "HAIPLANE_TASK_ID_ADMISSION_RECEIPT": "a" * 64,
                         "HAIPLANE_TASK_ID_ADMISSION_RELEASE": "b" * 64,
                     })

@@ -42,6 +42,20 @@ def _sealed_file(path: Path) -> bytes:
         return stream.read()
 
 
+def _sealed_dependencies(directory: Path) -> None:
+    _sealed_directory(directory)
+    pending = [directory]
+    while pending:
+        for path in pending.pop().iterdir():
+            meta = path.lstat()
+            if meta.st_uid != 0 or meta.st_mode & 0o022:
+                raise LaunchRefused(f"unsealed dependency entry: {path.name}")
+            if stat.S_ISDIR(meta.st_mode):
+                pending.append(path)
+            elif not stat.S_ISREG(meta.st_mode):
+                raise LaunchRefused(f"unexpected dependency entry: {path.name}")
+
+
 def _manifest(path: Path, expected: str) -> dict[str, str]:
     _sealed_directory(path.parent)
     content = _sealed_file(path)
@@ -132,7 +146,7 @@ def bind_hub_imports(root: Path, files: dict[str, str]) -> None:
     sys.meta_path.insert(0, ApprovedHubFinder(root, files))
 
 
-def _trusted_admission(release: Path):
+def _trusted_admission(release: Path, protocol_digest: str):
     # The installer owns this copy alongside the launcher, outside the
     # candidate release. Importing any code from candidate hub/ before claim
     # would let a rejected release run its package initializers.
@@ -141,26 +155,33 @@ def _trusted_admission(release: Path):
         raise LaunchRefused("install the launcher outside the candidate release")
     _sealed_directory(directory)
     source = directory / "writer-admission-protocol.py"
+    code = _sealed_file(source)
+    if hashlib.sha256(code).hexdigest() != protocol_digest:
+        raise LaunchRefused(
+            "the installed writer protocol differs from the measured release"
+        )
     protocol = ModuleType("_haiplane_bootstrap_admission")
     sys.modules[protocol.__name__] = protocol
-    exec(compile(_sealed_file(source), str(source), "exec"), protocol.__dict__)
+    exec(compile(code, str(source), "exec"), protocol.__dict__)
     return protocol
 
 
-def _claim_before_imports(release: Path) -> None:
+def _claim_before_imports(release: Path, protocol_digest: str) -> None:
     target = os.environ.get("HAIPLANE_HUB_DB")
     if not target:
         raise LaunchRefused("guarded entrypoint requires an explicit database")
-    permit = _trusted_admission(release).from_environment(target)
+    permit = _trusted_admission(release, protocol_digest).from_environment(target)
     if permit is None:
         raise LaunchRefused("guarded entrypoint requires writer admission")
     permit.check("claim")
 
 
 def _serve_database_worker() -> None:
-    from hub.db import BUSY_TIMEOUT_MS
-    from hub.db_worker import serve
     from hub.task_id_open_guard import install_open_guard
+
+    install_open_guard(strict=True)
+    from hub.db_wire import BUSY_TIMEOUT_MS
+    from hub.db_worker import serve
 
     try:
         socket_path = Path(os.environ["HAIPLANE_TASK_ID_DB_SOCKET"])
@@ -176,7 +197,6 @@ def _serve_database_worker() -> None:
         and peer_gid >= 0
     ):
         raise LaunchRefused("invalid database worker configuration")
-    install_open_guard()
     serve(str(socket_path), database, BUSY_TIMEOUT_MS, peer_uid, peer_gid)
 
 
@@ -190,14 +210,17 @@ def main() -> None:
     if not (sys.flags.isolated and sys.flags.no_site):
         raise LaunchRefused("use the guarded launcher with python -I -S")
     _sealed_directory(args.release)
-    _sealed_directory(args.dependencies)
+    _sealed_dependencies(args.dependencies)
     expected = os.environ.get("HAIPLANE_TASK_ID_ADMISSION_RELEASE", "")
     files = _manifest(args.manifest, expected)
     for relative, digest in files.items():
         _verify_source(args.release, args.release / relative, digest)
 
     if args.database_worker:
-        _claim_before_imports(args.release)
+        protocol_digest = files.get("hub/task_id_admission.py")
+        if protocol_digest is None:
+            raise LaunchRefused("the measured release lacks its writer protocol")
+        _claim_before_imports(args.release, protocol_digest)
     elif not os.environ.get("HAIPLANE_TASK_ID_DB_SOCKET"):
         raise LaunchRefused("guarded Hub requires the separate database worker")
     # App imports stay constrained to the manifest. The sealed dependencies

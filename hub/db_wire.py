@@ -11,6 +11,8 @@ from typing import Any
 
 
 VERSION = 1
+# Wait for a concurrent SQLite transaction before returning database-is-locked.
+BUSY_TIMEOUT_MS = 5000
 WRITE_CAPABLE_REQUESTS = frozenset({"execute", "executemany", "commit"})
 MAX_FRAME = 16 * 1024 * 1024
 HEADER = struct.Struct("!I")

@@ -31,7 +31,12 @@ loses a commit reply, it reports an unknown outcome and leaves reconciliation
 to the existing operation. Validate the existing result before retrying.
 Fetch responses bound both row count and encoded size. The worker checks
 that the admitted database is in WAL mode before it signals readiness.
-The guarded launcher requires a worker socket, including after a worker outage.
+The production web entrypoints require a worker socket, including after a
+worker outage. Startup also refuses a visible database file or sidecar. The
+worker installs its strict native connection policy before importing the
+database server. This policy allows only the intended read or write open on
+the authorized thread and disables database attachments through SQLite's
+connection limit as well as the runtime SQL policy.
 
 Deployment must restrict the database directory, worker procfs entries,
 snapshots, and the private worker socket. A systemd socket with mode 0660

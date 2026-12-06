@@ -30,13 +30,14 @@ def _worker(tmp_path, monkeypatch):
     monkeypatch.setattr(
         db_worker,
         "database",
-        lambda path, timeout, read_only: (
-            real_database(path, timeout, True)
+        lambda identity, timeout, read_only: (
+            real_database(identity, timeout, True)
             if read_only
-            else sqlite3.connect(path, isolation_level="IMMEDIATE")
+            else sqlite3.connect(identity.path, isolation_level="IMMEDIATE")
         ),
     )
-    with db_worker.Worker(address, db_path, 200, os.getuid(), os.getgid()) as worker:
+    identity = db_worker.DatabaseIdentity.read(str(db_path.resolve()))
+    with db_worker.Worker(address, identity, 200, os.getuid(), os.getgid()) as worker:
         thread = threading.Thread(target=worker.serve_forever, daemon=True)
         thread.start()
         try:

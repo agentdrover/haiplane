@@ -13,8 +13,12 @@ from collections.abc import Iterable
 from typing import Any
 
 from hub import db_wire
-from hub.task_id_admission import WriterAdmissionDenied, from_environment
-from hub.task_id_sqlite import admitted_factory
+from hub.task_id_admission import (
+    DatabaseIdentity,
+    WriterAdmissionDenied,
+    from_environment,
+)
+from hub.task_id_sqlite import admitted_factory, open_attested_database
 
 
 _MAX_FETCH = 64
@@ -181,17 +185,31 @@ class Session:
         self.prefetched.pop(token, None)
 
 
-def database(path: Path, busy_timeout_ms: int, read_only: bool) -> sqlite3.Connection:
-    if read_only:
-        connection = sqlite3.connect(
-            f"{path.as_uri()}?mode=ro", uri=True, timeout=busy_timeout_ms / 1000
-        )
+def _read_database(identity: DatabaseIdentity, timeout: float) -> sqlite3.Connection:
+    address = f"{identity.path.as_uri()}?mode=ro"
+    connection = open_attested_database(
+        identity,
+        read_only=True,
+        connect=lambda: sqlite3.connect(address, uri=True, timeout=timeout),
+    )
+    try:
         connection.set_authorizer(_read_only)
         connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, db_wire.MAX_FRAME)
-        return connection
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def database(
+    identity: DatabaseIdentity, busy_timeout_ms: int, read_only: bool
+) -> sqlite3.Connection:
+    if read_only:
+        return _read_database(identity, busy_timeout_ms / 1000)
+    path = identity.path
     admission = from_environment(str(path))
-    if admission is None:
+    if admission is None or admission.database != identity:
         raise WriterAdmissionDenied("database worker requires writer admission")
     connection = sqlite3.connect(
         path,
@@ -218,12 +236,12 @@ class Worker(socketserver.ThreadingUnixStreamServer):
     def __init__(
         self,
         socket_path: str,
-        db_path: Path,
+        identity: DatabaseIdentity,
         busy_timeout_ms: int,
         peer_uid: int,
         peer_gid: int,
     ) -> None:
-        self.db_path = db_path.resolve(strict=True)
+        self.identity = identity
         self.busy_timeout_ms = busy_timeout_ms
         self.peer = (peer_uid, peer_gid)
         self.slots = BoundedSemaphore(128)
@@ -231,7 +249,7 @@ class Worker(socketserver.ThreadingUnixStreamServer):
         super().__init__(socket_path, Handler)
 
     def open(self, read_only: bool) -> sqlite3.Connection:
-        return database(self.db_path, self.busy_timeout_ms, read_only)
+        return database(self.identity, self.busy_timeout_ms, read_only)
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -353,14 +371,15 @@ def serve(
         raise WriterAdmissionDenied(
             "database worker requires a distinct root socket relay"
         )
-    with closing(database(db_path, busy_timeout_ms, read_only=False)) as connection:
+    identity = DatabaseIdentity.read(str(db_path))
+    with closing(database(identity, busy_timeout_ms, read_only=False)) as connection:
         journal_mode = connection.execute("PRAGMA journal_mode").fetchone()
         if journal_mode != ("wal",):
             raise WriterAdmissionDenied("database worker requires WAL mode")
         # Verify both write and commit admission without changing data.
         connection.execute("BEGIN IMMEDIATE").close()
         connection.commit()
-    with Worker(socket_path, db_path, busy_timeout_ms, peer_uid, peer_gid) as worker:
+    with Worker(socket_path, identity, busy_timeout_ms, peer_uid, peer_gid) as worker:
         os.chmod(socket_path, 0o600)
         notify = os.environ.get("NOTIFY_SOCKET")
         if notify:

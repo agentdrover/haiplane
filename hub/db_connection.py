@@ -10,16 +10,43 @@ import aiosqlite
 
 from hub.task_id_admission import WriterAdmissionDenied, from_environment
 
+ADMISSION_MODE = "HAIPLANE_TASK_ID_ADMISSION_MODE"
+DB_SOCKET = "HAIPLANE_TASK_ID_DB_SOCKET"
+
 
 def uses_database_worker() -> bool:
-    return bool(os.environ.get("HAIPLANE_TASK_ID_DB_SOCKET"))
+    configured = bool(os.environ.get(DB_SOCKET))
+    mode = os.environ.get(ADMISSION_MODE)
+    if mode not in (None, "off", "rehearsal", "production"):
+        raise WriterAdmissionDenied("unknown database admission mode")
+    guarded = bool(
+        os.environ.get("HAIPLANE_TASK_ID_ADMISSION_RELEASE")
+        or os.environ.get("HAIPLANE_TASK_ID_ADMISSION_RECEIPT")
+    )
+    if not configured and (mode == "production" or (mode != "rehearsal" and guarded)):
+        raise WriterAdmissionDenied(
+            "production writer admission requires a database worker"
+        )
+    return configured
+
+
+def require_hidden_database(path: Path) -> None:
+    """The web service requires an OS namespace that hides the protected files."""
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            path.with_name(path.name + suffix).lstat()
+        except (FileNotFoundError, PermissionError):
+            continue
+        raise WriterAdmissionDenied(
+            "private SQLite files are visible to the web service"
+        )
 
 
 async def _open_worker(target: str, *, read_only: bool) -> aiosqlite.Connection:
     from hub.db_remote import RemoteConnection
 
     try:
-        socket_path = Path(os.environ["HAIPLANE_TASK_ID_DB_SOCKET"])
+        socket_path = Path(os.environ[DB_SOCKET])
         database_path = Path(os.environ["HAIPLANE_HUB_DB"])
         worker_uid = int(os.environ["HAIPLANE_TASK_ID_DB_WORKER_UID"])
     except (KeyError, ValueError) as exc:
