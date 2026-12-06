@@ -69,6 +69,15 @@ TRANSCRIPTS_DIR = Path(
 HUB_DB_PATH = Path(
     env_get("HUB_DB", str(HOME / ".local" / "state" / "haiplane-hub" / "hub.db"))
 )
+
+
+def web_state_directory(database: Path) -> Path:
+    """Locate durable web state even when SQLite is visible only to its worker."""
+    if env_get("TASK_ID_DB_SOCKET"):
+        return HOME / ".local" / "state" / "haiplane-hub"
+    return database.parent
+
+
 HUB_HOST = env_get("HUB_HOST", "127.0.0.1")
 HUB_PORT = int(env_get("HUB_PORT", "8080"))
 
