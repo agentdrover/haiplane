@@ -18,6 +18,12 @@ from hub.role_catalog import (
     SYSTEM_ROLES as SYSTEM_ROLES,
 )
 from hub.config import CHAT_PAIR_AGENT, HUB_DB_PATH
+from hub.db_connection import (
+    open_connection,
+    require_hidden_database,
+    uses_database_worker,
+)
+from hub.db_wire import BUSY_TIMEOUT_MS as BUSY_TIMEOUT_MS
 
 # Список миграций и SQL-константы живут в hub/migrations (#1809). Имена
 # реэкспортируются: на них ссылаются сервисы и тесты (``from hub.db import …``),
@@ -32,13 +38,6 @@ from hub.migrations.sql_constants import (  # noqa: F401
 )
 
 log = logging.getLogger("hub.db")
-
-# Сколько писатель ждёт занятую базу, прежде чем сдаться (#1065). По умолчанию
-# SQLite не ждёт вовсе: конкурентная запись сразу возвращает "database is
-# locked". Пока соединение было одно на процесс, конкурировать было некому —
-# очередь держал asyncio.Lock в коде. С соединением на запрос очередь держит
-# сама база, и ей нужно сказать, что ожидание законно.
-BUSY_TIMEOUT_MS = 5000
 
 
 async def fetchall(
@@ -493,14 +492,7 @@ async def connect(dsn: str | None = None) -> aiosqlite.Connection:
     #
     # Чтения не затронуты: неявную транзакцию драйвер открывает только перед
     # изменяющим запросом, SELECT её не начинает.
-    db = await aiosqlite.connect(
-        dsn or str(HUB_DB_PATH), uri=True, isolation_level="IMMEDIATE"
-    )
-    db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA foreign_keys = ON")
-    await db.execute("PRAGMA journal_mode = WAL")
-    await db.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-    return db
+    return await open_connection(dsn or str(HUB_DB_PATH), BUSY_TIMEOUT_MS)
 
 
 @asynccontextmanager
@@ -581,9 +573,26 @@ async def get_db() -> aiosqlite.Connection:
     Остаётся точкой входа для старта приложения и для тех, кому нужна
     полностью готовая база одним вызовом.
     """
-    HUB_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    guarded = uses_database_worker()
+    if guarded:
+        require_hidden_database(HUB_DB_PATH)
+    else:
+        HUB_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = await connect()
-    await bootstrap(db)
+    try:
+        if guarded:
+            applied = {
+                row[0] for row in await fetchall(db, "SELECT name FROM _migrations")
+            }
+            if any(name not in applied for name, _ in _MIGRATIONS):
+                raise RuntimeError(
+                    "database worker requires the migrated release schema"
+                )
+        else:
+            await bootstrap(db)
+    except BaseException:
+        await db.close()
+        raise
     return db
 
 

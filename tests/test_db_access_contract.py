@@ -29,22 +29,24 @@ FORBIDDEN = "execute_fetchall"
 
 
 def _direct_calls(path: Path) -> list[str]:
-    """Строки файла с прямым вызовом ``execute_fetchall`` — только код.
+    """Найти обращения к методу, включая получение ссылки на него.
 
-    Разбор идёт токенами, а не подстрокой: комментарий и докстринг приезжают
-    как COMMENT и STRING и до сравнения не доходят. Иначе страж поймал бы
-    собственное описание и объяснение в ``hub/db.py`` — и был бы удалён
-    первым же, кто на него наступит без вины.
+    Объявления методов для совместимых адаптеров соединения допустимы.
+    Вызовы и получение метода проходят через обёртку в hub/db.py.
     """
     source = path.read_text(encoding="utf-8")
-    offenders: list[str] = []
     lines = source.splitlines()
-    for token in tokenize.generate_tokens(io.StringIO(source).readline):
-        if token.type == tokenize.NAME and token.string == FORBIDDEN:
-            number = token.start[0]
-            text = lines[number - 1].strip() if number <= len(lines) else ""
-            offenders.append(f"{path.relative_to(REPO_ROOT)}:{number}: {text}")
-    return offenders
+    numbers = sorted(
+        {
+            node.lineno
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Attribute) and node.attr == FORBIDDEN
+        }
+    )
+    return [
+        f"{path.relative_to(REPO_ROOT)}:{number}: {lines[number - 1].strip()}"
+        for number in numbers
+    ]
 
 
 def _hub_modules() -> list[Path]:
