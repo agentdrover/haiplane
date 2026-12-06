@@ -258,14 +258,12 @@ class Handler(socketserver.StreamRequestHandler):
 def serve(
     socket_path: str, db_path: Path, busy_timeout_ms: int, peer_uid: int, peer_gid: int
 ) -> None:
-    if peer_uid == os.geteuid():
-        raise WriterAdmissionDenied("database worker needs a distinct peer user")
+    if (peer_uid, peer_gid) != (0, 0) or os.geteuid() == 0:
+        raise WriterAdmissionDenied(
+            "database worker requires a distinct root socket relay"
+        )
     with Worker(socket_path, db_path, busy_timeout_ms, peer_uid, peer_gid) as worker:
-        if peer_uid == 0:
-            os.chmod(socket_path, 0o600)
-        else:
-            os.chown(socket_path, -1, peer_gid)
-            os.chmod(socket_path, 0o660)
+        os.chmod(socket_path, 0o600)
         notify = os.environ.get("NOTIFY_SOCKET")
         if notify:
             address = "\0" + notify[1:] if notify.startswith("@") else notify
