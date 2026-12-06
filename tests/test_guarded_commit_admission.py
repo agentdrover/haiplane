@@ -12,7 +12,7 @@ import socket
 import subprocess
 import sys
 import textwrap
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 
@@ -206,7 +206,45 @@ def test_installation_verifier_pins_both_git_trees_and_protocol(tmp_path):
         )
         with pytest.raises(ValueError, match="manifest differs"):
             verify_pair(*pair)
-    protocol.write_text("WRITER_PROTOCOL_VERSION = 1\n")
+    replaced_protocol = b"WRITER_PROTOCOL_VERSION = 1\n"
+    protocol.write_bytes(replaced_protocol)
+    with pytest.raises(ValueError, match="protocol differs"):
+        verify_pair(*pair)
+
+    replacement_repo = tmp_path / "replacement-src"
+    replacement_sha = committed_tree(
+        replacement_repo,
+        {
+            "deploy/writer-admission-v2.json": contract,
+            "hub/task_id_admission.py": replaced_protocol,
+            "skills/fixture.md": b"isolated skill fixture",
+        },
+    )
+    git = ["git", "-C", str(hub_repo)]
+    subprocess.run(
+        [*git, "fetch", str(replacement_repo), replacement_sha],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([*git, "replace", hub_sha, replacement_sha], check=True)
+
+    protocol.write_bytes(current)
+    manifest.write_text(json.dumps({"version": 1, "files": files}))
+    receipt.write_text(json.dumps(fields))
+    verify_pair(*pair)
+
+    protocol.write_bytes(replaced_protocol)
+    files["hub/task_id_admission.py"] = sha256(replaced_protocol).hexdigest()
+    manifest.write_text(json.dumps({"version": 1, "files": files}))
+    receipt.write_text(
+        json.dumps(
+            {
+                **fields,
+                "protocol_sha256": sha256(replaced_protocol).hexdigest(),
+                "manifest_sha256": sha256(manifest.read_bytes()).hexdigest(),
+            }
+        )
+    )
     with pytest.raises(ValueError, match="protocol differs"):
         verify_pair(*pair)
 
@@ -259,6 +297,8 @@ def test_broker_reply_clock_and_nonblocking_socket(tmp_path, monkeypatch, channe
         monkeypatch.setattr(admission, "_assert_controller_socket", lambda _path: None)
         monkeypatch.setattr(admission, "_assert_controller_peer", lambda _peer: None)
 
+    revoked = Event()
+
     def serve():
         peer, _address = listener.accept()
         with peer, peer.makefile("rb") as stream:
@@ -278,6 +318,7 @@ def test_broker_reply_clock_and_nonblocking_socket(tmp_path, monkeypatch, channe
             peer.sendall(json.dumps(reply).encode() + b"\n")
             if channel == "revoked":
                 peer.shutdown(socket.SHUT_WR)
+                revoked.set()
             stream.read()
 
     with socket.socket(socket.AF_UNIX) as listener:
@@ -296,6 +337,8 @@ def test_broker_reply_clock_and_nonblocking_socket(tmp_path, monkeypatch, channe
                         pytest.fail("the delayed broker response created a permit")
             else:
                 with writer.permit("commit"):
+                    if channel == "revoked":
+                        assert revoked.wait(4)
                     assert admission.commit_permit_is_current() is (channel == "open")
         finally:
             broker.join(5)

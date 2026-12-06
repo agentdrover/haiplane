@@ -13,7 +13,9 @@ import tarfile
 
 def git_bytes(repo: Path, *args: str) -> bytes:
     return subprocess.check_output(
-        ["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL, timeout=15
+        ["git", "--no-replace-objects", "-C", str(repo), *args],
+        stderr=subprocess.DEVNULL,
+        timeout=15,
     )
 
 
