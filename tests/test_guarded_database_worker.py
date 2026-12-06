@@ -241,13 +241,16 @@ def test_guarded_web_state_stays_outside_sqlite_directory(tmp_path, monkeypatch)
     home = tmp_path / "web"
     monkeypatch.setattr(config, "HUB_DB_PATH", path)
     monkeypatch.setattr(config, "HOME", home)
-    monkeypatch.setenv("HAIPLANE_TASK_ID_DB_SOCKET", str(tmp_path / "database.sock"))
+    socket_path = tmp_path / "database.sock"
+    monkeypatch.setenv("HAIPLANE_TASK_ID_DB_SOCKET", str(socket_path))
     runtime = home / ".local" / "state" / "haiplane-hub"
     assert csrf._secret_path() == runtime / "csrf_secret"
     try:
         assert rework_launch.claim_process(path)
         assert rework_launch.owns_db()
-        assert (runtime / "hub.db.owner.lock").is_file()
+        assert socket_path.with_suffix(".sock.owner.lock").is_file()
+        monkeypatch.setattr(config, "HOME", tmp_path / "second-web")
+        assert rework_launch.owns_db()
         assert not path.parent.exists()
     finally:
         rework_launch.release_process(path)

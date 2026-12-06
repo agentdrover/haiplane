@@ -3,9 +3,11 @@
 The guarded production launcher has two processes. The database worker owns
 the SQLite file, its WAL and SHM, and the admitted SQLite connections. The
 web process runs as a different uid and reaches the database over a Unix
-socket. Its CSRF fallback file and rework ownership lock are under
+socket. Its CSRF fallback file is under
 `HAIPLANE_HUB_HOME/.local/state/haiplane-hub`. Preserve the existing
-CSRF key at that location when the deployment uses a file-based key. Its mount namespace lacks the database directory and the worker's
+CSRF key at that location when the deployment uses a file-based key.
+The rework ownership lock is the shared file beside the guarded relay
+socket and survives web process restarts. Its mount namespace lacks the database directory and the worker's
 file descriptors. The ordinary Hub entrypoint continues to use local
 aiosqlite.
 

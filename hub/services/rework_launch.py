@@ -90,8 +90,10 @@ def _key(db_path: Any) -> str:
     """Один файл базы - один ключ, как бы к нему ни обратились (симлинк)."""
     from hub import config
 
-    database = Path(os.path.realpath(str(db_path)))
-    return str(config.web_state_directory(database) / database.name)
+    # All guarded web processes share the root-managed lock beside the
+    # same relay socket, even when their private web homes differ.
+    socket_path = config.env_get("TASK_ID_DB_SOCKET")
+    return os.path.realpath(socket_path or str(db_path))
 
 
 def boot_id() -> str:
