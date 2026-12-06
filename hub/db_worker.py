@@ -8,8 +8,8 @@ from pathlib import Path
 import socket
 import socketserver
 import sqlite3
-import struct
 from threading import BoundedSemaphore
+from collections.abc import Iterable
 from typing import Any
 
 from hub import db_wire
@@ -17,7 +17,6 @@ from hub.task_id_admission import WriterAdmissionDenied, from_environment
 from hub.task_id_sqlite import admitted_factory
 
 
-_PEER = struct.Struct("3i")
 _MAX_FETCH = 64
 _MAX_CURSORS = 128
 _REQUEST_FIELDS = {
@@ -55,6 +54,7 @@ def _read_only(action, first, second, _database, _source):
 
 
 def _parameters(row: Any) -> Any:
+    values: Iterable[Any]
     if isinstance(row, dict):
         values = row.values()
     elif isinstance(row, list):
@@ -205,9 +205,10 @@ class Handler(socketserver.StreamRequestHandler):
         )
 
     def handle(self) -> None:
-        pid, uid, gid = _PEER.unpack(
-            self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _PEER.size)
-        )
+        try:
+            pid, uid, gid = db_wire.peer_credentials(self.request)
+        except OSError:
+            return
         if (
             pid <= 1
             or (uid, gid) != self.server.peer

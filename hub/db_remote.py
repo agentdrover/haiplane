@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Coroutine, Iterator, Sequence
-import socket
 import sqlite3
-import struct
 from typing import Any
 
 from hub import db_wire
@@ -129,9 +127,12 @@ class RemoteConnection:
             raise WriterAdmissionDenied("database worker unavailable") from exc
         db = cls(reader, writer)
         try:
-            peer = writer.get_extra_info("socket")
-            credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-            _, uid, _ = struct.unpack("3i", credentials)
+            try:
+                _, uid, _ = db_wire.peer_credentials(writer.get_extra_info("socket"))
+            except OSError as exc:
+                raise WriterAdmissionDenied(
+                    "untrusted database worker process"
+                ) from exc
             if uid != worker_uid:
                 raise WriterAdmissionDenied("untrusted database worker process")
             await db.request("open", version=db_wire.VERSION, read_only=read_only)

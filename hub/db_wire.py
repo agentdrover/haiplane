@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import socket
 import struct
 from typing import Any
 
@@ -12,10 +13,19 @@ from typing import Any
 VERSION = 1
 MAX_FRAME = 16 * 1024 * 1024
 HEADER = struct.Struct("!I")
+_PEER = struct.Struct("3i")
 
 
 class ProtocolError(ValueError):
     """The peer did not send a valid frame."""
+
+
+def peer_credentials(peer: Any) -> tuple[int, int, int]:
+    option = getattr(socket, "SO_PEERCRED", None)
+    if option is None or peer is None:
+        raise OSError("database socket peer credentials unavailable")
+    pid, uid, gid = _PEER.unpack(peer.getsockopt(socket.SOL_SOCKET, option, _PEER.size))
+    return pid, uid, gid
 
 
 def _encode(value: object) -> dict[str, str]:
