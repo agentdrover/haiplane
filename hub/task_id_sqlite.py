@@ -23,31 +23,31 @@ _UPDATE = "haiplane_task_id_update"
 _DELETE = "haiplane_task_id_delete"
 
 GUARD_SCHEMA = {
-    _RANGE: f"""CREATE TABLE {_RANGE} (
+    _RANGE: """CREATE TABLE haiplane_task_id_range (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
     generation INTEGER NOT NULL,
     first_id INTEGER NOT NULL,
     upper_id INTEGER NOT NULL,
     last_id INTEGER NOT NULL CHECK (last_id BETWEEN first_id-1 AND upper_id)
 )""",
-    _INSERT: f"""CREATE TRIGGER {_INSERT} AFTER INSERT ON tasks
+    _INSERT: """CREATE TRIGGER haiplane_task_id_insert AFTER INSERT ON tasks
 BEGIN
     SELECT RAISE(ABORT, 'task_id_admission_denied')
-    WHERE NOT EXISTS (SELECT 1 FROM {_RANGE} WHERE singleton=1
+    WHERE NOT EXISTS (SELECT 1 FROM haiplane_task_id_range WHERE singleton=1
         AND haiplane_writer_admitted(generation)=1 AND NEW.id BETWEEN first_id AND upper_id
         AND NEW.id>last_id);
-    UPDATE {_RANGE} SET last_id=NEW.id WHERE singleton=1;
+    UPDATE haiplane_task_id_range SET last_id=NEW.id WHERE singleton=1;
 END""",
-    _UPDATE: f"""CREATE TRIGGER {_UPDATE} BEFORE UPDATE ON tasks
+    _UPDATE: """CREATE TRIGGER haiplane_task_id_update BEFORE UPDATE ON tasks
 BEGIN
     SELECT RAISE(ABORT, 'task_id_admission_denied')
-    WHERE NEW.id!=OLD.id OR NOT EXISTS (SELECT 1 FROM {_RANGE} WHERE singleton=1
+    WHERE NEW.id!=OLD.id OR NOT EXISTS (SELECT 1 FROM haiplane_task_id_range WHERE singleton=1
         AND haiplane_writer_admitted(generation)=1);
 END""",
-    _DELETE: f"""CREATE TRIGGER {_DELETE} BEFORE DELETE ON tasks
+    _DELETE: """CREATE TRIGGER haiplane_task_id_delete BEFORE DELETE ON tasks
 BEGIN
     SELECT RAISE(ABORT, 'task_id_admission_denied')
-    WHERE NOT EXISTS (SELECT 1 FROM {_RANGE} WHERE singleton=1
+    WHERE NOT EXISTS (SELECT 1 FROM haiplane_task_id_range WHERE singleton=1
         AND haiplane_writer_admitted(generation)=1);
 END""",
 }
@@ -91,10 +91,9 @@ _DATABASE_OPEN_LOCK = Lock()
 
 
 def _verify_schema(db: sqlite3.Connection) -> None:
-    placeholders = ",".join("?" for _ in GUARD_SCHEMA)
     definitions = dict(
         db.execute(
-            f"SELECT name,sql FROM main.sqlite_schema WHERE name IN ({placeholders})",
+            "SELECT name,sql FROM main.sqlite_schema WHERE name IN (?,?,?,?)",
             tuple(GUARD_SCHEMA),
         )
     )
@@ -112,7 +111,7 @@ def _local_floor(db: sqlite3.Connection) -> int:
 def verify_guard(db: sqlite3.Connection, writer_range: WriterRange) -> None:
     _verify_schema(db)
     rows = db.execute(
-        f"SELECT generation,first_id,upper_id,last_id FROM main.{_RANGE}"
+        "SELECT generation,first_id,upper_id,last_id FROM main.haiplane_task_id_range"
     ).fetchall()
     if len(rows) != 1 or tuple(rows[0][:3]) != (
         writer_range.generation,
@@ -143,7 +142,7 @@ def install_guard(db: sqlite3.Connection, writer_range: WriterRange) -> None:
             db.execute(definition)
     floor = writer_range.first - 1
     db.execute(
-        f"INSERT OR REPLACE INTO {_RANGE} VALUES (1, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO haiplane_task_id_range VALUES (1, ?, ?, ?, ?)",
         (writer_range.generation, writer_range.first, writer_range.upper, floor),
     )
     if not db.execute(
@@ -343,10 +342,13 @@ def _open_regular_files() -> dict[int, tuple[int, int, str]]:
             if stat.S_ISREG(metadata.st_mode):
                 if base == proc:
                     name = os.readlink(entry)
-                else:
-                    assert getpath is not None
+                elif getpath is not None:
                     raw = fcntl.fcntl(fd, getpath, bytes(1024))
                     name = os.fsdecode(raw.partition(b"\0")[0])
+                else:
+                    raise WriterAdmissionDenied(
+                        "cannot attest the SQLite file descriptor"
+                    )
                 observed[fd] = (metadata.st_dev, metadata.st_ino, name)
         except OSError:
             # Unrelated threads may close their own descriptors while this
