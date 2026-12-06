@@ -10,6 +10,32 @@ from hub import db
 MODE = "HAIPLANE_TASK_ID_ADMISSION_MODE"
 
 
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (TimeoutError, "controller timed out"),
+        (ConnectionRefusedError, "controller unavailable"),
+    ],
+)
+def test_controller_lease_reports_timeout_separately(
+    monkeypatch, tmp_path, failure, message
+):
+    from hub import task_id_admission
+
+    def connect(_socket, _endpoint):
+        raise failure
+
+    monkeypatch.setattr(task_id_admission.socket.socket, "connect", connect)
+    monkeypatch.setattr(
+        task_id_admission, "_assert_controller_socket", lambda _path: None
+    )
+    with pytest.raises(task_id_admission.WriterAdmissionDenied, match=message):
+        with task_id_admission._controller_lease(
+            tmp_path / "writer.sock", {"operation": "write"}
+        ):
+            pytest.fail("controller connection must be refused")
+
+
 @pytest.mark.asyncio
 async def test_enabled_configuration_fails_closed_and_disabled_is_compatible(
     monkeypatch, tmp_path

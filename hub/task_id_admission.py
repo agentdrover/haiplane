@@ -167,6 +167,10 @@ def _controller_lease(path: Path, request: dict):
             if len(raw) > _MAX_RESPONSE_BYTES or not raw.endswith(b"\n"):
                 raise WriterAdmissionDenied("invalid controller response")
             response = json.loads(raw)
+        except TimeoutError as exc:
+            raise WriterAdmissionDenied(
+                "writer admission controller timed out"
+            ) from exc
         except (AttributeError, OSError, UnicodeError, ValueError) as exc:
             raise WriterAdmissionDenied(
                 "controller unavailable or invalid response"
