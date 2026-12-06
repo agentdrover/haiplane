@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import file_digest
 import json
 import os
 import re
@@ -14,7 +15,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from hub.config import env_get
 
 _SOCKET_DIR = Path("/run/haiplane-id-authority")
 _SOCKET_NAMES = {"production": "writer.sock", "rehearsal": "writer-rehearsal.sock"}
@@ -53,6 +53,33 @@ class DatabaseIdentity:
 
     def wire(self) -> dict[str, str | int]:
         return {"path": str(self.path), "device": self.device, "inode": self.inode}
+
+    def claim_sha256(self) -> str:
+        # The controller has prepared and closed this exact database. A live
+        # WAL would make hashing just the main file an incomplete measurement.
+        for suffix in ("-wal", "-shm", "-journal"):
+            if os.path.lexists(str(self.path) + suffix):
+                raise WriterAdmissionDenied("claim database has SQLite sidecars")
+        try:
+            with os.fdopen(
+                os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+            ) as stream:
+                before = os.fstat(stream.fileno())
+                if (before.st_dev, before.st_ino) != (self.device, self.inode):
+                    raise WriterAdmissionDenied("claim database identity changed")
+                digest = file_digest(stream, "sha256").hexdigest()
+                after = os.fstat(stream.fileno())
+                if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_size,
+                    after.st_mtime_ns,
+                    after.st_ctime_ns,
+                ):
+                    raise WriterAdmissionDenied(
+                        "claim database changed during measurement"
+                    )
+        except OSError as exc:
+            raise WriterAdmissionDenied("could not measure claim database") from exc
+        return digest
 
 
 @dataclass(frozen=True)
@@ -172,6 +199,8 @@ class WriterAdmission:
             "pid": self.pid,
             "database": self.database.wire(),
         }
+        if operation == "claim":
+            request["database_sha256"] = self.database.claim_sha256()
         with _controller_lease(
             _SOCKET_DIR / _SOCKET_NAMES[self.mode], request
         ) as response:
@@ -192,16 +221,16 @@ class WriterAdmission:
 
 
 def from_environment(dsn: str) -> WriterAdmission | None:
-    mode = env_get("TASK_ID_ADMISSION_MODE", "off")
-    if mode == "off":
+    mode = os.environ.get("HAIPLANE_TASK_ID_ADMISSION_MODE")
+    receipt = os.environ.get("HAIPLANE_TASK_ID_ADMISSION_RECEIPT")
+    release = os.environ.get("HAIPLANE_TASK_ID_ADMISSION_RELEASE")
+    if mode == "off" or (mode is None and receipt is None and release is None):
         return None
     if mode not in _SOCKET_NAMES:
-        raise WriterAdmissionDenied("unknown admission mode")
-    receipt = env_get("TASK_ID_ADMISSION_RECEIPT", "")
-    if not re.fullmatch(r"[a-f0-9]{64}", receipt):
+        raise WriterAdmissionDenied("missing or unknown admission mode")
+    if receipt is None or not re.fullmatch(r"[a-f0-9]{64}", receipt):
         raise WriterAdmissionDenied("missing or invalid receipt")
-    release = env_get("TASK_ID_ADMISSION_RELEASE", "")
-    if not re.fullmatch(r"[a-f0-9]{64}", release):
+    if release is None or not re.fullmatch(r"[a-f0-9]{64}", release):
         raise WriterAdmissionDenied("missing or invalid release digest")
     return WriterAdmission(
         mode, receipt, release, DatabaseIdentity.read(dsn), os.getpid()

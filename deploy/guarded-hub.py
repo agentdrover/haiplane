@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import sys
+from types import ModuleType
 
 
 class LaunchRefused(RuntimeError):
@@ -131,6 +132,31 @@ def bind_hub_imports(root: Path, files: dict[str, str]) -> None:
     sys.meta_path.insert(0, ApprovedHubFinder(root, files))
 
 
+def _trusted_admission(release: Path):
+    # The installer owns this copy alongside the launcher, outside the
+    # candidate release. Importing any code from candidate hub/ before claim
+    # would let a rejected release run its package initializers.
+    directory = Path(__file__).resolve(strict=True).parent
+    if directory.is_relative_to(release):
+        raise LaunchRefused("install the launcher outside the candidate release")
+    _sealed_directory(directory)
+    source = directory / "writer-admission-protocol.py"
+    protocol = ModuleType("_haiplane_bootstrap_admission")
+    sys.modules[protocol.__name__] = protocol
+    exec(compile(_sealed_file(source), str(source), "exec"), protocol.__dict__)
+    return protocol
+
+
+def _claim_before_imports(release: Path) -> None:
+    target = os.environ.get("HAIPLANE_HUB_DB")
+    if not target:
+        raise LaunchRefused("guarded entrypoint requires an explicit database")
+    permit = _trusted_admission(release).from_environment(target)
+    if permit is None:
+        raise LaunchRefused("guarded entrypoint requires writer admission")
+    permit.check("claim")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", type=Path, required=True)
@@ -146,18 +172,11 @@ def main() -> None:
     for relative, digest in files.items():
         _verify_source(args.release, args.release / relative, digest)
 
+    _claim_before_imports(args.release)
     # App imports stay constrained to the manifest. The sealed dependencies
     # directory is added without executing sitecustomize or any .pth file.
     sys.path.append(str(args.dependencies))
     bind_hub_imports(args.release, files)
-
-    from hub.config import HUB_DB_PATH
-    from hub.task_id_admission import from_environment
-
-    admission = from_environment(str(HUB_DB_PATH))
-    if admission is None:
-        raise LaunchRefused("guarded entrypoint requires writer admission")
-    admission.check("claim")
 
     from hub.app import main as serve
 

@@ -185,12 +185,30 @@ def _mutates_guard(
     return action in _RANGE_WRITES and first == "sqlite_sequence"
 
 
+class _WriteTransactionRequired(WriterAdmissionDenied):
+    """SQLite prepared a writing statement while still in autocommit."""
+
+
 class AdmittedCursor(sqlite3.Cursor):
+    def _execute_with_transaction(self, execute, *args):
+        try:
+            return self.connection.run(execute, *args)
+        except _WriteTransactionRequired:
+            # SQLite has denied preparation before any effects. Always put
+            # writes inside an explicit transaction, including CTE-leading
+            # DML that the Python driver's legacy transaction mode misses.
+            self.connection.run(super().execute, "BEGIN IMMEDIATE")
+            return self.connection.run(execute, *args)
+
     def execute(self, sql, parameters=(), /):
-        return self.connection.run(super().execute, sql, parameters)
+        return self._execute_with_transaction(super().execute, sql, parameters)
 
     def executemany(self, sql, parameters, /):
-        return self.connection.run(super().executemany, sql, parameters)
+        try:
+            return self._execute_with_transaction(super().executemany, sql, parameters)
+        except BaseException:
+            self.connection.rollback()
+            raise
 
     def executescript(self, sql, /):
         db = self.connection
@@ -258,6 +276,14 @@ class AdmittedConnection(sqlite3.Connection):
             )
         if database == "temp" or _mutates_guard(action, first, second, source):
             return self.deny("statement bypasses the ID guard")
+        if (
+            action not in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT)
+            and not self.in_transaction
+        ):
+            self.denied = _WriteTransactionRequired(
+                "write must begin an explicit transaction"
+            )
+            return sqlite3.SQLITE_DENY
         operation = (
             "commit"
             if first in ("COMMIT", "RELEASE")

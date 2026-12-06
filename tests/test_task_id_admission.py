@@ -537,3 +537,162 @@ async def test_recovery_and_restart_cannot_reissue_old_ids(writer, monkeypatch):
             assert [row[0] for row in await rows.fetchall()] == [1, 23]
     finally:
         await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_returning_statement_cannot_commit_after_revoke(writer):
+    from contextlib import closing
+
+    path, state = writer
+    connection = await db.connect(str(path))
+    try:
+        inserted = await connection.execute(
+            "WITH payload(title) AS (VALUES ('delayed')) "
+            "INSERT INTO tasks(title) SELECT title FROM payload RETURNING id"
+        )
+        state["revoked"] = True
+        assert [row[0] for row in await inserted.fetchall()] == [20]
+        with closing(sqlite3.connect(path)) as observer:
+            assert observer.execute("SELECT id FROM tasks ORDER BY id").fetchall() == [
+                (1,)
+            ]
+        with pytest.raises(RuntimeError, match="writer admission"):
+            await connection.commit()
+        assert not connection.in_transaction
+        async with connection.execute("SELECT id FROM tasks ORDER BY id") as rows:
+            assert [row[0] for row in await rows.fetchall()] == [1]
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_configuration_cannot_open_an_ordinary_writer(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "hub.db"
+    monkeypatch.delenv(MODE, raising=False)
+    monkeypatch.setenv("HAIPLANE_TASK_ID_ADMISSION_RECEIPT", "c" * 64)
+    with pytest.raises(RuntimeError, match="missing or unknown admission mode"):
+        await db.connect(str(path))
+    assert not path.exists()
+    monkeypatch.setenv(MODE, "")
+    with pytest.raises(RuntimeError, match="missing or unknown admission mode"):
+        await db.connect(str(path))
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_denied_bulk_task_insert_leaves_no_partial_rows(writer):
+    path, _ = writer
+    connection = await db.connect(str(path))
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="task_id_admission_denied"):
+            await connection.executemany(
+                "INSERT INTO tasks(id,title) VALUES (?,?)",
+                [(20, "valid"), (23, "outside the range")],
+            )
+        await connection.commit()
+        with pytest.raises(OverflowError):
+            await connection.executemany(
+                "INSERT INTO tasks(id,title) VALUES (?,?)",
+                [(20, "valid"), (1 << 64, "binding fails before SQLite")],
+            )
+        await connection.commit()
+
+        def invalid_iterable():
+            yield (20, "valid")
+            raise ValueError("input iterator failed")
+
+        with pytest.raises(ValueError, match="input iterator failed"):
+            await connection.executemany(
+                "INSERT INTO tasks(id,title) VALUES (?,?)", invalid_iterable()
+            )
+        await connection.commit()
+        async with connection.execute("SELECT id FROM tasks ORDER BY id") as rows:
+            assert [row[0] for row in await rows.fetchall()] == [1]
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_claim_measures_the_prepared_sqlite_even_on_same_inode(
+    writer, monkeypatch
+):
+    from contextlib import closing
+    from hashlib import sha256
+
+    from hub import task_id_admission
+
+    path, _ = writer
+    digest = sha256(path.read_bytes()).hexdigest()
+
+    def request(_endpoint, packet):
+        result = "admitted" if packet.get("database_sha256") == digest else "refused"
+        return nullcontext(
+            {**packet, "result": result, "generation": 7, "first": 20, "upper": 22}
+        )
+
+    monkeypatch.setattr(task_id_admission, "_controller_lease", request)
+    approved = task_id_admission.from_environment(str(path))
+    assert approved.check("claim").generation == 7
+    inode = path.stat().st_ino
+    with closing(sqlite3.connect(path)) as sql:
+        sql.execute("INSERT INTO audit VALUES ('unapproved content')")
+        sql.commit()
+    assert path.stat().st_ino == inode
+    with pytest.raises(RuntimeError, match="controller did not admit"):
+        approved.check("claim")
+
+
+def test_launcher_claims_before_candidate_code_is_imported(monkeypatch, tmp_path):
+    import importlib.util
+    from hashlib import sha256
+    from pathlib import Path
+    from types import SimpleNamespace
+    import sys
+
+    script = Path(__file__).resolve().parents[1] / "deploy" / "guarded-hub.py"
+    spec = importlib.util.spec_from_file_location("guarded_launch_order", script)
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    release = tmp_path / "candidate"
+    package = release / "hub"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_bytes(
+        b"raise AssertionError('candidate imported before claim')\n"
+    )
+    files = {
+        "hub/__init__.py": sha256((package / "__init__.py").read_bytes()).hexdigest()
+    }
+    monkeypatch.setattr(sys, "flags", SimpleNamespace(isolated=True, no_site=True))
+    monkeypatch.setattr(launcher, "_sealed_directory", lambda path: None)
+    monkeypatch.setattr(launcher, "_sealed_file", Path.read_bytes)
+    monkeypatch.setattr(launcher, "_manifest", lambda _path, _digest: files)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(script),
+            "--release",
+            str(release),
+            "--manifest",
+            str(tmp_path / "manifest"),
+            "--dependencies",
+            str(tmp_path),
+        ],
+    )
+    called = []
+
+    def refuse(path):
+        called.append(path)
+        raise launcher.LaunchRefused("controller denied claim")
+
+    monkeypatch.setattr(launcher, "_claim_before_imports", refuse)
+    monkeypatch.setattr(
+        launcher,
+        "bind_hub_imports",
+        lambda *_args: pytest.fail("candidate imports were enabled before claim"),
+    )
+    with pytest.raises(launcher.LaunchRefused, match="controller denied claim"):
+        launcher.main()
+    assert called == [release]
