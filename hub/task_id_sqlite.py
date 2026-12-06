@@ -225,10 +225,10 @@ class AdmittedConnection(sqlite3.Connection):
     ) -> None:
         self.admission = admission
         self.writer_range = writer_range
-        self.denied = None
-        self.checked = set()
+        self.denied: WriterAdmissionDenied | None = None
+        self.checked: set[str] = set()
         self.inside_script = False
-        self.permits = None
+        self.permits: ExitStack | None = None
         verify_guard(self, writer_range)
         self.create_function(
             "haiplane_writer_admitted",
@@ -333,7 +333,8 @@ def _open_regular_files() -> dict[int, tuple[int, int, str]]:
     observed = {}
     proc = Path("/proc/self/fd")
     base = proc if proc.is_dir() else Path("/dev/fd")
-    if not base.is_dir() or (base != proc and not hasattr(fcntl, "F_GETPATH")):
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if not base.is_dir() or (base != proc and getpath is None):
         raise WriterAdmissionDenied("cannot attest the SQLite file descriptor")
     for entry in base.iterdir():
         fd = int(entry.name)
@@ -343,7 +344,8 @@ def _open_regular_files() -> dict[int, tuple[int, int, str]]:
                 if base == proc:
                     name = os.readlink(entry)
                 else:
-                    raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+                    assert getpath is not None
+                    raw = fcntl.fcntl(fd, getpath, bytes(1024))
                     name = os.fsdecode(raw.partition(b"\0")[0])
                 observed[fd] = (metadata.st_dev, metadata.st_ino, name)
         except OSError:

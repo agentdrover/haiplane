@@ -63,16 +63,19 @@ class WriterRange:
 
     @classmethod
     def read(cls, response: dict) -> WriterRange:
-        generation, first, upper = (
-            response.get(key) for key in ("generation", "first", "upper")
-        )
-        if (
-            any(type(value) is not int for value in (generation, first, upper))
-            or generation < 1
-            or not 1 <= first <= upper < _SQLITE_MAX_ID
-        ):
+        generation = _integer_field(response, "generation")
+        first = _integer_field(response, "first")
+        upper = _integer_field(response, "upper")
+        if generation < 1 or not 1 <= first <= upper < _SQLITE_MAX_ID:
             raise WriterAdmissionDenied("invalid writer range")
         return cls(generation, first, upper)
+
+
+def _integer_field(response: dict, key: str) -> int:
+    value = response.get(key)
+    if type(value) is not int:
+        raise WriterAdmissionDenied("invalid writer range")
+    return value
 
 
 def _assert_controller_socket(path: Path) -> None:
@@ -117,8 +120,13 @@ def _controller_lease(path: Path, request: dict):
             peer.settimeout(_remaining(deadline))
             peer.connect(str(path))
             # The controller checks the client's peer credentials as well.
+            peer_option = getattr(socket, "SO_PEERCRED", None)
+            if peer_option is None:
+                raise WriterAdmissionDenied(
+                    "platform cannot verify controller credentials"
+                )
             _, uid, _ = struct.unpack(
-                "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                "3i", peer.getsockopt(socket.SOL_SOCKET, peer_option, 12)
             )
             if uid != 0:
                 raise WriterAdmissionDenied("untrusted controller process")
