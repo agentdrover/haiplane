@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+import asyncio
 import os
 import socket
 import sqlite3
@@ -188,6 +189,10 @@ async def test_worker_lost_commit_reply_preserves_the_unknown_outcome(
                 DatabaseOperationOutcomeUnknown, match="verify before retry"
             ):
                 await db.rollback()
+            with pytest.raises(
+                DatabaseOperationOutcomeUnknown, match="verify before retry"
+            ):
+                await db.execute("ROLLBACK TO fixture_savepoint")
         finally:
             await db.close()
         reader = await RemoteConnection.connect(
@@ -204,3 +209,45 @@ async def test_worker_lost_commit_reply_preserves_the_unknown_outcome(
 def test_wire_rejects_missing_transaction_state():
     with pytest.raises(db_wire.ProtocolError, match="transaction status"):
         db_wire.validate_response({"error": "OperationalError"})
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+@pytest.mark.asyncio
+async def test_cancelled_cursor_cleanup_before_send_is_reclaimed(tmp_path, monkeypatch):
+    with _worker(tmp_path, monkeypatch) as path:
+        db = await RemoteConnection.connect(
+            path, read_only=False, worker_uid=os.getuid()
+        )
+        try:
+            cursor = await db.execute("SELECT 1 UNION ALL SELECT 2")
+            async with db._lock:
+                cleanup = asyncio.create_task(cursor.close())
+                await asyncio.sleep(0)
+                cleanup.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cleanup
+            assert db._discarded
+            assert (await db.execute_fetchall("SELECT 3"))[0][0] == 3
+            assert not db._discarded
+        finally:
+            await db.close()
+
+
+def test_guarded_web_state_stays_outside_sqlite_directory(tmp_path, monkeypatch):
+    from hub import config, csrf
+    from hub.services import rework_launch
+
+    path = tmp_path / "private" / "hub.db"
+    home = tmp_path / "web"
+    monkeypatch.setattr(config, "HUB_DB_PATH", path)
+    monkeypatch.setattr(config, "HOME", home)
+    monkeypatch.setenv("HAIPLANE_TASK_ID_DB_SOCKET", str(tmp_path / "database.sock"))
+    runtime = home / ".local" / "state" / "haiplane-hub"
+    assert csrf._secret_path() == runtime / "csrf_secret"
+    try:
+        assert rework_launch.claim_process(path)
+        assert rework_launch.owns_db()
+        assert (runtime / "hub.db.owner.lock").is_file()
+        assert not path.parent.exists()
+    finally:
+        rework_launch.release_process(path)

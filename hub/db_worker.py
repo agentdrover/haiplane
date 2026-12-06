@@ -357,6 +357,9 @@ def serve(
         journal_mode = connection.execute("PRAGMA journal_mode").fetchone()
         if journal_mode != ("wal",):
             raise WriterAdmissionDenied("database worker requires WAL mode")
+        # Verify both write and commit admission without changing data.
+        connection.execute("BEGIN IMMEDIATE").close()
+        connection.commit()
     with Worker(socket_path, db_path, busy_timeout_ms, peer_uid, peer_gid) as worker:
         os.chmod(socket_path, 0o600)
         notify = os.environ.get("NOTIFY_SOCKET")

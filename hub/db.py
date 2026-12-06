@@ -575,10 +575,12 @@ async def get_db() -> aiosqlite.Connection:
     Остаётся точкой входа для старта приложения и для тех, кому нужна
     полностью готовая база одним вызовом.
     """
-    HUB_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    guarded = uses_database_worker()
+    if not guarded:
+        HUB_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = await connect()
     try:
-        if uses_database_worker():
+        if guarded:
             applied = {
                 row[0] for row in await fetchall(db, "SELECT name FROM _migrations")
             }

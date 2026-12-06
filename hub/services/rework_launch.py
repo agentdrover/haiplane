@@ -88,7 +88,10 @@ class _Ownership:
 
 def _key(db_path: Any) -> str:
     """Один файл базы - один ключ, как бы к нему ни обратились (симлинк)."""
-    return os.path.realpath(str(db_path))
+    from hub import config
+
+    database = Path(os.path.realpath(str(db_path)))
+    return str(config.web_state_directory(database) / database.name)
 
 
 def boot_id() -> str:

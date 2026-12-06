@@ -104,6 +104,7 @@ class RemoteCursor:
     async def close(self) -> None:
         if self._id is not None:
             cursor, self._id = self._id, None
+            self._db.discard(cursor)
             if not self._db.closed:
                 await self._db.request("close_cursor", cursor=cursor)
 
@@ -183,6 +184,10 @@ class RemoteConnection:
 
     async def request(self, method: str, **parameters: Any) -> dict[str, Any]:
         async with self._lock:
+            if self.outcome_unknown:
+                raise DatabaseOperationOutcomeUnknown(
+                    "database operation outcome unknown; verify before retry"
+                )
             if self.closed:
                 raise WriterAdmissionDenied("database worker connection closed")
             message = {"method": method, **parameters}

@@ -96,7 +96,7 @@ def reset_secret_cache() -> None:
 
 
 def _secret_path() -> Path:
-    return config.HUB_DB_PATH.parent / "csrf_secret"
+    return config.web_state_directory(config.HUB_DB_PATH) / "csrf_secret"
 
 
 def _unusable(problem: str) -> SecretState:
