@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Start a guarded Hub from a sealed release without site startup hooks."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.abc
+from importlib.machinery import ModuleSpec, SourceFileLoader
+from importlib.util import spec_from_file_location
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import sys
+
+
+class LaunchRefused(RuntimeError):
+    """The actual launch inputs differ from the approved release."""
+
+
+def _sealed_directory(directory: Path) -> None:
+    meta = directory.lstat()
+    if (
+        directory.resolve(strict=True) != directory
+        or not stat.S_ISDIR(meta.st_mode)
+        or meta.st_uid != 0
+        or meta.st_mode & 0o022
+    ):
+        raise LaunchRefused(f"unsealed release directory: {directory.name}")
+
+
+def _sealed_file(path: Path) -> bytes:
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as stream:
+        meta = os.fstat(stream.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
+            raise LaunchRefused(f"unsealed release file: {path.name}")
+        return stream.read()
+
+
+def _manifest(path: Path, expected: str) -> dict[str, str]:
+    _sealed_directory(path.parent)
+    content = _sealed_file(path)
+    if (
+        not re.fullmatch(r"[a-f0-9]{64}", expected)
+        or hashlib.sha256(content).hexdigest() != expected
+    ):
+        raise LaunchRefused("release manifest digest mismatch")
+    data = json.loads(content)
+    if data["version"] != 1 or not isinstance(data["files"], dict):
+        raise LaunchRefused("unsupported release manifest")
+    files = data["files"]
+    for relative, digest in files.items():
+        relative_path = PurePosixPath(relative)
+        if (
+            relative_path.as_posix() != relative
+            or relative_path.is_absolute()
+            or ".." in relative_path.parts
+            or not re.fullmatch(r"[a-f0-9]{64}", digest)
+        ):
+            raise LaunchRefused("noncanonical release manifest entry")
+    return files
+
+
+def _verify_source(root: Path, source: Path, expected: str) -> bytes:
+    parent = source.parent
+    while parent != root:
+        _sealed_directory(parent)
+        parent = parent.parent
+    if source.resolve(strict=True) != source:
+        raise LaunchRefused("release source resolves outside its approved path")
+    data = _sealed_file(source)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise LaunchRefused(f"release content changed: {source.relative_to(root)}")
+    return data
+
+
+class MeasuredSource(SourceFileLoader):
+    def __init__(self, fullname, source, root, digest):
+        super().__init__(fullname, str(source))
+        self.root = root
+        self.digest = digest
+
+    def get_code(self, fullname):
+        # Reading the measured source directly also bypasses stale pyc files.
+        data = _verify_source(self.root, Path(self.path), self.digest)
+        return self.source_to_code(data, self.path)
+
+
+class ApprovedHubFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, root: Path, files: dict[str, str]) -> None:
+        self.root = root
+        self.files = files
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] != "hub":
+            return None
+        node = self.root.joinpath(*fullname.split("."))
+        package = node / "__init__.py"
+        for source in (package, node.with_suffix(".py")):
+            digest = self.files.get(source.relative_to(self.root).as_posix())
+            if digest is not None:
+                loader = MeasuredSource(fullname, source, self.root, digest)
+                return spec_from_file_location(
+                    fullname,
+                    source,
+                    loader=loader,
+                    submodule_search_locations=[str(node)]
+                    if source == package
+                    else None,
+                )
+        prefix = node.relative_to(self.root).as_posix() + "/"
+        if node.is_dir() and any(name.startswith(prefix) for name in self.files):
+            _sealed_directory(node)
+            spec = ModuleSpec(fullname, loader=None, is_package=True)
+            spec.submodule_search_locations = [str(node)]
+            return spec
+        raise ModuleNotFoundError(
+            f"{fullname} is absent from the approved release", name=fullname
+        )
+
+
+def bind_hub_imports(root: Path, files: dict[str, str]) -> None:
+    if any(name.partition(".")[0] == "hub" for name in sys.modules):
+        raise LaunchRefused("Hub loaded before the trusted launcher")
+    if "hub/__init__.py" not in files:
+        raise LaunchRefused("Hub is absent from the manifest")
+    sys.meta_path.insert(0, ApprovedHubFinder(root, files))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--dependencies", type=Path, required=True)
+    args = parser.parse_args()
+    if not (sys.flags.isolated and sys.flags.no_site):
+        raise LaunchRefused("use the guarded launcher with python -I -S")
+    _sealed_directory(args.release)
+    _sealed_directory(args.dependencies)
+    expected = os.environ.get("HAIPLANE_TASK_ID_ADMISSION_RELEASE", "")
+    files = _manifest(args.manifest, expected)
+    for relative, digest in files.items():
+        _verify_source(args.release, args.release / relative, digest)
+
+    # App imports stay constrained to the manifest. The sealed dependencies
+    # directory is added without executing sitecustomize or any .pth file.
+    sys.path.append(str(args.dependencies))
+    bind_hub_imports(args.release, files)
+
+    from hub.config import HUB_DB_PATH
+    from hub.task_id_admission import from_environment
+
+    admission = from_environment(str(HUB_DB_PATH))
+    if admission is None:
+        raise LaunchRefused("guarded entrypoint requires writer admission")
+    admission.check("claim")
+
+    from hub.app import main as serve
+
+    serve()
+
+
+if __name__ == "__main__":
+    main()

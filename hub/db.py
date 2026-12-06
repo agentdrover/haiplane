@@ -18,6 +18,7 @@ from hub.role_catalog import (
     SYSTEM_ROLES as SYSTEM_ROLES,
 )
 from hub.config import CHAT_PAIR_AGENT, HUB_DB_PATH
+from hub.db_connection import open_connection
 
 # Список миграций и SQL-константы живут в hub/migrations (#1809). Имена
 # реэкспортируются: на них ссылаются сервисы и тесты (``from hub.db import …``),
@@ -493,14 +494,7 @@ async def connect(dsn: str | None = None) -> aiosqlite.Connection:
     #
     # Чтения не затронуты: неявную транзакцию драйвер открывает только перед
     # изменяющим запросом, SELECT её не начинает.
-    db = await aiosqlite.connect(
-        dsn or str(HUB_DB_PATH), uri=True, isolation_level="IMMEDIATE"
-    )
-    db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA foreign_keys = ON")
-    await db.execute("PRAGMA journal_mode = WAL")
-    await db.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-    return db
+    return await open_connection(dsn or str(HUB_DB_PATH), BUSY_TIMEOUT_MS)
 
 
 @asynccontextmanager
@@ -583,7 +577,11 @@ async def get_db() -> aiosqlite.Connection:
     """
     HUB_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = await connect()
-    await bootstrap(db)
+    try:
+        await bootstrap(db)
+    except BaseException:
+        await db.close()
+        raise
     return db
 
 
