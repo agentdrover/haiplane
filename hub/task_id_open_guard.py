@@ -7,6 +7,7 @@ import ctypes
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 import threading
 
 import _sqlite3
@@ -16,6 +17,7 @@ from hub.task_id_admission import WriterAdmissionDenied
 
 _MAIN = b"main"
 _LOCAL = threading.local()
+_INSTALL_LOCK = threading.Lock()
 _READ_ACTIONS = {
     sqlite3.SQLITE_SELECT,
     sqlite3.SQLITE_READ,
@@ -41,16 +43,22 @@ _AutoExtension = ctypes.CFUNCTYPE(
 
 @_Authorizer
 def _read_only(_data, action, first, _second, _database, _source):
-    if action in _READ_ACTIONS:
-        return sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_PRAGMA and first == b"busy_timeout":
-        return sqlite3.SQLITE_OK
+    try:
+        if action in _READ_ACTIONS:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA and first == b"busy_timeout":
+            return sqlite3.SQLITE_OK
+    except BaseException:
+        return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_DENY
 
 
 @_Authorizer
 def _in_memory(_data, action, _first, _second, _database, _source):
-    return sqlite3.SQLITE_DENY if action in _ATTACH_ACTIONS else sqlite3.SQLITE_OK
+    try:
+        return sqlite3.SQLITE_DENY if action in _ATTACH_ACTIONS else sqlite3.SQLITE_OK
+    except BaseException:
+        return sqlite3.SQLITE_DENY
 
 
 class _OpenGuard:
@@ -88,29 +96,47 @@ class _OpenGuard:
                 return self.authorizer(connection, _read_only, None)
             if filename and self.readonly(connection, _MAIN) == 1:
                 return self.authorizer(connection, _read_only, None)
-        except Exception:
+        except BaseException:
             # Never let an exception escape a ctypes callback into SQLite.
             return sqlite3.SQLITE_AUTH
         return sqlite3.SQLITE_AUTH
 
 
 _guard: _OpenGuard | None = None  # The registered native callback must stay alive.
+_guard_ready = False
+
+
+def _check_open_policy() -> None:
+    _LOCAL.callback_seen = False
+    sqlite3.connect(":memory:").close()
+    if not _LOCAL.callback_seen:
+        raise WriterAdmissionDenied("SQLite did not invoke the open policy")
+    with tempfile.TemporaryDirectory(prefix="haiplane-sqlite-policy-") as directory:
+        _LOCAL.callback_seen = False
+        try:
+            sqlite3.connect(Path(directory) / "probe.db").close()
+        except sqlite3.DatabaseError:
+            if _LOCAL.callback_seen:
+                return
+            raise
+    raise WriterAdmissionDenied("SQLite open policy admitted an unguarded file")
 
 
 def install_open_guard() -> None:
-    global _guard
-    if _guard is not None:
-        return
-    try:
-        _guard = _OpenGuard()
-        _LOCAL.callback_seen = False
-        sqlite3.connect(":memory:").close()
-    except (AttributeError, OSError, sqlite3.Error) as exc:
-        raise WriterAdmissionDenied(
-            "could not initialize the SQLite open policy"
-        ) from exc
-    if not _LOCAL.callback_seen:
-        raise WriterAdmissionDenied("SQLite did not invoke the open policy")
+    global _guard, _guard_ready
+    with _INSTALL_LOCK:
+        if _guard is not None:
+            if not _guard_ready:
+                raise WriterAdmissionDenied("SQLite open policy did not initialize")
+            return
+        try:
+            _guard = _OpenGuard()
+            _check_open_policy()
+        except (AttributeError, OSError, sqlite3.Error) as exc:
+            raise WriterAdmissionDenied(
+                "could not initialize the SQLite open policy"
+            ) from exc
+        _guard_ready = True
 
 
 @contextmanager
