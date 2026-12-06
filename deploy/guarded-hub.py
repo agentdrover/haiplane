@@ -178,9 +178,13 @@ def main() -> None:
     sys.path.append(str(args.dependencies))
     bind_hub_imports(args.release, files)
 
-    from hub.app import main as serve
+    import uvicorn
 
-    serve()
+    from hub.app import app
+    from hub.config import HUB_HOST, HUB_PORT
+
+    # Admission and the measured imports belong to this exact kernel process.
+    uvicorn.run(app, host=HUB_HOST, port=HUB_PORT, reload=False, workers=1)
 
 
 if __name__ == "__main__":

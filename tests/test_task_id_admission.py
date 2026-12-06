@@ -696,3 +696,44 @@ def test_launcher_claims_before_candidate_code_is_imported(monkeypatch, tmp_path
     with pytest.raises(launcher.LaunchRefused, match="controller denied claim"):
         launcher.main()
     assert called == [release]
+
+
+def test_guarded_launcher_pins_the_server_to_the_claimed_process(monkeypatch, tmp_path):
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+    import sys
+
+    from hub import app as application
+
+    script = Path(__file__).resolve().parents[1] / "deploy" / "guarded-hub.py"
+    spec = importlib.util.spec_from_file_location("guarded_launch_workers", script)
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    monkeypatch.setattr(sys, "flags", SimpleNamespace(isolated=True, no_site=True))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(script),
+            "--release",
+            str(tmp_path),
+            "--manifest",
+            str(tmp_path / "manifest"),
+            "--dependencies",
+            str(tmp_path),
+        ],
+    )
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    monkeypatch.setattr(launcher, "_sealed_directory", lambda _path: None)
+    monkeypatch.setattr(launcher, "_manifest", lambda _path, _digest: {})
+    monkeypatch.setattr(launcher, "_claim_before_imports", lambda _path: None)
+    monkeypatch.setattr(launcher, "bind_hub_imports", lambda *_args: None)
+
+    arguments = []
+    monkeypatch.setattr(
+        application.uvicorn, "run", lambda *args, **kwargs: arguments.append(kwargs)
+    )
+    launcher.main()
+    assert arguments[0]["workers"] == 1

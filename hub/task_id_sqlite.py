@@ -383,6 +383,10 @@ def _open_regular_files() -> dict[int, tuple[int, int, str]]:
     return observed
 
 
+class _AmbiguousSQLiteDescriptor(WriterAdmissionDenied):
+    """SQLite may have reused a retained descriptor during another file open."""
+
+
 def _check_open_file(
     database: DatabaseIdentity,
     before: dict[int, tuple[int, int, str]],
@@ -400,7 +404,7 @@ def _check_open_file(
     if not related or any(entry != identity for entry in related):
         raise WriterAdmissionDenied("SQLite opened an unapproved file")
     if new and identity not in new.values():
-        raise WriterAdmissionDenied("no approved SQLite descriptor was opened")
+        raise _AmbiguousSQLiteDescriptor("no approved SQLite descriptor was opened")
 
 
 def admitted_factory(admission: WriterAdmission):
@@ -412,16 +416,24 @@ def admitted_factory(admission: WriterAdmission):
             raise WriterAdmissionDenied("custom SQLite autocommit is not authorized")
         writer_range = admission.check("open")
         with _DATABASE_OPEN_LOCK:
-            before = _open_regular_files()
-            connection = AdmittedConnection(database, **kwargs)
-            try:
-                _check_open_file(admission.database, before, _open_regular_files())
-                if DatabaseIdentity.read(database) != admission.database:
-                    raise WriterAdmissionDenied("database changed while opening")
-                connection.initialize_admission(admission, writer_range)
-                return connection
-            except BaseException:
-                connection.close()
-                raise
+            for attempt in range(2):
+                before = _open_regular_files()
+                connection = AdmittedConnection(database, **kwargs)
+                try:
+                    _check_open_file(admission.database, before, _open_regular_files())
+                    if DatabaseIdentity.read(database) != admission.database:
+                        raise WriterAdmissionDenied("database changed while opening")
+                    connection.initialize_admission(admission, writer_range)
+                    return connection
+                except _AmbiguousSQLiteDescriptor:
+                    connection.close()
+                    if attempt:
+                        raise
+                    # Retry once with a fresh FD snapshot. No SQL ran on an
+                    # ambiguous connection and the same attestation still applies.
+                except BaseException:
+                    connection.close()
+                    raise
+        raise WriterAdmissionDenied("cannot attest the SQLite file descriptor")
 
     return open_database
