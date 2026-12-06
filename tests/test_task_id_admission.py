@@ -1,13 +1,22 @@
 """Regression tests for the opt-in task ID writer admission."""
 
 import sqlite3
-from contextlib import nullcontext
 
 import pytest
 
 from hub import db
+from tests.writer_admission_support import broker_reply
 
 MODE = "HAIPLANE_TASK_ID_ADMISSION_MODE"
+
+
+@pytest.fixture(autouse=True)
+def deterministic_commit_clock(monkeypatch):
+    from hub import task_id_admission
+
+    # These tests cover the Python entrypoints. The native callback has
+    # dedicated Linux tests with a pinned clock and a real socket.
+    monkeypatch.setattr(task_id_admission, "commit_clock_ns", lambda: 1_000_000_000)
 
 
 @pytest.mark.parametrize(
@@ -94,7 +103,7 @@ def writer(monkeypatch, tmp_path):
         assert endpoint.name == "writer-rehearsal.sock"
         assert packet["database"]["path"] == str(path)
         state["operations"].append(packet["operation"])
-        return nullcontext(
+        return broker_reply(
             {
                 **packet,
                 "result": "refused" if state["revoked"] else "admitted",
@@ -196,7 +205,7 @@ async def test_rejects_unapproved_snapshot_and_runtime(writer, monkeypatch):
         await db.connect(str(alias))
 
     def mismatched_receipt(_endpoint, packet):
-        return nullcontext({**packet, "result": "admitted", "receipt": "d" * 64})
+        return broker_reply({**packet, "result": "admitted", "receipt": "d" * 64})
 
     monkeypatch.setattr(task_id_admission, "_controller_lease", mismatched_receipt)
     with pytest.raises(RuntimeError, match="controller did not admit"):
@@ -223,7 +232,7 @@ async def test_bootstrap_retains_guard_through_real_hub_schema(monkeypatch, tmp_
         sql.close()
 
     def request(_endpoint, packet):
-        return nullcontext(
+        return broker_reply(
             {
                 **packet,
                 "result": "admitted",
@@ -323,7 +332,7 @@ async def test_guarded_runtime_uses_the_admitted_database(monkeypatch, tmp_path)
 
     def request(_endpoint, packet):
         operations.append(packet["operation"])
-        return nullcontext(
+        return broker_reply(
             {
                 **packet,
                 "result": "admitted",
@@ -478,7 +487,7 @@ async def test_rejects_invalid_or_replayed_writer_receipt(
             "held": True,
         }
         response[field] = replacement
-        return nullcontext(response)
+        return broker_reply(response)
 
     monkeypatch.setattr(task_id_admission, "_controller_lease", request)
     with pytest.raises(RuntimeError, match="writer admission"):
@@ -497,7 +506,7 @@ def test_claim_is_exclusive_and_not_reusable(writer, monkeypatch):
         assert packet["operation"] == "claim"
         result = "refused" if claimed else "admitted"
         claimed = True
-        return nullcontext(
+        return broker_reply(
             {**packet, "result": result, "generation": 7, "first": 20, "upper": 22}
         )
 
@@ -542,7 +551,7 @@ async def test_recovery_and_restart_cannot_reissue_old_ids(writer, monkeypatch):
         prepared.commit()
 
     def request(_endpoint, packet):
-        return nullcontext(
+        return broker_reply(
             {
                 **packet,
                 "result": "admitted",
@@ -654,7 +663,7 @@ async def test_claim_measures_the_prepared_sqlite_even_on_same_inode(
 
     def request(_endpoint, packet):
         result = "admitted" if packet.get("database_sha256") == digest else "refused"
-        return nullcontext(
+        return broker_reply(
             {**packet, "result": result, "generation": 7, "first": 20, "upper": 22}
         )
 

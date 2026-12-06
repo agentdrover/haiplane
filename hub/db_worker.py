@@ -252,6 +252,9 @@ def database(
         connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, db_wire.MAX_FRAME)
         connection.execute("PRAGMA foreign_keys = ON").close()
+        with closing(connection.execute("PRAGMA synchronous")) as sync:
+            if sync.fetchone() != (2,):
+                raise WriterAdmissionDenied("database worker requires synchronous=FULL")
     except BaseException:
         connection.close()
         raise

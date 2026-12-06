@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 from hashlib import file_digest
 import json
 import os
@@ -10,7 +11,10 @@ import secrets
 import socket
 import stat
 import struct
+from threading import local
+import time
 from time import monotonic
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +26,53 @@ _MAX_RESPONSE_BYTES = 4096
 _SQLITE_MAX_ID = (1 << 63) - 1
 _BROKER_TIMEOUT_S = 2.0
 _CLAIM_TIMEOUT_S = 10.0
+WRITER_PROTOCOL_VERSION = 2
+COMMIT_DEADLINE_FIELD = "commit_proof_deadline_ns"
+MAX_COMMIT_PROOF_NS = 300_000_000
+_commit_permit = local()
+
+
+def commit_clock_ns() -> int:
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    if clock is None:
+        raise WriterAdmissionDenied("host cannot verify commit freshness")
+    return time.clock_gettime_ns(clock)
+
+
+def commit_permit_is_current() -> bool:
+    permit = getattr(_commit_permit, "current", None)
+    if permit is None:
+        return False
+    peer, expiry = permit
+    try:
+        # Any data, EOF, or socket error rejects the proof. Only EAGAIN
+        # means the broker has left this connection open without revocation.
+        peer.recv(1, socket.MSG_DONTWAIT | socket.MSG_PEEK)
+    except BlockingIOError as exc:
+        return exc.errno == errno.EAGAIN and commit_clock_ns() < expiry
+    except OSError:
+        pass
+    return False
+
+
+@contextmanager
+def held_commit_proof(
+    peer: socket.socket, expiry: object, sent_ns: int | None
+) -> Iterator[None]:
+    now = commit_clock_ns()
+    if (
+        sent_ns is None
+        or type(expiry) is not int
+        or not sent_ns <= now < expiry <= sent_ns + MAX_COMMIT_PROOF_NS
+    ):
+        raise WriterAdmissionDenied("missing or expired native commit proof")
+    if getattr(_commit_permit, "current", None) is not None:
+        raise WriterAdmissionDenied("native commit proof cannot be nested")
+    _commit_permit.current = (peer, expiry)
+    try:
+        yield
+    finally:
+        _commit_permit.current = None
 
 
 class WriterAdmissionDenied(RuntimeError):
@@ -162,6 +213,7 @@ def _controller_lease(path: Path, request: dict):
             if uid != 0:
                 raise WriterAdmissionDenied("untrusted controller process")
             peer.settimeout(_remaining(deadline))
+            sent_ns = commit_clock_ns() if request["operation"] == "commit" else None
             peer.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
             raw = _read_response(peer, deadline)
             if len(raw) > _MAX_RESPONSE_BYTES or not raw.endswith(b"\n"):
@@ -179,7 +231,8 @@ def _controller_lease(path: Path, request: dict):
             raise WriterAdmissionDenied("invalid controller response")
         # A writer takes this permit through the statement/commit. The broker
         # must serialize revocation with permits and release at socket EOF.
-        yield response
+        peer.setblocking(False)
+        yield response, peer, sent_ns
 
 
 @dataclass(frozen=True)
@@ -198,7 +251,7 @@ class WriterAdmission:
         ):
             raise WriterAdmissionDenied("database or writer identity changed")
         request = {
-            "version": 1,
+            "version": WRITER_PROTOCOL_VERSION,
             "operation": operation,
             "mode": self.mode,
             "receipt": self.receipt,
@@ -209,9 +262,11 @@ class WriterAdmission:
         }
         if operation == "claim":
             request["database_sha256"] = self.database.claim_sha256()
-        with _controller_lease(
-            _SOCKET_DIR / _SOCKET_NAMES[self.mode], request
-        ) as response:
+        with _controller_lease(_SOCKET_DIR / _SOCKET_NAMES[self.mode], request) as (
+            response,
+            peer,
+            sent_ns,
+        ):
             if response.get("result") != "admitted" or any(
                 response.get(key) != value for key, value in request.items()
             ):
@@ -221,7 +276,13 @@ class WriterAdmission:
             current = WriterRange.read(response)
             if expected is not None and current != expected:
                 raise WriterAdmissionDenied("writer range changed")
-            yield current
+            if operation == "commit":
+                with held_commit_proof(
+                    peer, response.get(COMMIT_DEADLINE_FIELD), sent_ns
+                ):
+                    yield current
+            else:
+                yield current
 
     def check(self, operation: str) -> WriterRange:
         with self.permit(operation) as current:
