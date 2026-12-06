@@ -21,6 +21,7 @@ _SOCKET_NAMES = {"production": "writer.sock", "rehearsal": "writer-rehearsal.soc
 _MAX_RESPONSE_BYTES = 4096
 _SQLITE_MAX_ID = (1 << 63) - 1
 _BROKER_TIMEOUT_S = 2.0
+_CLAIM_TIMEOUT_S = 10.0
 
 
 class WriterAdmissionDenied(RuntimeError):
@@ -140,7 +141,10 @@ def _read_response(peer: socket.socket, deadline: float) -> bytes:
 
 @contextmanager
 def _controller_lease(path: Path, request: dict):
-    deadline = monotonic() + _BROKER_TIMEOUT_S
+    # Claim can update all authority nodes. Ordinary write permits only
+    # read a confirmed position and keep the shorter fail-closed deadline.
+    timeout = _CLAIM_TIMEOUT_S if request["operation"] == "claim" else _BROKER_TIMEOUT_S
+    deadline = monotonic() + timeout
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         try:
             _assert_controller_socket(path)

@@ -11,7 +11,10 @@ import pytest
 from hub import task_id_admission, task_id_sqlite
 
 
-def test_controller_socket_stays_open_until_permit_is_released(monkeypatch, tmp_path):
+@pytest.mark.parametrize("operation, budget", [("commit", 2.0), ("claim", 10.0)])
+def test_controller_socket_stays_open_until_permit_is_released(
+    monkeypatch, tmp_path, operation, budget
+):
     class SocketFixture:
         held = False
 
@@ -22,8 +25,8 @@ def test_controller_socket_stays_open_until_permit_is_released(monkeypatch, tmp_
         def __exit__(self, *_error):
             self.held = False
 
-        def settimeout(self, _timeout):
-            assert self.held
+        def settimeout(self, timeout):
+            assert self.held and timeout == budget
 
         def connect(self, _endpoint):
             assert self.held
@@ -50,6 +53,7 @@ def test_controller_socket_stays_open_until_permit_is_released(monkeypatch, tmp_
             )
 
     wire = SocketFixture()
+    monkeypatch.setattr(task_id_admission, "monotonic", lambda: 100.0)
     monkeypatch.setattr(
         task_id_admission, "_assert_controller_socket", lambda _path: None
     )
@@ -73,7 +77,7 @@ def test_controller_socket_stays_open_until_permit_is_released(monkeypatch, tmp_
         task_id_admission.DatabaseIdentity.read(str(path)),
         os.getpid(),
     )
-    with admission.permit("commit"):
+    with admission.permit(operation):
         assert wire.held
     assert not wire.held
 
