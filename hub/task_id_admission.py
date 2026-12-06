@@ -218,6 +218,9 @@ def _controller_lease(path: Path, request: dict):
             if len(raw) > _MAX_RESPONSE_BYTES or not raw.endswith(b"\n"):
                 raise WriterAdmissionDenied("invalid controller response")
             response = json.loads(raw)
+            if sent_ns is not None:
+                # MSG_DONTWAIT alone would still wait with a Python socket timeout.
+                peer.setblocking(False)
         except TimeoutError as exc:
             raise WriterAdmissionDenied(
                 "writer admission controller timed out"
@@ -230,7 +233,6 @@ def _controller_lease(path: Path, request: dict):
             raise WriterAdmissionDenied("invalid controller response")
         # A writer takes this permit through the statement/commit. The broker
         # must serialize revocation with permits and release at socket EOF.
-        peer.setblocking(False)
         yield response, peer, sent_ns
 
 

@@ -17,6 +17,7 @@ def test_controller_socket_stays_open_until_permit_is_released(
 ):
     class SocketFixture:
         held = False
+        nonblocking = False
 
         def __enter__(self):
             self.held = True
@@ -27,6 +28,10 @@ def test_controller_socket_stays_open_until_permit_is_released(
 
         def settimeout(self, timeout):
             assert self.held and timeout == budget
+
+        def setblocking(self, blocking):
+            assert self.held and operation == "commit" and blocking is False
+            self.nonblocking = True
 
         def connect(self, _endpoint):
             assert self.held
@@ -47,6 +52,7 @@ def test_controller_socket_stays_open_until_permit_is_released(
                         "generation": 1,
                         "first": 10,
                         "upper": 19,
+                        task_id_admission.COMMIT_DEADLINE_FIELD: 1_100_000_000,
                     }
                 ).encode()
                 + b"\n"
@@ -54,6 +60,7 @@ def test_controller_socket_stays_open_until_permit_is_released(
 
     wire = SocketFixture()
     monkeypatch.setattr(task_id_admission, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(task_id_admission, "commit_clock_ns", lambda: 1_000_000_000)
     monkeypatch.setattr(
         task_id_admission, "_assert_controller_socket", lambda _path: None
     )
@@ -79,6 +86,7 @@ def test_controller_socket_stays_open_until_permit_is_released(
     )
     with admission.permit(operation):
         assert wire.held
+        assert wire.nonblocking is (operation == "commit")
     assert not wire.held
 
 
