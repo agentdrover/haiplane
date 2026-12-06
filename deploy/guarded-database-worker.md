@@ -31,6 +31,9 @@ loses a commit reply, it reports an unknown outcome and leaves reconciliation
 to the existing operation. Validate the existing result before retrying.
 Fetch responses bound both row count and encoded size. The worker checks
 that the admitted database is in WAL mode before it signals readiness.
+Each SQL request has a 15-second execution budget checked by SQLite's progress
+handler. An interrupted request rolls back the outstanding transaction and
+closes its worker session.
 The production web entrypoints require a worker socket, including after a
 worker outage. Startup also refuses a visible database file or sidecar. The
 worker installs its strict native connection policy before importing the

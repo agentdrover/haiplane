@@ -12,7 +12,11 @@ import threading
 import pytest
 
 from hub import db_wire, db_worker
-from hub.db_remote import DatabaseOperationOutcomeUnknown, RemoteConnection
+from hub.db_remote import (
+    DatabaseOperationBudgetExceeded,
+    DatabaseOperationOutcomeUnknown,
+    RemoteConnection,
+)
 from hub.task_id_admission import WriterAdmissionDenied
 
 
@@ -45,6 +49,41 @@ def _worker(tmp_path, monkeypatch):
         finally:
             worker.shutdown()
             thread.join(timeout=3)
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_worker_closes_over_budget_session_and_discards_writes(
+    tmp_path, monkeypatch, read_only
+):
+    with _worker(tmp_path, monkeypatch) as path:
+        db = await RemoteConnection.connect(
+            path, read_only=read_only, worker_uid=os.getuid()
+        )
+        try:
+            if not read_only:
+                await db.execute("INSERT INTO fixture(payload) VALUES ('pending')")
+                assert db.in_transaction
+            with monkeypatch.context() as limit:
+                limit.setattr(db_worker, "_SQL_BUDGET_SECONDS", 0)
+                limit.setattr(db_worker, "_SQL_PROGRESS_STEPS", 1)
+                with pytest.raises(
+                    DatabaseOperationBudgetExceeded, match="execution budget"
+                ):
+                    await db.execute("SELECT payload FROM fixture")
+            assert db.closed and not db.in_transaction and not db.outcome_unknown
+        finally:
+            await db.close()
+        reader = await RemoteConnection.connect(
+            path, read_only=True, worker_uid=os.getuid()
+        )
+        try:
+            assert list(
+                (await reader.execute_fetchall("SELECT COUNT(*) FROM fixture"))[0]
+            ) == [0]
+        finally:
+            await reader.close()
 
 
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")

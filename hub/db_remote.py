@@ -18,6 +18,10 @@ class DatabaseOperationOutcomeUnknown(RuntimeError):
     """A write-capable call may have committed before the reply was lost."""
 
 
+class DatabaseOperationBudgetExceeded(sqlite3.OperationalError):
+    """The worker aborted the request and closed the session."""
+
+
 _DISCARD_LIMIT = 128
 
 
@@ -34,6 +38,7 @@ _ERRORS = {
     "OverflowError": OverflowError,
     "WriterAdmissionDenied": WriterAdmissionDenied,
     "DatabaseOperationOutcomeUnknown": DatabaseOperationOutcomeUnknown,
+    "DatabaseOperationBudgetExceeded": DatabaseOperationBudgetExceeded,
 }
 
 
@@ -225,6 +230,8 @@ class RemoteConnection:
                 error = _ERRORS.get(result["error"], sqlite3.DatabaseError)
                 if error is DatabaseOperationOutcomeUnknown:
                     self._disconnected(True)
+                elif error is DatabaseOperationBudgetExceeded:
+                    self._disconnected(False)
                 raise error(result.get("detail", "database operation refused"))
             return result
 

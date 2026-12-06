@@ -10,6 +10,7 @@ import socketserver
 import sqlite3
 from threading import BoundedSemaphore
 from collections.abc import Iterable
+from time import monotonic
 from typing import Any
 
 from hub import db_wire
@@ -23,6 +24,8 @@ from hub.task_id_sqlite import admitted_factory, open_attested_database
 
 _MAX_FETCH = 64
 _MAX_CURSORS = 128
+_SQL_BUDGET_SECONDS = 15
+_SQL_PROGRESS_STEPS = 1000
 _REQUEST_FIELDS = {
     "execute": {"sql", "parameters"},
     "executemany": {"sql", "parameters"},
@@ -185,6 +188,32 @@ class Session:
         self.prefetched.pop(token, None)
 
 
+class _SQLBudgetExceeded(sqlite3.OperationalError):
+    """The worker interrupted this request before returning a result."""
+
+
+def _bounded_request(session: Session, message: dict[str, Any]) -> dict[str, Any]:
+    deadline = monotonic() + _SQL_BUDGET_SECONDS
+    expired = False
+
+    def check_deadline() -> int:
+        nonlocal expired
+        expired = monotonic() >= deadline
+        return int(expired)
+
+    session.db.set_progress_handler(check_deadline, _SQL_PROGRESS_STEPS)
+    try:
+        return session.run(message)
+    except sqlite3.Error as exc:
+        if expired:
+            raise _SQLBudgetExceeded(
+                "database operation exceeded its execution budget"
+            ) from exc
+        raise
+    finally:
+        session.db.set_progress_handler(None, 0)
+
+
 def _read_database(identity: DatabaseIdentity, timeout: float) -> sqlite3.Connection:
     address = f"{identity.path.as_uri()}?mode=ro"
     connection = open_attested_database(
@@ -329,8 +358,28 @@ class Handler(socketserver.StreamRequestHandler):
                     )
                     message = self.receive()
                     method = message.get("method")
+                    had_transaction = db.in_transaction
                     try:
-                        result = session.run(message)
+                        result = _bounded_request(session, message)
+                    except _SQLBudgetExceeded as exc:
+                        still_open = db.in_transaction
+                        if still_open:
+                            db.rollback()
+                        uncertain = not read_only and (
+                            method == "commit"
+                            or (
+                                had_transaction
+                                and not still_open
+                                and method == "execute"
+                            )
+                        )
+                        code = (
+                            "DatabaseOperationOutcomeUnknown"
+                            if uncertain
+                            else "DatabaseOperationBudgetExceeded"
+                        )
+                        self.send(db, error=code, detail=str(exc))
+                        return
                     except (
                         sqlite3.Error,
                         sqlite3.Warning,
