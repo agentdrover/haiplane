@@ -22,10 +22,12 @@ transaction state and SQLite row metadata are returned with replies. A read
 session opens the worker's canonical database in read-only mode. The server
 checks Linux peer credentials before reading requests. The client checks the
 configured worker or trusted local proxy uid. A socket disconnect closes the
-SQLite connection and rolls back an unfinished transaction. The client
-reports an interrupted request and leaves retry decisions to the normal Hub
-operation. The guarded launcher requires a worker socket, including after a
-worker outage.
+SQLite connection and rolls back an unfinished transaction. When the client
+loses a commit reply, it reports an unknown outcome and leaves reconciliation
+to the existing operation. Validate the existing result before retrying.
+Fetch responses bound both row count and encoded size. The worker checks
+that the admitted database is in WAL mode before it signals readiness.
+The guarded launcher requires a worker socket, including after a worker outage.
 
 Deployment must restrict the database directory, worker procfs entries,
 snapshots, and the private worker socket. A systemd socket with mode 0660

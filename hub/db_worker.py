@@ -70,10 +70,21 @@ class Session:
     def __init__(self, db: sqlite3.Connection) -> None:
         self.db = db
         self.cursors: dict[int, sqlite3.Cursor] = {}
+        self.prefetched: dict[int, tuple[Any, ...]] = {}
         self.next_cursor = 1
 
     def run(self, message: dict[str, Any]) -> dict[str, Any]:
         method = message.pop("method", None)
+        discard = message.pop("discard", [])
+        if (
+            not isinstance(discard, list)
+            or len(discard) > _MAX_CURSORS
+            or any(type(token) is not int for token in discard)
+        ):
+            raise db_wire.ProtocolError("invalid discarded database cursors")
+        for token in discard:
+            if token in self.cursors:
+                self.close_cursor(token)
         if not isinstance(method, str) or set(message) != _REQUEST_FIELDS.get(method):
             raise db_wire.ProtocolError("unknown database operation")
         if method in {"execute", "executemany"}:
@@ -118,21 +129,49 @@ class Session:
         cursor = self.get_cursor(token)
         if type(count) is not int or not 1 <= count <= _MAX_FETCH:
             raise db_wire.ProtocolError("invalid database fetch size")
-        rows = cursor.fetchmany(count)
-        done = len(rows) < count
-        result = {"rows": rows, "done": done, "rowcount": cursor.rowcount}
-        if done:
+        row = self.prefetched.pop(token, None)
+        if row is None:
+            row = cursor.fetchone()
+        rows: list[tuple[Any, ...]] = []
+        remaining_bytes = db_wire.MAX_FRAME - 1024
+        while row is not None and len(rows) < count:
+            try:
+                # The per-row envelope overestimates the delimiter and framing
+                # of a row in the combined response.
+                size = len(db_wire.encode({"row": row}))
+            except db_wire.ProtocolError as exc:
+                self.close_cursor(token)
+                raise sqlite3.DataError(
+                    "database row exceeds the worker frame limit"
+                ) from exc
+            if size > remaining_bytes:
+                if not rows:
+                    self.close_cursor(token)
+                    raise sqlite3.DataError(
+                        "database row exceeds the worker frame limit"
+                    )
+                break
+            rows.append(row)
+            remaining_bytes -= size
+            row = cursor.fetchone()
+        if row is None:
             self.close_cursor(token)
-        return result
+        else:
+            self.prefetched[token] = row
+        return {"rows": rows, "done": row is None, "rowcount": cursor.rowcount}
 
     def get_cursor(self, token: Any) -> sqlite3.Cursor:
         if type(token) is not int or token not in self.cursors:
             raise db_wire.ProtocolError("unknown database cursor")
         return self.cursors[token]
 
-    def close_cursor(self, token: int) -> None:
-        self.get_cursor(token).close()
-        del self.cursors[token]
+    def close_cursor(self, token: Any) -> None:
+        if type(token) is not int:
+            raise db_wire.ProtocolError("invalid database cursor")
+        cursor = self.cursors.pop(token, None)
+        if cursor is not None:
+            cursor.close()
+        self.prefetched.pop(token, None)
 
 
 def database(path: Path, busy_timeout_ms: int, read_only: bool) -> sqlite3.Connection:
@@ -243,10 +282,17 @@ class Handler(socketserver.StreamRequestHandler):
                 while True:
                     # Keep idle read sessions available to requests that wait for
                     # an external service. Bound idle write transactions separately.
-                    self.connection.settimeout(30 if db.in_transaction else 300)
+                    self.connection.settimeout(30 if db.in_transaction else None)
+                    message = self.receive()
                     try:
-                        result = session.run(self.receive())
-                    except (sqlite3.Error, WriterAdmissionDenied, OverflowError) as exc:
+                        result = session.run(message)
+                    except (
+                        sqlite3.Error,
+                        sqlite3.Warning,
+                        WriterAdmissionDenied,
+                        ValueError,
+                        OverflowError,
+                    ) as exc:
                         self.send(db, error=type(exc).__name__, detail=str(exc)[:512])
                     else:
                         self.send(db, **result)
@@ -262,6 +308,10 @@ def serve(
         raise WriterAdmissionDenied(
             "database worker requires a distinct root socket relay"
         )
+    with closing(database(db_path, busy_timeout_ms, read_only=False)) as connection:
+        journal_mode = connection.execute("PRAGMA journal_mode").fetchone()
+        if journal_mode != ("wal",):
+            raise WriterAdmissionDenied("database worker requires WAL mode")
     with Worker(socket_path, db_path, busy_timeout_ms, peer_uid, peer_gid) as worker:
         os.chmod(socket_path, 0o600)
         notify = os.environ.get("NOTIFY_SOCKET")

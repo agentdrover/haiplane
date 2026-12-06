@@ -11,7 +11,7 @@ import threading
 import pytest
 
 from hub import db_wire, db_worker
-from hub.db_remote import RemoteConnection
+from hub.db_remote import DatabaseCommitOutcomeUnknown, RemoteConnection
 from hub.task_id_admission import WriterAdmissionDenied
 
 
@@ -105,8 +105,11 @@ async def test_worker_requires_the_expected_peer_and_closed_protocol(
             path, read_only=True, worker_uid=os.getuid()
         )
         try:
-            with pytest.raises(WriterAdmissionDenied, match="connection closed"):
+            with pytest.raises(
+                db_wire.ProtocolError, match="unknown database operation"
+            ):
                 await db.request("set_connection_policy", policy="replacement")
+            assert (await db.execute_fetchall("SELECT 1"))[0][0] == 1
         finally:
             await db.close()
 
@@ -118,3 +121,68 @@ def test_wire_rejects_bad_length_and_round_trips_bytes():
     assert db_wire.decode(frame[4:]) == original
     with pytest.raises(db_wire.ProtocolError, match="length"):
         db_wire.content_size(b"\xff\xff\xff\xff")
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+@pytest.mark.asyncio
+async def test_worker_reclaims_cursors_and_sizes_pages_by_bytes(tmp_path, monkeypatch):
+    with _worker(tmp_path, monkeypatch) as path:
+        db = await RemoteConnection.connect(
+            path, read_only=False, worker_uid=os.getuid()
+        )
+        try:
+            for _ in range(140):
+                row = await (await db.execute("SELECT 1 UNION ALL SELECT 2")).fetchone()
+                assert row[0] == 1
+            with pytest.raises(db_wire.ProtocolError, match="invalid SQLite parameter"):
+                await db.execute("SELECT ?", ([1],))
+            monkeypatch.setattr(db_wire, "MAX_FRAME", 4096)
+            rows = await db.execute_fetchall(
+                "SELECT zeroblob(1800) UNION ALL SELECT zeroblob(1800)"
+            )
+            assert [len(row[0]) for row in rows] == [1800, 1800]
+            with pytest.raises(sqlite3.DataError, match="worker frame limit"):
+                await db.execute_fetchall("SELECT zeroblob(4000)")
+            assert (await db.execute_fetchall("SELECT 1"))[0][0] == 1
+        finally:
+            await db.close()
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+@pytest.mark.asyncio
+async def test_worker_lost_commit_reply_preserves_the_unknown_outcome(
+    tmp_path, monkeypatch
+):
+    run = db_worker.Session.run
+
+    def drop_after_commit(self, message):
+        commit = message.get("method") == "commit"
+        response = run(self, message)
+        if commit:
+            raise OSError("fixture stopped after the durable commit")
+        return response
+
+    monkeypatch.setattr(db_worker.Session, "run", drop_after_commit)
+    with _worker(tmp_path, monkeypatch) as path:
+        db = await RemoteConnection.connect(
+            path, read_only=False, worker_uid=os.getuid()
+        )
+        try:
+            await db.execute("INSERT INTO fixture(payload) VALUES (42)")
+            with pytest.raises(
+                DatabaseCommitOutcomeUnknown, match="verify before retry"
+            ):
+                await db.commit()
+            assert not db.in_transaction
+            await db.rollback()
+        finally:
+            await db.close()
+        reader = await RemoteConnection.connect(
+            path, read_only=True, worker_uid=os.getuid()
+        )
+        try:
+            assert (await reader.execute_fetchall("SELECT count(*) FROM fixture"))[0][
+                0
+            ] == 1
+        finally:
+            await reader.close()

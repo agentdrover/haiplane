@@ -12,11 +12,23 @@ from hub.task_id_admission import WriterAdmissionDenied
 
 
 FETCH_SIZE = 64
+
+
+class DatabaseCommitOutcomeUnknown(WriterAdmissionDenied):
+    """The worker lost the response after receiving a commit request."""
+
+
 _ERRORS = {
     "DatabaseError": sqlite3.DatabaseError,
     "IntegrityError": sqlite3.IntegrityError,
+    "InterfaceError": sqlite3.InterfaceError,
+    "DataError": sqlite3.DataError,
     "OperationalError": sqlite3.OperationalError,
     "ProgrammingError": sqlite3.ProgrammingError,
+    "Warning": sqlite3.Warning,
+    "ProtocolError": db_wire.ProtocolError,
+    "ValueError": ValueError,
+    "OverflowError": OverflowError,
     "WriterAdmissionDenied": WriterAdmissionDenied,
 }
 
@@ -86,7 +98,12 @@ class RemoteCursor:
     async def close(self) -> None:
         if self._id is not None:
             cursor, self._id = self._id, None
-            await self._db.request("close_cursor", cursor=cursor)
+            if not self._db.closed:
+                await self._db.request("close_cursor", cursor=cursor)
+
+    def __del__(self) -> None:
+        if self._id is not None:
+            self._db.discard(self._id)
 
 
 class CursorResult:
@@ -113,7 +130,16 @@ class RemoteConnection:
         self._reader = reader
         self._writer = writer
         self._lock = asyncio.Lock()
+        self._discarded: set[int] = set()
         self.in_transaction = False
+
+    @property
+    def closed(self) -> bool:
+        return self._writer.is_closing()
+
+    def discard(self, cursor: int) -> None:
+        if not self.closed:
+            self._discarded.add(cursor)
 
     @classmethod
     async def connect(
@@ -142,8 +168,14 @@ class RemoteConnection:
         return db
 
     async def request(self, method: str, **parameters: Any) -> dict[str, Any]:
-        frame = db_wire.encode({"method": method, **parameters})
         async with self._lock:
+            if self.closed:
+                raise WriterAdmissionDenied("database worker connection closed")
+            message = {"method": method, **parameters}
+            if self._discarded:
+                message["discard"] = sorted(self._discarded)
+            frame = db_wire.encode(message)
+            self._discarded.clear()
             try:
                 async with asyncio.timeout(30):
                     self._writer.write(frame)
@@ -154,9 +186,15 @@ class RemoteConnection:
                     )
             except asyncio.CancelledError:
                 self._writer.close()
+                self.in_transaction = False
                 raise
             except (OSError, EOFError, TimeoutError, db_wire.ProtocolError) as exc:
                 self._writer.close()
+                self.in_transaction = False
+                if method == "commit":
+                    raise DatabaseCommitOutcomeUnknown(
+                        "database commit outcome unknown; verify before retry"
+                    ) from exc
                 raise WriterAdmissionDenied(
                     "database worker connection closed"
                 ) from exc
@@ -185,7 +223,8 @@ class RemoteConnection:
         await self.request("commit")
 
     async def rollback(self) -> None:
-        await self.request("rollback")
+        if not self.closed:
+            await self.request("rollback")
 
     async def close(self) -> None:
         self._writer.close()
