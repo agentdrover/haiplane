@@ -11,6 +11,7 @@ from typing import Any
 
 
 VERSION = 1
+WRITE_CAPABLE_REQUESTS = frozenset({"execute", "executemany", "commit"})
 MAX_FRAME = 16 * 1024 * 1024
 HEADER = struct.Struct("!I")
 _PEER = struct.Struct("3i")
@@ -80,3 +81,13 @@ def decode(content: bytes) -> dict[str, Any]:
     if not isinstance(message, dict):
         raise ProtocolError("database message must be an object")
     return message
+
+
+def validate_response(result: dict[str, Any]) -> None:
+    if type(result.get("in_transaction")) is not bool:
+        raise ProtocolError("invalid database transaction status")
+    if "error" in result and (
+        not isinstance(result["error"], str)
+        or not isinstance(result.get("detail", ""), str)
+    ):
+        raise ProtocolError("invalid database error response")

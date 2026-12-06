@@ -129,6 +129,15 @@ class Session:
         cursor = self.get_cursor(token)
         if type(count) is not int or not 1 <= count <= _MAX_FETCH:
             raise db_wire.ProtocolError("invalid database fetch size")
+        try:
+            return self._fetch_page(token, count, cursor)
+        except (sqlite3.Error, db_wire.ProtocolError, ValueError):
+            self.close_cursor(token)
+            raise
+
+    def _fetch_page(
+        self, token: int, count: int, cursor: sqlite3.Cursor
+    ) -> dict[str, Any]:
         row = self.prefetched.pop(token, None)
         if row is None:
             row = cursor.fetchone()
@@ -140,13 +149,11 @@ class Session:
                 # of a row in the combined response.
                 size = len(db_wire.encode({"row": row}))
             except db_wire.ProtocolError as exc:
-                self.close_cursor(token)
                 raise sqlite3.DataError(
                     "database row exceeds the worker frame limit"
                 ) from exc
             if size > remaining_bytes:
                 if not rows:
-                    self.close_cursor(token)
                     raise sqlite3.DataError(
                         "database row exceeds the worker frame limit"
                     )
@@ -181,6 +188,7 @@ def database(path: Path, busy_timeout_ms: int, read_only: bool) -> sqlite3.Conne
         )
         connection.set_authorizer(_read_only)
         connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, db_wire.MAX_FRAME)
         return connection
     admission = from_environment(str(path))
     if admission is None:
@@ -195,6 +203,7 @@ def database(path: Path, busy_timeout_ms: int, read_only: bool) -> sqlite3.Conne
     try:
         connection.runtime_only = True
         connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, db_wire.MAX_FRAME)
         connection.execute("PRAGMA foreign_keys = ON").close()
     except BaseException:
         connection.close()
@@ -218,6 +227,7 @@ class Worker(socketserver.ThreadingUnixStreamServer):
         self.busy_timeout_ms = busy_timeout_ms
         self.peer = (peer_uid, peer_gid)
         self.slots = BoundedSemaphore(128)
+        self.read_slots = BoundedSemaphore(64)
         super().__init__(socket_path, Handler)
 
     def open(self, read_only: bool) -> sqlite3.Connection:
@@ -248,18 +258,20 @@ class Handler(socketserver.StreamRequestHandler):
             pid, uid, gid = db_wire.peer_credentials(self.request)
         except OSError:
             return
-        if (
-            pid <= 1
-            or (uid, gid) != self.server.peer
-            or not self.server.slots.acquire(False)
-        ):
+        if pid <= 1 or (uid, gid) != self.server.peer:
             return
         try:
-            self.serve()
+            if not self.server.slots.acquire(False):
+                self.send(
+                    None, error="OperationalError", detail="database worker is busy"
+                )
+                return
+            try:
+                self.serve()
+            finally:
+                self.server.slots.release()
         except (EOFError, OSError, db_wire.ProtocolError):
             return
-        finally:
-            self.server.slots.release()
 
     def serve(self) -> None:
         hello = self.receive()
@@ -270,6 +282,18 @@ class Handler(socketserver.StreamRequestHandler):
             "read_only": read_only,
         }:
             raise db_wire.ProtocolError("invalid database handshake")
+        if read_only and not self.server.read_slots.acquire(False):
+            self.send(
+                None, error="OperationalError", detail="database read sessions are busy"
+            )
+            return
+        try:
+            self.run_session(read_only)
+        finally:
+            if read_only:
+                self.server.read_slots.release()
+
+    def run_session(self, read_only: bool) -> None:
         try:
             connection = self.server.open(read_only)
         except (sqlite3.Error, WriterAdmissionDenied) as exc:
@@ -282,8 +306,11 @@ class Handler(socketserver.StreamRequestHandler):
                 while True:
                     # Keep idle read sessions available to requests that wait for
                     # an external service. Bound idle write transactions separately.
-                    self.connection.settimeout(30 if db.in_transaction else None)
+                    self.connection.settimeout(
+                        30 if db.in_transaction or session.cursors else None
+                    )
                     message = self.receive()
+                    method = message.get("method")
                     try:
                         result = session.run(message)
                     except (
@@ -293,12 +320,30 @@ class Handler(socketserver.StreamRequestHandler):
                         ValueError,
                         OverflowError,
                     ) as exc:
-                        self.send(db, error=type(exc).__name__, detail=str(exc)[:512])
+                        self.send(
+                            db,
+                            **_operation_error(
+                                exc,
+                                possible_write=not read_only
+                                and isinstance(method, str)
+                                and method in db_wire.WRITE_CAPABLE_REQUESTS,
+                            ),
+                        )
                     else:
                         self.send(db, **result)
             finally:
                 if db.in_transaction:
                     db.rollback()
+
+
+def _operation_error(exc: Exception, *, possible_write: bool) -> dict[str, str]:
+    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    if possible_write and code in {sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL}:
+        return {
+            "error": "DatabaseOperationOutcomeUnknown",
+            "detail": "database operation outcome unknown; verify before retry",
+        }
+    return {"error": type(exc).__name__, "detail": str(exc)[:512]}
 
 
 def serve(

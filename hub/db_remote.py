@@ -14,8 +14,11 @@ from hub.task_id_admission import WriterAdmissionDenied
 FETCH_SIZE = 64
 
 
-class DatabaseCommitOutcomeUnknown(WriterAdmissionDenied):
-    """The worker lost the response after receiving a commit request."""
+class DatabaseOperationOutcomeUnknown(RuntimeError):
+    """A write-capable call may have committed before the reply was lost."""
+
+
+_DISCARD_LIMIT = 128
 
 
 _ERRORS = {
@@ -30,6 +33,7 @@ _ERRORS = {
     "ValueError": ValueError,
     "OverflowError": OverflowError,
     "WriterAdmissionDenied": WriterAdmissionDenied,
+    "DatabaseOperationOutcomeUnknown": DatabaseOperationOutcomeUnknown,
 }
 
 
@@ -78,6 +82,8 @@ class RemoteCursor:
                 "fetch", cursor=self._id, count=min(remaining, FETCH_SIZE)
             )
             rows = batch["rows"]
+            if not rows and not batch["done"]:
+                raise db_wire.ProtocolError("database cursor made no progress")
             self.rowcount = batch["rowcount"]
             result.extend(RemoteRow(self._names, row) for row in rows)
             remaining -= len(rows)
@@ -126,11 +132,19 @@ class CursorResult:
 
 
 class RemoteConnection:
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        read_only: bool,
+    ):
         self._reader = reader
         self._writer = writer
         self._lock = asyncio.Lock()
         self._discarded: set[int] = set()
+        self._read_only = read_only
+        self.outcome_unknown = False
         self.in_transaction = False
 
     @property
@@ -151,7 +165,7 @@ class RemoteConnection:
             )
         except (OSError, TimeoutError) as exc:
             raise WriterAdmissionDenied("database worker unavailable") from exc
-        db = cls(reader, writer)
+        db = cls(reader, writer, read_only=read_only)
         try:
             try:
                 _, uid, _ = db_wire.peer_credentials(writer.get_extra_info("socket"))
@@ -172,10 +186,13 @@ class RemoteConnection:
             if self.closed:
                 raise WriterAdmissionDenied("database worker connection closed")
             message = {"method": method, **parameters}
-            if self._discarded:
-                message["discard"] = sorted(self._discarded)
+            discard = sorted(self._discarded)[:_DISCARD_LIMIT]
+            if discard:
+                message["discard"] = discard
             frame = db_wire.encode(message)
-            self._discarded.clear()
+            possible_write = (
+                not self._read_only and method in db_wire.WRITE_CAPABLE_REQUESTS
+            )
             try:
                 async with asyncio.timeout(30):
                     self._writer.write(frame)
@@ -184,25 +201,32 @@ class RemoteConnection:
                     result = db_wire.decode(
                         await self._reader.readexactly(db_wire.content_size(header))
                     )
+                    db_wire.validate_response(result)
             except asyncio.CancelledError:
-                self._writer.close()
-                self.in_transaction = False
+                self._disconnected(possible_write)
                 raise
             except (OSError, EOFError, TimeoutError, db_wire.ProtocolError) as exc:
-                self._writer.close()
-                self.in_transaction = False
-                if method == "commit":
-                    raise DatabaseCommitOutcomeUnknown(
-                        "database commit outcome unknown; verify before retry"
+                self._disconnected(possible_write)
+                if possible_write:
+                    raise DatabaseOperationOutcomeUnknown(
+                        "database operation outcome unknown; verify before retry"
                     ) from exc
                 raise WriterAdmissionDenied(
                     "database worker connection closed"
                 ) from exc
-            self.in_transaction = bool(result["in_transaction"])
+            self._discarded.difference_update(discard)
+            self.in_transaction = result["in_transaction"]
             if "error" in result:
                 error = _ERRORS.get(result["error"], sqlite3.DatabaseError)
-                raise error(str(result.get("detail", "database operation refused")))
+                if error is DatabaseOperationOutcomeUnknown:
+                    self._disconnected(True)
+                raise error(result.get("detail", "database operation refused"))
             return result
+
+    def _disconnected(self, possible_write: bool) -> None:
+        self._writer.close()
+        self.in_transaction = False
+        self.outcome_unknown |= possible_write
 
     async def _cursor(self, method: str, **parameters: Any) -> RemoteCursor:
         return RemoteCursor(self, await self.request(method, **parameters))
@@ -223,6 +247,10 @@ class RemoteConnection:
         await self.request("commit")
 
     async def rollback(self) -> None:
+        if self.outcome_unknown:
+            raise DatabaseOperationOutcomeUnknown(
+                "database operation outcome unknown; verify before retry"
+            )
         if not self.closed:
             await self.request("rollback")
 

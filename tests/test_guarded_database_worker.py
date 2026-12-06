@@ -11,7 +11,7 @@ import threading
 import pytest
 
 from hub import db_wire, db_worker
-from hub.db_remote import DatabaseCommitOutcomeUnknown, RemoteConnection
+from hub.db_remote import DatabaseOperationOutcomeUnknown, RemoteConnection
 from hub.task_id_admission import WriterAdmissionDenied
 
 
@@ -149,14 +149,18 @@ async def test_worker_reclaims_cursors_and_sizes_pages_by_bytes(tmp_path, monkey
 
 
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+@pytest.mark.parametrize("release_savepoint", [False, True])
 @pytest.mark.asyncio
 async def test_worker_lost_commit_reply_preserves_the_unknown_outcome(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, release_savepoint
 ):
     run = db_worker.Session.run
 
     def drop_after_commit(self, message):
-        commit = message.get("method") == "commit"
+        commit = (
+            message.get("method") == "commit"
+            or message.get("sql") == "RELEASE fixture_savepoint"
+        )
         response = run(self, message)
         if commit:
             raise OSError("fixture stopped after the durable commit")
@@ -168,13 +172,22 @@ async def test_worker_lost_commit_reply_preserves_the_unknown_outcome(
             path, read_only=False, worker_uid=os.getuid()
         )
         try:
+            if release_savepoint:
+                await db.execute("SAVEPOINT fixture_savepoint")
             await db.execute("INSERT INTO fixture(payload) VALUES (42)")
             with pytest.raises(
-                DatabaseCommitOutcomeUnknown, match="verify before retry"
+                DatabaseOperationOutcomeUnknown, match="verify before retry"
             ):
-                await db.commit()
+                if release_savepoint:
+                    await db.execute("RELEASE fixture_savepoint")
+                else:
+                    await db.commit()
             assert not db.in_transaction
-            await db.rollback()
+            assert db.outcome_unknown
+            with pytest.raises(
+                DatabaseOperationOutcomeUnknown, match="verify before retry"
+            ):
+                await db.rollback()
         finally:
             await db.close()
         reader = await RemoteConnection.connect(
@@ -186,3 +199,8 @@ async def test_worker_lost_commit_reply_preserves_the_unknown_outcome(
             ] == 1
         finally:
             await reader.close()
+
+
+def test_wire_rejects_missing_transaction_state():
+    with pytest.raises(db_wire.ProtocolError, match="transaction status"):
+        db_wire.validate_response({"error": "OperationalError"})
