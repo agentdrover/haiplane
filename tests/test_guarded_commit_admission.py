@@ -142,6 +142,7 @@ def test_installation_verifier_pins_both_git_trees_and_protocol(tmp_path):
         {
             "deploy/writer-admission-v2.json": contract,
             "hub/task_id_admission.py": current,
+            "skills/fixture.md": b"isolated skill fixture",
         },
     )
     infra_sha = committed_tree(infra_repo, {"marker": b"isolated infra fixture"})
@@ -150,20 +151,21 @@ def test_installation_verifier_pins_both_git_trees_and_protocol(tmp_path):
     protocol = tmp_path / "writer-admission-protocol.py"
     protocol.write_bytes(current)
     manifest = tmp_path / "manifest.json"
-    manifest.write_text("{}")
+    files = {
+        "hub/task_id_admission.py": sha256(current).hexdigest(),
+        "skills/fixture.md": sha256(b"isolated skill fixture").hexdigest(),
+    }
+    manifest.write_text(json.dumps({"version": 1, "files": files}))
     receipt = tmp_path / "writer-admission-pair.json"
-    receipt.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "hub_sha": hub_sha,
-                "home_infra_sha": infra_sha,
-                "contract_sha256": sha256(contract).hexdigest(),
-                "protocol_sha256": sha256(current).hexdigest(),
-                "manifest_sha256": sha256(manifest.read_bytes()).hexdigest(),
-            }
-        )
-    )
+    fields = {
+        "version": 1,
+        "hub_sha": hub_sha,
+        "home_infra_sha": infra_sha,
+        "contract_sha256": sha256(contract).hexdigest(),
+        "protocol_sha256": sha256(current).hexdigest(),
+        "manifest_sha256": sha256(manifest.read_bytes()).hexdigest(),
+    }
+    receipt.write_text(json.dumps(fields))
     verifier = runpy.run_path(str(ROOT / "scripts" / "check_writer_admission_pair.py"))
     verify_pair = verifier["verify_pair"]
     pair = (
@@ -188,6 +190,22 @@ def test_installation_verifier_pins_both_git_trees_and_protocol(tmp_path):
             protocol,
             manifest,
         )
+    for altered in (
+        {"hub/task_id_admission.py": files["hub/task_id_admission.py"]},
+        {**files, "skills/fixture.md": "0" * 64},
+        {**files, "hub/untracked.py": "0" * 64},
+    ):
+        manifest.write_text(json.dumps({"version": 1, "files": altered}))
+        receipt.write_text(
+            json.dumps(
+                {
+                    **fields,
+                    "manifest_sha256": sha256(manifest.read_bytes()).hexdigest(),
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="manifest differs"):
+            verify_pair(*pair)
     protocol.write_text("WRITER_PROTOCOL_VERSION = 1\n")
     with pytest.raises(ValueError, match="protocol differs"):
         verify_pair(*pair)
@@ -222,9 +240,8 @@ def committed_tree(path, files):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="guarded SQLite uses Linux")
-@pytest.mark.skipif(os.getuid() != 0, reason="controller socket must be owned by root")
-@pytest.mark.parametrize("channel_open", [True, False])
-def test_root_broker_reply_is_nonblocking(tmp_path, monkeypatch, channel_open):
+@pytest.mark.parametrize("channel", ["open", "revoked", "late"])
+def test_broker_reply_clock_and_nonblocking_socket(tmp_path, monkeypatch, channel):
     database = tmp_path / "hub.db"
     database.touch()
     endpoint = tmp_path / "writer-rehearsal.sock"
@@ -235,25 +252,31 @@ def test_root_broker_reply_is_nonblocking(tmp_path, monkeypatch, channel_open):
         admission.DatabaseIdentity.read(str(database)),
         os.getpid(),
     )
-    now = 1_000_000_000
+    clock = [1_000_000_000]
     monkeypatch.setattr(admission, "_SOCKET_DIR", tmp_path)
-    monkeypatch.setattr(admission, "commit_clock_ns", lambda: now)
+    monkeypatch.setattr(admission, "commit_clock_ns", lambda: clock[0])
+    if os.getuid() != 0:
+        monkeypatch.setattr(admission, "_assert_controller_socket", lambda _path: None)
+        monkeypatch.setattr(admission, "_assert_controller_peer", lambda _peer: None)
 
     def serve():
         peer, _address = listener.accept()
         with peer, peer.makefile("rb") as stream:
             peer.settimeout(4)
+            request = json.loads(stream.readline())
+            if channel == "late":
+                clock[0] += 350_000_000
             reply = {
-                **json.loads(stream.readline()),
+                **request,
                 "result": "admitted",
                 "held": True,
                 "generation": 1,
                 "first": 101,
                 "upper": 200,
-                admission.COMMIT_DEADLINE_FIELD: now + 100_000_000,
+                admission.COMMIT_DEADLINE_FIELD: clock[0] + 100_000_000,
             }
             peer.sendall(json.dumps(reply).encode() + b"\n")
-            if not channel_open:
+            if channel == "revoked":
                 peer.shutdown(socket.SHUT_WR)
             stream.read()
 
@@ -265,8 +288,15 @@ def test_root_broker_reply_is_nonblocking(tmp_path, monkeypatch, channel_open):
         broker = Thread(target=serve, daemon=True)
         broker.start()
         try:
-            with writer.permit("commit"):
-                assert admission.commit_permit_is_current() is channel_open
+            if channel == "late":
+                with pytest.raises(
+                    admission.WriterAdmissionDenied, match="native commit proof"
+                ):
+                    with writer.permit("commit"):
+                        pytest.fail("the delayed broker response created a permit")
+            else:
+                with writer.permit("commit"):
+                    assert admission.commit_permit_is_current() is (channel == "open")
         finally:
             broker.join(5)
         assert not broker.is_alive()

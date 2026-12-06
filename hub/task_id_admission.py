@@ -190,6 +190,15 @@ def _read_response(peer: socket.socket, deadline: float) -> bytes:
     return bytes(raw)
 
 
+def _assert_controller_peer(peer: socket.socket) -> None:
+    peer_option = getattr(socket, "SO_PEERCRED", None)
+    if peer_option is None:
+        raise WriterAdmissionDenied("platform cannot verify controller credentials")
+    _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, peer_option, 12))
+    if uid != 0:
+        raise WriterAdmissionDenied("untrusted controller process")
+
+
 @contextmanager
 def _controller_lease(path: Path, request: dict):
     # Claim can update all authority nodes. Ordinary write permits only
@@ -201,17 +210,7 @@ def _controller_lease(path: Path, request: dict):
             _assert_controller_socket(path)
             peer.settimeout(_remaining(deadline))
             peer.connect(str(path))
-            # The controller checks the client's peer credentials as well.
-            peer_option = getattr(socket, "SO_PEERCRED", None)
-            if peer_option is None:
-                raise WriterAdmissionDenied(
-                    "platform cannot verify controller credentials"
-                )
-            _, uid, _ = struct.unpack(
-                "3i", peer.getsockopt(socket.SOL_SOCKET, peer_option, 12)
-            )
-            if uid != 0:
-                raise WriterAdmissionDenied("untrusted controller process")
+            _assert_controller_peer(peer)
             peer.settimeout(_remaining(deadline))
             sent_ns = commit_clock_ns() if request["operation"] == "commit" else None
             peer.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")

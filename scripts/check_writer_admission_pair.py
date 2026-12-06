@@ -3,16 +3,35 @@
 
 import argparse
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 
 
 def git_bytes(repo: Path, *args: str) -> bytes:
     return subprocess.check_output(
         ["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL, timeout=15
     )
+
+
+def measure_release(repo: Path, sha: str) -> dict[str, str]:
+    archive = git_bytes(repo, "archive", sha, "hub", "skills")
+    files = {}
+    with tarfile.open(fileobj=BytesIO(archive), mode="r:") as source:
+        for member in source:
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise ValueError("the selected release includes an unsupported file")
+            stream = source.extractfile(member)
+            if stream is None:
+                raise ValueError("the selected release file is unavailable")
+            with stream:
+                files[member.name] = sha256(stream.read()).hexdigest()
+    return files
 
 
 def verify_pair(
@@ -55,13 +74,19 @@ def verify_pair(
     if type(version) is not int or version != 1:
         raise ValueError("unsupported writer pair contract")
 
+    manifest_bytes = manifest.read_bytes()
+    if json.loads(manifest_bytes) != {
+        "version": 1,
+        "files": measure_release(hub_repo, hub_sha),
+    }:
+        raise ValueError("release manifest differs from the selected Hub commit")
     expected = {
         "version": version,
         "hub_sha": hub_sha,
         "home_infra_sha": infra_sha,
         "contract_sha256": sha256(contract_bytes).hexdigest(),
         "protocol_sha256": sha256(protocol_bytes).hexdigest(),
-        "manifest_sha256": sha256(manifest.read_bytes()).hexdigest(),
+        "manifest_sha256": sha256(manifest_bytes).hexdigest(),
     }
     recorded = json.loads(receipt.read_bytes())
     if recorded != expected or type(recorded.get("version")) is not int:
