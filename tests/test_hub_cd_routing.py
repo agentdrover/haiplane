@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.test_ci_workflow_contract import _eval
+
 ROOT = Path(__file__).resolve().parents[1]
 DEVELOP_WORKFLOW = ROOT / ".github/workflows/ci.yml"
 A11_WORKFLOW = ROOT / ".github/workflows/deliver-a11.yml"
@@ -43,6 +45,26 @@ def test_a12_and_a11_have_one_source_selection_and_one_concurrency_group():
     }
     assert receiver["jobs"]["verify-source"]["permissions"] == {"actions": "read"}
     assert not any("uses" in step for step in send["steps"])
+
+
+@pytest.mark.parametrize(
+    ("selected", "mode", "allowed"),
+    [
+        ("a12", "", True),
+        ("a12", "a12", True),
+        ("a12", "a11", False),
+        ("a12", "pause", False),
+        ("a11", "a11", False),
+        ("a11", "a12", False),
+        ("pause", "a12", False),
+        ("", "a12", False),
+    ],
+)
+def test_a12_gate_uses_both_the_original_selection_and_current_mode(
+    selected, mode, allowed
+):
+    gate = load_workflow(DEVELOP_WORKFLOW)["jobs"]["deploy"]["if"]
+    assert _eval(gate, selected_target=selected, delivery_mode=mode) is allowed
 
 
 @pytest.mark.parametrize(
