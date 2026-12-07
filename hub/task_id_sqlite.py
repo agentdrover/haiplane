@@ -72,6 +72,7 @@ _READ_PRAGMAS = _SCHEMA_PRAGMAS | {
     "busy_timeout",
     "foreign_keys",
     "journal_mode",
+    "synchronous",
     "application_id",
     "user_version",
     "schema_version",
@@ -336,6 +337,13 @@ class AdmittedConnection(sqlite3.Connection):
             try:
                 return action(*args)
             except sqlite3.DatabaseError as exc:
+                if (
+                    getattr(exc, "sqlite_errorcode", 0)
+                    == sqlite3.SQLITE_CONSTRAINT_COMMITHOOK
+                ):
+                    self.denied = WriterAdmissionDenied(
+                        "native commit proof no longer valid"
+                    )
                 if self.denied is None:
                     raise
                 if self.in_transaction:
