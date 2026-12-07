@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "pair_receipt_version": 1,
+  "writer_protocol_version": 2,
+  "commit_deadline_field": "commit_proof_deadline_ns",
+  "commit_clock": "CLOCK_BOOTTIME",
+  "max_commit_proof_ns": 300000000,
+  "vectors": [
+    {"version":1,"deadline_ns":1100000000,"channel":"open","admitted":false},
+    {"version":2,"deadline_ns":null,"channel":"open","admitted":false},
+    {"version":2,"deadline_ns":1000000000,"channel":"open","admitted":false},
+    {"version":2,"deadline_ns":1300000001,"channel":"open","admitted":false},
+    {"version":2,"sent_ns":500000000,"deadline_ns":1100000000,"channel":"open","admitted":false},
+    {"version":2,"deadline_ns":1100000000,"channel":"revoked","admitted":false},
+    {"version":2,"deadline_ns":1100000000,"channel":"open","admitted":true}
+  ],
+  "vector_clock_ns": 1000000000
+}

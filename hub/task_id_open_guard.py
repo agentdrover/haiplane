@@ -12,7 +12,11 @@ import threading
 
 import _sqlite3
 
-from hub.task_id_admission import WriterAdmissionDenied
+from hub.task_id_admission import (
+    WriterAdmissionDenied,
+    commit_clock_ns,
+    commit_permit_is_current,
+)
 
 
 _MAIN = b"main"
@@ -39,6 +43,18 @@ _Authorizer = ctypes.CFUNCTYPE(
 _AutoExtension = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
 )
+
+
+_CommitHook = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+
+
+@_CommitHook
+def _authorize_commit(_data):
+    try:
+        return 0 if commit_permit_is_current() else 1
+    except BaseException:
+        # A Python exception cannot escape the C callback and permit a commit.
+        return 1
 
 
 @_Authorizer
@@ -79,6 +95,11 @@ class _OpenGuard:
         self.limit = library.sqlite3_limit
         self.limit.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         self.limit.restype = ctypes.c_int
+        if strict:
+            commit_clock_ns()
+            self.commit_hook = library.sqlite3_commit_hook
+            self.commit_hook.argtypes = [ctypes.c_void_p, _CommitHook, ctypes.c_void_p]
+            self.commit_hook.restype = ctypes.c_void_p
         register = library.sqlite3_auto_extension
         register.argtypes = [ctypes.c_void_p]
         register.restype = ctypes.c_int
@@ -97,6 +118,8 @@ class _OpenGuard:
             self.limit(connection, sqlite3.SQLITE_LIMIT_ATTACHED, 0)
             readonly = self.readonly(connection, _MAIN) == 1
             if filename and (filename, readonly) == permit:
+                if self.strict and not readonly:
+                    self.commit_hook(connection, _authorize_commit, None)
                 return self.authorizer(connection, _read_only, None)
             if not self.strict:
                 if filename == b"" and permit is None:

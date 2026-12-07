@@ -146,6 +146,26 @@ def bind_hub_imports(root: Path, files: dict[str, str]) -> None:
     sys.meta_path.insert(0, ApprovedHubFinder(root, files))
 
 
+def _check_writer_pair(directory: Path, protocol_digest: str) -> None:
+    receipt = json.loads(_sealed_file(directory / "writer-admission-pair.json"))
+    if not isinstance(receipt, dict) or type(receipt.get("version")) is not int:
+        raise LaunchRefused("invalid writer pair receipt")
+    if receipt["version"] != 1 or any(
+        re.fullmatch(r"[a-f0-9]{40}", str(receipt.get(field))) is None
+        for field in ("hub_sha", "home_infra_sha")
+    ):
+        raise LaunchRefused("invalid writer pair revisions")
+    contract = _sealed_file(directory / "writer-admission-v2.json")
+    manifest_digest = os.environ.get("HAIPLANE_TASK_ID_ADMISSION_RELEASE", "")
+    if (
+        not re.fullmatch(r"[a-f0-9]{64}", manifest_digest)
+        or receipt.get("contract_sha256") != hashlib.sha256(contract).hexdigest()
+        or receipt.get("protocol_sha256") != protocol_digest
+        or receipt.get("manifest_sha256") != manifest_digest
+    ):
+        raise LaunchRefused("writer pair does not match the measured release")
+
+
 def _trusted_admission(release: Path, protocol_digest: str):
     # The installer owns this copy alongside the launcher, outside the
     # candidate release. Importing any code from candidate hub/ before claim
@@ -160,9 +180,13 @@ def _trusted_admission(release: Path, protocol_digest: str):
         raise LaunchRefused(
             "the installed writer protocol differs from the measured release"
         )
+    _check_writer_pair(directory, protocol_digest)
     protocol = ModuleType("_haiplane_bootstrap_admission")
     sys.modules[protocol.__name__] = protocol
     exec(compile(code, str(source), "exec"), protocol.__dict__)
+    version = getattr(protocol, "WRITER_PROTOCOL_VERSION", None)
+    if type(version) is not int or version != 2:
+        raise LaunchRefused("guarded worker requires writer protocol version 2")
     return protocol
 
 
