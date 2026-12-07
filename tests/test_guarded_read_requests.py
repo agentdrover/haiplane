@@ -16,7 +16,7 @@ from starlette.routing import Route
 
 from hub import config, db, db_connection, db_worker, repository
 from hub.app import app
-from hub.db_remote import DatabaseOperationOutcomeUnknown
+from hub.db_remote import DatabaseOperationOutcomeUnknown, RemoteCursor
 from hub.request_connection import RequestConnectionMiddleware, _read_only_route
 from hub.services import admin
 from hub.task_id_admission import WriterAdmissionDenied
@@ -166,6 +166,40 @@ async def test_guarded_routes_read_during_writer_refusal(tmp_path, monkeypatch):
         )
         assert tuple(reference.iterdump()) == contents_before
         assert reference.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+@pytest.mark.asyncio
+async def test_remote_rows_match_sqlite_column_lookup():
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = sqlite3.Row
+        raw = connection.execute(
+            'SELECT 1 AS API, 2 AS api, 3 AS "Å", 4 AS "å", 5 AS API, 6 AS "Éa"'
+        ).fetchone()
+
+    worker = AsyncMock()
+    worker.request.return_value = {
+        "rows": [list(raw), list(raw)],
+        "done": True,
+        "rowcount": -1,
+    }
+    cursor = RemoteCursor(
+        worker,
+        {"cursor": 7, "columns": raw.keys(), "rowcount": -1, "lastrowid": None},
+    )
+    remote, second = await cursor.fetchall()
+    assert remote._column_indexes is second._column_indexes
+    assert dict(remote) == dict(raw)
+    assert list(remote) == list(raw)
+    assert remote.keys() == raw.keys()
+    assert remote["Api"] == raw["Api"] == 1
+    assert remote["Å"] == raw["Å"] == 3
+    assert remote["å"] == raw["å"] == 4
+    assert remote[-1] == raw[-1] == 6
+    assert remote[1:3] == raw[1:3]
+    for row in (raw, remote):
+        for absent in ("absent", "ÉA"):
+            with pytest.raises(IndexError, match="No item with that key"):
+                row[absent]
 
 
 @pytest.mark.asyncio
