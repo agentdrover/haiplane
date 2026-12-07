@@ -60,6 +60,20 @@ def _read_only(action, first, second, _database, _source):
     return sqlite3.SQLITE_DENY
 
 
+def _declare_json_each(action, first, second, database, source):
+    # SQLite's built-in virtual table calls sqlite3_declare_vtab(), which
+    # reports internal schema UPDATE actions even though the file is read-only.
+    if (
+        action == sqlite3.SQLITE_UPDATE
+        and first == "sqlite_master"
+        and second in {"type", "name", "tbl_name", "rootpage", "sql"}
+        and database == "main"
+        and source is None
+    ):
+        return sqlite3.SQLITE_OK
+    return _read_only(action, first, second, database, source)
+
+
 def _parameters(row: Any) -> Any:
     values: Iterable[Any]
     if isinstance(row, dict):
@@ -222,9 +236,12 @@ def _read_database(identity: DatabaseIdentity, timeout: float) -> sqlite3.Connec
         connect=lambda: sqlite3.connect(address, uri=True, timeout=timeout),
     )
     try:
-        connection.set_authorizer(_read_only)
         connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, db_wire.MAX_FRAME)
+        # Declare the built-in with fixed SQL before accepting any client SQL.
+        connection.set_authorizer(_declare_json_each)
+        connection.execute("SELECT value FROM json_each('[]')").close()
+        connection.set_authorizer(_read_only)
     except BaseException:
         connection.close()
         raise
