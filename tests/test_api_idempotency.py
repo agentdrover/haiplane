@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from httpx import AsyncClient
 
@@ -23,11 +25,12 @@ async def test_create_task_idempotent_replay_returns_same_id(
     from hub.services import lifecycle
 
     dispatched: list[int] = []
-    real_dispatch = lifecycle.dispatch_task
+    dispatch_detail = {"job_id": 77, "status": "queued"}
 
-    async def counting_dispatch(db_, task_id, row):
+    async def counting_dispatch(_db, task_id, row):
+        assert row["id"] == task_id
         dispatched.append(task_id)
-        return await real_dispatch(db_, task_id, row)
+        return dispatch_detail
 
     monkeypatch.setattr(lifecycle, "dispatch_task", counting_dispatch)
     payload = {"title": "idem replay", "client_request_id": "req-replay"}
@@ -54,9 +57,13 @@ async def test_create_task_idempotent_replay_returns_same_id(
     assert again.json()["id"] == created.json()["id"]
     assert dispatched == [created.json()["id"]], "replay не запускает dispatch снова"
     events = await db.execute_fetchall(
-        "SELECT summary FROM activity_log WHERE kind = 'task_created'"
+        "SELECT summary, detail FROM activity_log WHERE kind = 'task_created'"
     )
-    assert len(events) == 2, "по одному task_created на каждую новую задачу"
+    assert {row["summary"]: row["detail"] for row in events} == {
+        f"Task #{task_id}: idem replay": None,
+        f"Task #{created.json()['id']}: idem run": json.dumps(dispatch_detail),
+    }
+    assert len(events) == 2
 
 
 @pytest.mark.asyncio

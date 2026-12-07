@@ -29,7 +29,6 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.base import BaseHTTPMiddleware
 
 from hub import brand, config, models, services, skill_publish
 from hub.services import project_catalog
@@ -37,6 +36,7 @@ from hub.services.spec_context import linked_requirements, requirement_lines
 from hub import db as db_module
 from hub import repository as repo
 from hub.db import get_db, log_activity, write_transaction
+from hub.request_connection import RequestConnectionMiddleware
 from hub.version import get_app_version
 from hub.integrations.registry import plugins
 from hub.workflow_reference import lifecycle_map_lines
@@ -525,40 +525,6 @@ async def _provision_project_detached(app: FastAPI, pid: int, *, actor: str) -> 
         await services.provision_project(conn, pid, actor=actor)
     finally:
         await conn.close()
-
-
-class RequestConnectionMiddleware(BaseHTTPMiddleware):
-    """Своё соединение с базой на каждый запрос (#1065).
-
-    Что это чинит. Общее соединение на процесс делили поллер, веб-роуты, REST
-    и MCP-телеметрия. Неявная транзакция на нём означает, что commit() одной
-    корутины фиксирует незакоммиченное другой — включая открытый SAVEPOINT.
-    Симптом наблюдался и записан в хабе: «sporadic HTTP 500s where the write
-    sometimes still landed». Пока соединение общее, это лечится только
-    дисциплиной: 165 вызовов .commit() против 13 взятий write-lock.
-
-    Соединение на запрос убирает саму возможность: чужого незакоммиченного на
-    этом соединении нет. Ручной лок после этого не нужен — очередь держит
-    сама база (WAL + busy_timeout), а не память исполнителя.
-
-    Транзакция не открывается здесь заранее: обработчики коммитят сами, и
-    каждый коммит теперь фиксирует ТОЛЬКО свою работу.
-    """
-
-    async def dispatch(self, request: Request, call_next):
-        dsn = getattr(request.app.state, "dsn", None)
-        if not dsn:
-            # Приложение подняли без DSN — соединения на запрос нет, и
-            # обработчики уедут на app.state.db через _db(). Так работают
-            # прямые вызовы из web.py и часть тестов.
-            return await call_next(request)
-        conn = await db_module.connect(dsn)
-        request.state.db = conn
-        try:
-            return await call_next(request)
-        finally:
-            request.state.db = None
-            await conn.close()
 
 
 app = FastAPI(title=brand.PRODUCT_TITLE, version=get_app_version(), lifespan=lifespan)
