@@ -1051,17 +1051,48 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  delivery-route:
+    name: Select Hub delivery destination
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    outputs:
+      target: ${{ steps.select.outputs.target }}
+    steps:
+      - name: Record the sole delivery destination for this attempt
+        id: select
+        env:
+          DELIVERY_MODE: ${{ vars.HUB_DELIVERY_MODE }}
+        run: |
+          case "$DELIVERY_MODE" in
+            ""|a12) printf 'target=a12\n' >> "$GITHUB_OUTPUT" ;;
+            a11) printf 'target=a11\n' >> "$GITHUB_OUTPUT" ;;
+            *) printf 'target=pause\n' >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  a11-delivery-marker:
+    name: Authorize A11 for this CI attempt
+    needs: delivery-route
+    if: needs.delivery-route.outputs.target == 'a11'
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Pin the A11 selection to this source attempt
+        run: test "$GITHUB_EVENT_NAME" = 'push' && test "$GITHUB_REF" = 'refs/heads/main'
+
   deploy:
     name: Deploy to server
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, delivery-route]
     # Only deploy real merges into main, never on pull_request runs.
     # #1796: a condition without a status function gets an implicit success(),
     # and success() is false when ANY transitive ancestor was skipped. On push
     # the evidence job is skipped (evidence_run=false), so the old condition
     # skipped every deploy. !cancelled() replaces the implicit success() and
     # needs.test.result == 'success' keeps a red or skipped test from shipping.
-    if: ${{ !cancelled() && needs.test.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.delivery-route.outputs.target == 'a12' && (vars.HUB_DELIVERY_MODE == '' || vars.HUB_DELIVERY_MODE == 'a12') && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     environment: production
     # #1588: деплой ждёт идущие локальные deep-ревью до 1800 с (deploy/review-drain.sh),
     # потом rsync, pip, restart и health. Без своего предела job жил бы до 6 часов
@@ -1110,12 +1141,29 @@ jobs:
           chmod 600 ~/.ssh/id_deploy
           ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
 
+      - name: Verify the A12 release is still current
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [[ $current != "$GITHUB_SHA" ]]; then
+            echo 'A12 delivery refused: this commit is no longer the tip of main' >&2
+            exit 1
+          fi
+
       - name: Sync working tree to staging
         env:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOYED_SHA: ${{ github.sha }}
         run: |
+          ssh -i "$HOME/.ssh/id_deploy" -o BatchMode=yes \
+            "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' <<'A12_HOLD'
+          if [[ -e /etc/haiplane-a12-cd-paused || -L /etc/haiplane-a12-cd-paused ]]; then
+            echo 'A12 delivery refused: /etc/haiplane-a12-cd-paused is present' >&2
+            exit 1
+          fi
+          A12_HOLD
           # #1590: the commit goes into the file name of the pre-deploy backup.
           # .git is not in staging and the CI key's forced command takes no
           # arguments or environment, so the sha travels as a file of the tree.

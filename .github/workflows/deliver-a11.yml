@@ -1,0 +1,153 @@
+name: Deliver Hub to A11
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  verify-source:
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      selected: ${{ steps.delivery.outputs.selected }}
+      sha: ${{ steps.delivery.outputs.sha }}
+      run: ${{ steps.delivery.outputs.run }}
+      attempt: ${{ steps.delivery.outputs.attempt }}
+    steps:
+      - name: Validate source event
+        id: delivery
+        env:
+          DELIVERY_MODE: ${{ vars.HUB_DELIVERY_MODE }}
+          EVENT_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import urllib.request
+
+          REPO = 'agentdrover/haiplane'
+          MARKER = 'Authorize A11 for this CI attempt'
+
+
+          def run_identity(run):
+              if (
+                  run['repository']['full_name'] != REPO
+                  or run['head_repository']['full_name'] != REPO
+                  or run['event'] != 'push'
+                  or run['head_branch'] != 'main'
+                  or run['path'] != '.github/workflows/ci.yml'
+                  or run['status'] != 'completed'
+                  or run['conclusion'] != 'success'
+              ):
+                  return None
+              sha, rid, attempt = run['head_sha'], run['id'], run['run_attempt']
+              if not (
+                  re.fullmatch(r'[a-f0-9]{40}', sha)
+                  and type(rid) is int and 0 < rid < 10**19
+                  and type(attempt) is int and 0 < attempt < 10**9
+              ):
+                  raise ValueError('invalid GitHub source identity')
+              return sha, rid, attempt
+
+
+          def authorize(event, mode, event_repository, github):
+              if mode != 'a11' or event_repository != REPO or event.get('action') != 'completed':
+                  return None
+              identity = run_identity(event['workflow_run'])
+              if identity is None:
+                  return None
+              sha, run_id, attempt = identity
+              resource = f'actions/runs/{run_id}'
+              if run_identity(github(resource)) != identity:
+                  return None
+              jobs = github(f'{resource}/attempts/{attempt}/jobs?per_page=100')
+              # The source CI currently has fewer than 100 jobs. A truncated API
+              # response cannot prove that the marker was unique.
+              if jobs['total_count'] != len(jobs['jobs']):
+                  raise ValueError('incomplete source jobs')
+              markers = [job for job in jobs['jobs'] if job['name'] == MARKER]
+              if len(markers) != 1:
+                  return None
+              marker = markers[0]
+              if (
+                  marker['head_sha'] != sha
+                  or marker['run_id'] != run_id
+                  or marker.get('run_attempt') != attempt
+                  or marker['status'] != 'completed'
+                  or marker['conclusion'] != 'success'
+              ):
+                  return None
+              return identity
+
+
+          def github(path):
+              base = f'https://api.github.com/repos/{REPO}/'
+              request = urllib.request.Request(base + path, headers={
+                  'Accept': 'application/vnd.github+json',
+                  'Authorization': 'Bearer ' + os.environ['GITHUB_TOKEN'],
+                  'X-GitHub-Api-Version': '2022-11-28',
+              })
+              with urllib.request.urlopen(request, timeout=15) as response:
+                  raw = response.read(2_000_001)
+              if len(raw) > 2_000_000:
+                  raise ValueError('GitHub API response exceeds the validation budget')
+              return json.loads(raw)
+
+
+          def main():
+              try:
+                  e = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
+                  match = authorize(e, os.environ.get('DELIVERY_MODE'), os.environ.get('EVENT_REPOSITORY'), github)
+              except (OSError, KeyError, TypeError, ValueError):
+                  raise SystemExit('A11 delivery source verification failed') from None
+              if match is not None:
+                  sha, run, attempt = match
+                  with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+                      print(f'selected=yes\nsha={sha}\nrun={run}\nattempt={attempt}', file=output)
+
+
+          if __name__ == '__main__':
+              main()
+          PY
+
+  enqueue-a11:
+    needs: verify-source
+    if: needs.verify-source.outputs.selected == 'yes' && vars.HUB_DELIVERY_MODE == 'a11'
+    runs-on: ubuntu-latest
+    environment: production-a11
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    timeout-minutes: 5
+    steps:
+      - name: Send exact CI identity to the A11 updater receiver
+        env:
+          A11_HOST: ${{ secrets.A11_DEPLOY_HOST }}
+          A11_KEY: ${{ secrets.A11_DEPLOY_SSH_KEY }}
+          A11_HOST_KEY: ${{ secrets.A11_DEPLOY_HOST_KEY }}
+          SOURCE_SHA: ${{ needs.verify-source.outputs.sha }}
+          SOURCE_RUN: ${{ needs.verify-source.outputs.run }}
+          SOURCE_ATTEMPT: ${{ needs.verify-source.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          [[ $A11_HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$ ]]
+          [[ $A11_HOST_KEY =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]]
+          [[ $SOURCE_SHA =~ ^[a-f0-9]{40}$ && $SOURCE_RUN =~ ^[1-9][0-9]{0,18}$ && $SOURCE_ATTEMPT =~ ^[1-9][0-9]{0,8}$ ]]
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -f -- "$ssh_dir/key" "$ssh_dir/known_hosts"; rmdir -- "$ssh_dir"' EXIT
+          printf '%s\n' "$A11_KEY" > "$ssh_dir/key"
+          printf 'haiplane-a11-deploy %s\n' "$A11_HOST_KEY" > "$ssh_dir/known_hosts"
+          ssh -F /dev/null -T -i "$ssh_dir/key" -o BatchMode=yes -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o HostKeyAlias=haiplane-a11-deploy \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -- "haiplane-ci@$A11_HOST" enqueue "$SOURCE_SHA" "$SOURCE_RUN" "$SOURCE_ATTEMPT"

@@ -48,6 +48,17 @@
 # kept (nothing is uninstalled); pip, setuptools and wheel are not in the sets.
 set -euo pipefail
 
+# A root-owned, persistent host hold for changing the delivery destination.
+require_a12_delivery_open() {
+  local marker=/etc/haiplane-a12-cd-paused
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    echo 'A12 delivery refused: /etc/haiplane-a12-cd-paused is present' >&2
+    exit 1
+  fi
+}
+
+require_a12_delivery_open
+
 STAGING="$HOME/haiplane-hub-src-staging"
 DEST=/opt/haiplane-hub/src
 # Overridable so the failure branch can be exercised against a dead port instead
@@ -347,6 +358,7 @@ backup_step() {
 
 backup_step
 
+require_a12_delivery_open
 sudo rsync -a --delete "$STAGING/" "$DEST/" 7>&- 8>&-
 sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$DEST" 7>&- 8>&-
 # #1620: sets from the lock (wheels only, hashes, no resolution), then the app
@@ -370,6 +382,7 @@ if [ "$DRAIN_ON" = 1 ]; then
   # the same single budget, what is left of it.
   drain_step recheck
 fi
+require_a12_delivery_open
 sudo systemctl restart haiplane-hub 7>&- 8>&-
 
 # Readiness is polled, not slept for. The unit is Type=simple, so systemd calls
