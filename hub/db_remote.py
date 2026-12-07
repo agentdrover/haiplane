@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import Coroutine, Iterator, Mapping, Sequence
 import sqlite3
 from typing import Any
 
@@ -42,21 +42,32 @@ _ERRORS = {
 }
 
 
+def _column_key(name: str) -> str:
+    # sqlite3.Row matches ASCII names case-insensitively and uses exact
+    # spelling for all other names.
+    return name.lower() if name.isascii() else name
+
+
 class RemoteRow:
     """The indexing, iteration and mapping operations used on sqlite3.Row."""
 
-    def __init__(self, names: Sequence[str], values: Sequence[Any]) -> None:
+    def __init__(
+        self,
+        names: Sequence[str],
+        column_indexes: Mapping[str, int],
+        values: Sequence[Any],
+    ) -> None:
         self._names = names
+        self._column_indexes = column_indexes
         self._values = tuple(values)
 
     def __getitem__(self, key: int | slice | str) -> Any:
         if isinstance(key, str):
-            for index, name in enumerate(self._names):
-                if key == name or (
-                    key.isascii() and name.isascii() and key.lower() == name.lower()
-                ):
-                    return self._values[index]
-            raise IndexError("No item with that key")
+            try:
+                position = self._column_indexes[_column_key(key)]
+            except KeyError:
+                raise IndexError("No item with that key") from None
+            return self._values[position]
         return self._values[key]
 
     def __iter__(self) -> Iterator[Any]:
@@ -74,6 +85,9 @@ class RemoteCursor:
         self._db = db
         self._id: int | None = result["cursor"]
         self._names: list[str] = result["columns"]
+        self._column_indexes: dict[str, int] = {}
+        for index, name in enumerate(self._names):
+            self._column_indexes.setdefault(_column_key(name), index)
         self.rowcount: int = result["rowcount"]
         self.lastrowid: int | None = result["lastrowid"]
 
@@ -90,7 +104,9 @@ class RemoteCursor:
             if not rows and not batch["done"]:
                 raise db_wire.ProtocolError("database cursor made no progress")
             self.rowcount = batch["rowcount"]
-            result.extend(RemoteRow(self._names, row) for row in rows)
+            result.extend(
+                RemoteRow(self._names, self._column_indexes, row) for row in rows
+            )
             remaining -= len(rows)
             if batch["done"]:
                 self._id = None
