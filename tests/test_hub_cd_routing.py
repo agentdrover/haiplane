@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.test_ci_workflow_contract import _eval
+from tests.test_ci_workflow_contract import _eval, _job_condition_holds
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVELOP_WORKFLOW = ROOT / ".github/workflows/ci.yml"
@@ -32,7 +32,7 @@ def test_a12_and_a11_have_one_source_selection_and_one_concurrency_group():
     assert "delivery-route.outputs.target == 'a12'" in deploy["if"]
     assert "vars.HUB_DELIVERY_MODE == 'a12'" in deploy["if"]
     assert deploy["needs"] == ["test", "delivery-route"]
-    assert alternate["if"] == "needs.delivery-route.outputs.target == 'a11'"
+    assert "needs.delivery-route.outputs.target == 'a11'" in alternate["if"]
     assert alternate["name"] == MARKER
     assert send["concurrency"] == deploy["concurrency"]
     assert send["concurrency"]["cancel-in-progress"] == "false"
@@ -66,6 +66,30 @@ def test_a12_gate_uses_both_the_original_selection_and_current_mode(
     assert _eval(gate, selected_target=selected, delivery_mode=mode) is allowed
 
 
+@pytest.mark.parametrize("attempt, permitted", [("2", False), ("3", True), ("", False)])
+def test_both_destinations_require_a_selector_from_the_current_attempt(
+    attempt, permitted
+):
+    jobs = load_workflow(DEVELOP_WORKFLOW)["jobs"]
+    assert (
+        _eval(jobs["deploy"]["if"], run_attempt="3", selected_attempt=attempt)
+        is permitted
+    )
+    assert (
+        _job_condition_holds(
+            jobs["a11-delivery-marker"]["if"],
+            "a11-delivery-marker",
+            {"delivery-route": "success"},
+            event="push",
+            ref="refs/heads/main",
+            selected_target="a11",
+            run_attempt="3",
+            selected_attempt=attempt,
+        )
+        is permitted
+    )
+
+
 @pytest.mark.parametrize(
     ("mode", "target"),
     [
@@ -85,10 +109,14 @@ def test_source_selector_controls_only_explicit_delivery_modes(tmp_path, mode, t
     destination = tmp_path / "output"
     subprocess.run(
         ["bash", "-eu", "-c", script],
-        env={"DELIVERY_MODE": mode, "GITHUB_OUTPUT": str(destination)},
+        env={
+            "DELIVERY_MODE": mode,
+            "GITHUB_OUTPUT": str(destination),
+            "GITHUB_RUN_ATTEMPT": "3",
+        },
         check=True,
     )
-    assert destination.read_text() == f"target={target}\n"
+    assert destination.read_text() == f"target={target}\nattempt=3\n"
 
 
 @pytest.fixture
@@ -110,6 +138,7 @@ def authorized_runner():
         "head_branch": "main",
         "conclusion": "success",
         "status": "completed",
+        "run_started_at": "2026-07-11T14:14:30Z",
         "path": ".github/workflows/ci.yml",
         "repository": {"full_name": REPO},
         "head_repository": {"full_name": REPO},
@@ -121,6 +150,8 @@ def authorized_runner():
         "head_sha": SHA,
         "status": "completed",
         "conclusion": "success",
+        "started_at": "2026-07-11T14:14:39Z",
+        "completed_at": "2026-07-11T14:14:50Z",
     }
 
     def evaluate(*, mode="a11", event=None, latest=None, markers=None, total=None):
@@ -165,6 +196,34 @@ def test_foreign_or_inherited_markers_cannot_authorize_delivery(
     markers, authorized_runner
 ):
     assert authorized_runner(markers=markers) is None
+
+
+def test_github_partial_rerun_relabels_the_inherited_marker(authorized_runner):
+    # GitHub assigns a new job ID and the current run_attempt to a copied job.
+    # These are the timestamps of a copied success from public run 29147972600.
+    marker = {
+        "id": 86552424021,
+        "run_attempt": 3,
+        "started_at": "2026-07-11T09:35:24Z",
+        "completed_at": "2026-07-11T09:35:42Z",
+    }
+    assert authorized_runner(markers=[marker]) is None
+
+
+@pytest.mark.parametrize(
+    ("latest", "marker"),
+    [
+        ({"run_started_at": None}, {}),
+        ({}, {"started_at": "not-a-timestamp"}),
+        ({}, {"started_at": "2026-07-11T14:14:30Z"}),
+        ({}, {"completed_at": None}),
+        ({}, {"completed_at": "2026-07-11T14:14:32Z"}),
+    ],
+)
+def test_marker_requires_an_unambiguous_execution_interval(
+    authorized_runner, latest, marker
+):
+    assert authorized_runner(latest=latest, markers=[marker]) is None
 
 
 @pytest.mark.parametrize(

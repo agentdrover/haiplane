@@ -30,6 +30,7 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          from datetime import datetime
           from pathlib import Path
           import re
           import urllib.request
@@ -67,7 +68,8 @@ jobs:
                   return None
               sha, run_id, attempt = identity
               resource = f'actions/runs/{run_id}'
-              if run_identity(github(resource)) != identity:
+              run = github(resource)
+              if run_identity(run) != identity:
                   return None
               jobs = github(f'{resource}/attempts/{attempt}/jobs?per_page=100')
               # The source CI currently has fewer than 100 jobs. A truncated API
@@ -86,7 +88,22 @@ jobs:
                   or marker['conclusion'] != 'success'
               ):
                   return None
+              # GitHub relabels inherited successful jobs with the latest
+              # attempt number but keeps their old execution timestamps.
+              if not marker_ran_this_attempt(run, marker):
+                  return None
               return identity
+
+
+          def marker_ran_this_attempt(run, marker):
+              fmt = '%Y-%m-%dT%H:%M:%SZ'
+              try:
+                  attempt_start = datetime.strptime(run.get('run_started_at'), fmt)
+                  marker_start = datetime.strptime(marker.get('started_at'), fmt)
+                  marker_end = datetime.strptime(marker.get('completed_at'), fmt)
+              except (TypeError, ValueError):
+                  return False
+              return attempt_start < marker_start <= marker_end
 
 
           def github(path):

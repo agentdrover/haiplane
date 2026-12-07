@@ -1059,6 +1059,7 @@ jobs:
     timeout-minutes: 2
     outputs:
       target: ${{ steps.select.outputs.target }}
+      attempt: ${{ steps.select.outputs.attempt }}
     steps:
       - name: Record the sole delivery destination for this attempt
         id: select
@@ -1070,11 +1071,12 @@ jobs:
             a11) printf 'target=a11\n' >> "$GITHUB_OUTPUT" ;;
             *) printf 'target=pause\n' >> "$GITHUB_OUTPUT" ;;
           esac
+          printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   a11-delivery-marker:
     name: Authorize A11 for this CI attempt
     needs: delivery-route
-    if: needs.delivery-route.outputs.target == 'a11'
+    if: needs.delivery-route.outputs.target == 'a11' && needs.delivery-route.outputs.attempt == github.run_attempt
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 2
@@ -1092,7 +1094,7 @@ jobs:
     # the evidence job is skipped (evidence_run=false), so the old condition
     # skipped every deploy. !cancelled() replaces the implicit success() and
     # needs.test.result == 'success' keeps a red or skipped test from shipping.
-    if: ${{ !cancelled() && needs.test.result == 'success' && needs.delivery-route.outputs.target == 'a12' && (vars.HUB_DELIVERY_MODE == '' || vars.HUB_DELIVERY_MODE == 'a12') && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.delivery-route.outputs.target == 'a12' && needs.delivery-route.outputs.attempt == github.run_attempt && (vars.HUB_DELIVERY_MODE == '' || vars.HUB_DELIVERY_MODE == 'a12') && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     environment: production
     # #1588: деплой ждёт идущие локальные deep-ревью до 1800 с (deploy/review-drain.sh),
     # потом rsync, pip, restart и health. Без своего предела job жил бы до 6 часов

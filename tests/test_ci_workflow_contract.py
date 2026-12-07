@@ -1342,6 +1342,8 @@ def _job_condition_holds(
     cancelled: bool = False,
     delivery_mode: str = "",
     selected_target: str = "a12",
+    run_attempt: str = "1",
+    selected_attempt: str = "1",
 ) -> bool:
     """Evaluate the deploy condition over the real job graph and routing context."""
     jobs = _doc()["jobs"]
@@ -1361,8 +1363,10 @@ def _job_condition_holds(
     env: dict[str, object] = {"github.event_name": event, "github.ref": ref}
     env.update({f"needs.{name}.result": results[name] for name in direct})
     env["vars.HUB_DELIVERY_MODE"] = delivery_mode
+    env["github.run_attempt"] = run_attempt
     if "delivery-route" in direct:
         env["needs.delivery-route.outputs.target"] = selected_target
+        env["needs.delivery-route.outputs.attempt"] = selected_attempt
     calls = {
         "success()": success,
         "failure()": any(results[a] == "failure" for a in parents),
