@@ -1144,7 +1144,12 @@ jobs:
       - name: Verify the A12 release is still current
         env:
           GH_TOKEN: ${{ github.token }}
+          DELIVERY_MODE: ${{ vars.HUB_DELIVERY_MODE }}
         run: |
+          case "${DELIVERY_MODE:-}" in
+            ""|a12) ;;
+            *) echo 'A12 delivery refused: A12 is no longer selected' >&2; exit 1 ;;
+          esac
           current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
           if [[ $current != "$GITHUB_SHA" ]]; then
             echo 'A12 delivery refused: this commit is no longer the tip of main' >&2
@@ -1157,13 +1162,6 @@ jobs:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOYED_SHA: ${{ github.sha }}
         run: |
-          ssh -i "$HOME/.ssh/id_deploy" -o BatchMode=yes \
-            "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' <<'A12_HOLD'
-          if [[ -e /etc/haiplane-a12-cd-paused || -L /etc/haiplane-a12-cd-paused ]]; then
-            echo 'A12 delivery refused: /etc/haiplane-a12-cd-paused is present' >&2
-            exit 1
-          fi
-          A12_HOLD
           # #1590: the commit goes into the file name of the pre-deploy backup.
           # .git is not in staging and the CI key's forced command takes no
           # arguments or environment, so the sha travels as a file of the tree.

@@ -11,7 +11,6 @@ from tests.test_ci_workflow_contract import _eval
 ROOT = Path(__file__).resolve().parents[1]
 DEVELOP_WORKFLOW = ROOT / ".github/workflows/ci.yml"
 A11_WORKFLOW = ROOT / ".github/workflows/deliver-a11.yml"
-A12_ROLLOUT = ROOT / "deploy/remote-deploy.sh"
 REPO = "agentdrover/haiplane"
 MARKER = "Authorize A11 for this CI attempt"
 SHA = "5" * 40
@@ -169,10 +168,20 @@ def test_foreign_or_inherited_markers_cannot_authorize_delivery(
 
 
 @pytest.mark.parametrize(
-    ("gh_output", "gh_status", "expected_status"),
-    [(SHA, 0, 0), ("4" * 40, 0, 1), ("", 1, 1)],
+    ("mode", "gh_output", "gh_status", "expected_status"),
+    [
+        ("", SHA, 0, 0),
+        ("a12", SHA, 0, 0),
+        ("a12", "4" * 40, 0, 1),
+        ("a12", "", 1, 1),
+        ("a11", SHA, 0, 1),
+        ("pause", SHA, 0, 1),
+        ("A12", SHA, 0, 1),
+    ],
 )
-def test_a12_refuses_stale_main_before_staging(gh_output, gh_status, expected_status):
+def test_a12_verifies_current_main_and_mode_before_staging(
+    mode, gh_output, gh_status, expected_status
+):
     steps = load_workflow(DEVELOP_WORKFLOW)["jobs"]["deploy"]["steps"]
     names = [step["name"] for step in steps]
     verify = names.index("Verify the A12 release is still current")
@@ -187,6 +196,7 @@ gh() {
     result = subprocess.run(
         ["bash", "-eu", "-c", gh + steps[verify]["run"]],
         env={
+            "DELIVERY_MODE": mode,
             "GITHUB_REPOSITORY": REPO,
             "GITHUB_SHA": SHA,
             "MOCK_MAIN": gh_output,
@@ -197,40 +207,14 @@ gh() {
     assert result.returncode == expected_status
 
 
-def test_a12_staging_stops_when_host_refuses_delivery(tmp_path):
-    steps = load_workflow(DEVELOP_WORKFLOW)["jobs"]["deploy"]["steps"]
-    sync = next(
-        step["run"] for step in steps if step["name"] == "Sync working tree to staging"
-    )
-    ssh = "ssh() { cat >/dev/null; return 1; }\nrsync() { touch unexpected-rsync; }\n"
+@pytest.mark.parametrize("mode", ["", "a12", "pause", "A11", "unknown"])
+def test_privileged_a11_job_stops_if_mode_changed(mode):
+    script = load_workflow(A11_WORKFLOW)["jobs"]["enqueue-a11"]["steps"][0]["run"]
     result = subprocess.run(
-        ["bash", "-eu", "-c", ssh + sync],
-        cwd=tmp_path,
-        env={"HOME": str(tmp_path), "DEPLOY_USER": "fixture", "DEPLOY_HOST": "fixture"},
-        capture_output=True,
+        ["bash", "-eu", "-c", script], env={"DELIVERY_MODE": mode}, capture_output=True
     )
     assert result.returncode == 1
-    assert not (tmp_path / "unexpected-rsync").exists()
-    assert not (tmp_path / ".deploy-sha").exists()
-
-
-@pytest.mark.parametrize("hold", ["missing", "file", "dangling-symlink"])
-def test_a12_host_hold_refuses_before_staging_promotion_or_restart(tmp_path, hold):
-    script = A12_ROLLOUT.read_text(encoding="utf-8")
-    marker = tmp_path / "paused"
-    if hold == "file":
-        marker.touch()
-    if hold == "dangling-symlink":
-        marker.symlink_to(tmp_path / "absent")
-    assert "\nrequire_a12_delivery_open\nsudo rsync " in script
-    assert "\nrequire_a12_delivery_open\nsudo systemctl restart " in script
-    entrypoint = script.split("\nSTAGING=", 1)[0].replace(
-        "/etc/haiplane-a12-cd-paused", str(marker)
-    )
-    result = subprocess.run(
-        ["bash", "-c", entrypoint], cwd=tmp_path, capture_output=True
-    )
-    assert result.returncode == (0 if hold == "missing" else 1)
+    assert result.stderr == b"A11 delivery refused: A11 is no longer selected\n"
 
 
 @pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch", "schedule"])

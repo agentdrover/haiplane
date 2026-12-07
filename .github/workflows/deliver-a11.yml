@@ -131,6 +131,7 @@ jobs:
     steps:
       - name: Send exact CI identity to the A11 updater receiver
         env:
+          DELIVERY_MODE: ${{ vars.HUB_DELIVERY_MODE }}
           A11_HOST: ${{ secrets.A11_DEPLOY_HOST }}
           A11_KEY: ${{ secrets.A11_DEPLOY_SSH_KEY }}
           A11_HOST_KEY: ${{ secrets.A11_DEPLOY_HOST_KEY }}
@@ -139,6 +140,10 @@ jobs:
           SOURCE_ATTEMPT: ${{ needs.verify-source.outputs.attempt }}
         run: |
           set -euo pipefail
+          if [[ $DELIVERY_MODE != a11 ]]; then
+            echo 'A11 delivery refused: A11 is no longer selected' >&2
+            exit 1
+          fi
           [[ $A11_HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$ ]]
           [[ $A11_HOST_KEY =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]]
           [[ $SOURCE_SHA =~ ^[a-f0-9]{40}$ && $SOURCE_RUN =~ ^[1-9][0-9]{0,18}$ && $SOURCE_ATTEMPT =~ ^[1-9][0-9]{0,8}$ ]]
