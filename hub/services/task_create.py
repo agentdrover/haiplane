@@ -15,9 +15,10 @@
   под локом, поиск ключа идемпотентности, допуск заморозки и вставка — одна
   транзакция; три пути rollback (``HTTPException``, ``IntegrityError`` с
   гонкой за ключ, любое иное исключение) оставлены как были;
-* replay (ключ уже известен, хеш тот же) возвращает ``is_new=False`` и не
-  повторяет ни dispatch, ни ``task_created``: они идут только из
-  ``finish_create`` и только после commit.
+* replay (ключ уже известен, хеш тот же) возвращает ``is_new=False`` без
+  нового dispatch или ``task_created``;
+* при обычном создании задача и ``task_created`` фиксируются вместе.
+  Немедленный dispatch и запись его результата выполняются после commit.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from hub.services.task_idempotency import (
     normalize_task_create,
     resolve_client_request_id,
 )
+from hub.task_id_admission import WriterAdmissionDenied
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,10 @@ async def _epic_project_at_creation(db: aiosqlite.Connection, body: TaskCreate) 
 
 def _wants_run(normalized: TaskCreate) -> bool:
     return normalized.run_immediately and normalized.source != TaskSource.agent
+
+
+def _creation_summary(task: TaskCreate, task_id: int) -> str:
+    return f"{task.task_type.value.capitalize()} #{task_id}: {task.title}"
 
 
 async def _plan_created_run(
@@ -284,6 +290,13 @@ async def insert_in_transaction(
         if replay is not None:
             return replay
         task_id = await _insert_new_task(db, plan)
+        if not _wants_run(plan.normalized):
+            await lc.log_activity(
+                db,
+                "task_created",
+                _creation_summary(plan.normalized, task_id),
+                commit=False,
+            )
         await db.commit()
         return task_id
     except HTTPException:
@@ -293,11 +306,15 @@ async def insert_in_transaction(
     except aiosqlite.IntegrityError:
         await db.rollback()
         return await _replay_after_conflict(db, plan.idem_key, plan.request_hash)
-    except BaseException:
+    except BaseException as exc:
         # Любое иное исключение (ValueError, OperationalError, отмена) не должно
         # оставлять BEGIN IMMEDIATE открытым и write-лок занятым (#1594).
         if owns_tx and db.in_transaction:
             await db.rollback()
+        if isinstance(exc, WriterAdmissionDenied) and not _wants_run(plan.normalized):
+            raise HTTPException(
+                503, "Database admission is temporarily unavailable"
+            ) from exc
         raise
 
 
@@ -318,18 +335,16 @@ async def _run_created_task(
 async def finish_create(
     db: aiosqlite.Connection, plan: CreatePlan, task_id: int
 ) -> lc.CreateTaskOutcome:
-    """После commit: dispatch, событие ``task_created``, итоговая карточка."""
+    """Запустить немедленный dispatch при запросе и вернуть итоговую карточку."""
     normalized = plan.normalized
-    result: dict[str, Any] = {}
     if _wants_run(normalized):
         result = await _run_created_task(db, task_id, plan.run_check, plan.run_held)
-
-    await lc.log_activity(
-        db,
-        "task_created",
-        f"{normalized.task_type.value.capitalize()} #{task_id}: {normalized.title}",
-        json.dumps(result, ensure_ascii=False) if result else None,
-    )
+        await lc.log_activity(
+            db,
+            "task_created",
+            _creation_summary(normalized, task_id),
+            json.dumps(result, ensure_ascii=False) if result else None,
+        )
 
     task = await _load_task_view(db, task_id)
     return lc.CreateTaskOutcome(task=task, is_new=True)
