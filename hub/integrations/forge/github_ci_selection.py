@@ -41,6 +41,7 @@ FOUR_PACKAGE_TRANSITIONS = {
     (FOUR_PACKAGE_WORKFLOW_A, FOUR_PACKAGE_WORKFLOW_A),
     (FOUR_PACKAGE_WORKFLOW_B, FOUR_PACKAGE_WORKFLOW_A),
     (FOUR_PACKAGE_WORKFLOW_B, FOUR_PACKAGE_WORKFLOW_B),
+    # A PR that introduces workflow C has a different pair and needs its own audit.
     (FOUR_PACKAGE_WORKFLOW_C, FOUR_PACKAGE_WORKFLOW_C),
 }  # (head workflow, base workflow)
 WORKFLOW_ID = 397248744

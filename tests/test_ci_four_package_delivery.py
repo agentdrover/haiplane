@@ -167,6 +167,18 @@ async def test_proves_current_four_package_workflow():
         (
             "head",
             "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_A,
+            "outside the audited CI profile",
+        ),
+        (
+            "base",
+            "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_A,
+            "outside the audited CI profile",
+        ),
+        (
+            "head",
+            "workflow",
             selection.FOUR_PACKAGE_WORKFLOW_B,
             "outside the audited CI profile",
         ),
