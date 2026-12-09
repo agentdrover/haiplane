@@ -137,6 +137,78 @@ async def test_proves_split_four_package_pr():
     assert evidence.archive_reads == [15526068609, 15527567692]
 
 
+WORKFLOW_C_BLOB = "9f12d9d4b2dfca555649a4500f484e03caaeb169"  # pragma: allowlist secret
+WORKFLOW_C_SUITE_BLOB = (
+    "825037740a2ff0dce646c9f3c8edb62ce786f8bb"  # pragma: allowlist secret
+)
+
+
+def current_workflow_evidence():
+    evidence = Evidence()
+    for ref in ("head", "base", "merge"):
+        evidence.data[f"{ref}_workflow"] = {"sha": WORKFLOW_C_BLOB}
+        evidence.data[f"{ref}_suite"] = {"sha": WORKFLOW_C_SUITE_BLOB}
+    return evidence
+
+
+@pytest.mark.asyncio
+async def test_proves_current_four_package_workflow():
+    evidence = current_workflow_evidence()
+    result = await evidence.probe()
+    assert result.outcome == CIProbeOutcome.passed, result
+    assert result.reason == "ci_ordinary_pr_proved"
+    assert len(evidence.archive_reads) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changed_ref", "evidence_type", "unexpected_sha", "detail"),
+    [
+        (
+            "head",
+            "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_B,
+            "outside the audited CI profile",
+        ),
+        (
+            "base",
+            "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_B,
+            "outside the audited CI profile",
+        ),
+        (
+            "head",
+            "workflow",
+            WORKFLOW_C_BLOB[:-1] + "0",
+            "outside the audited CI profile",
+        ),
+        (
+            "merge",
+            "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_B,
+            "not the audited pairs",
+        ),
+        (
+            "head",
+            "suite",
+            selection.FOUR_PACKAGE_SUITE_BLOBS[selection.FOUR_PACKAGE_WORKFLOW_A],
+            "not the audited pairs",
+        ),
+        ("base", "suite", "0" * 40, "not the audited pairs"),
+        ("merge", "suite", "0" * 40, "not the audited pairs"),
+    ],
+)
+async def test_refuses_unapproved_current_workflow_pair_or_suite(
+    changed_ref, evidence_type, unexpected_sha, detail
+):
+    evidence = current_workflow_evidence()
+    evidence.data[f"{changed_ref}_{evidence_type}"] = {"sha": unexpected_sha}
+    result = await evidence.probe()
+    assert result.outcome == CIProbeOutcome.unavailable, result
+    assert result.reason == "ci_equivalence_unproved"
+    assert detail in result.details
+
+
 PACKAGE = "k8 full suite (slot 0/4)"
 
 
@@ -217,6 +289,32 @@ async def test_first_four_package_attempt_never_uses_legacy_fallback(event_prese
     else:
         assert result.outcome == CIProbeOutcome.unavailable
         assert "exactly one GitHub PR event artifact" in result.details
+
+
+@pytest.mark.asyncio
+async def test_first_workflow_c_attempt_rejects_missing_event_without_legacy(
+    monkeypatch,
+):
+    evidence = current_workflow_evidence()
+    evidence.first_attempt_only()
+    evidence.data["artifacts"] = {"artifacts": [], "total_count": 0}
+    forge = GitHubForge()
+
+    async def api_json(endpoint, **kwargs):
+        return await evidence.get(endpoint)
+
+    async def legacy(*args, **kwargs):
+        pytest.fail("The pinned workflow must require the PR event artifact")
+
+    monkeypatch.setattr(forge, "_api_json", api_json)
+    monkeypatch.setattr(forge, "_legacy_pr_ci", legacy)
+    result = await forge.check_pr_ci(
+        evidence.pr["number"],
+        gh_repo=selection.PILOT_REPO,
+        contract_fingerprint=selection.PILOT_CONTRACT,
+    )
+    assert result.outcome == CIProbeOutcome.unavailable, result
+    assert "exactly one GitHub PR event artifact" in result.details
 
 
 @pytest.mark.asyncio
