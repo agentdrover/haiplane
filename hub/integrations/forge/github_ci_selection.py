@@ -26,14 +26,23 @@ FOUR_PACKAGE_WORKFLOW_A = (
 FOUR_PACKAGE_WORKFLOW_B = (
     "094995f5cfe881fc32af28a2b59e5a976bd6ed11"  # pragma: allowlist secret
 )
+FOUR_PACKAGE_WORKFLOW_C = (
+    "9f12d9d4b2dfca555649a4500f484e03caaeb169"  # pragma: allowlist secret
+)
+FOUR_PACKAGE_SUITE_B = (
+    "825037740a2ff0dce646c9f3c8edb62ce786f8bb"  # pragma: allowlist secret
+)
 FOUR_PACKAGE_SUITE_BLOBS = {
     FOUR_PACKAGE_WORKFLOW_A: "2d29f3591d5003efdf92b2f80ce12bee8ddb90b8",  # pragma: allowlist secret
-    FOUR_PACKAGE_WORKFLOW_B: "825037740a2ff0dce646c9f3c8edb62ce786f8bb",  # pragma: allowlist secret
+    FOUR_PACKAGE_WORKFLOW_B: FOUR_PACKAGE_SUITE_B,
+    FOUR_PACKAGE_WORKFLOW_C: FOUR_PACKAGE_SUITE_B,
 }
 FOUR_PACKAGE_TRANSITIONS = {
     (FOUR_PACKAGE_WORKFLOW_A, FOUR_PACKAGE_WORKFLOW_A),
     (FOUR_PACKAGE_WORKFLOW_B, FOUR_PACKAGE_WORKFLOW_A),
     (FOUR_PACKAGE_WORKFLOW_B, FOUR_PACKAGE_WORKFLOW_B),
+    # A PR that introduces workflow C has a different pair and needs its own audit.
+    (FOUR_PACKAGE_WORKFLOW_C, FOUR_PACKAGE_WORKFLOW_C),
 }  # (head workflow, base workflow)
 WORKFLOW_ID = 397248744
 HOSTED_COLLECTOR = "Collect Hub evidence"
