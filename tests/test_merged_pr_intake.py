@@ -1,6 +1,7 @@
 """Primary intake of a pull request already merged outside Hub."""
 
 import asyncio
+import sqlite3
 from unittest.mock import AsyncMock
 
 import pytest
@@ -445,10 +446,18 @@ async def test_pr_lookup_started_before_confirmation_cannot_overwrite_intake(
     assert confirmed["auto_review"]
 
 
+async def _disable_unixepoch(db):
+    # Shadow and verify the built-in before SQLite can cache the lease statement.
+    await db.create_function("unixepoch", 1, None)
+    with pytest.raises(sqlite3.OperationalError):
+        await db.execute_fetchall("SELECT unixepoch('now')")
+
+
 async def test_retry_finishes_pr_creation_after_accepted_submission_interruption(
     db,
     monkeypatch,
 ):
+    await _disable_unixepoch(db)
     git = _git(CIProbeOutcome.passed, merged=True)
     monkeypatch.setattr(
         lifecycle, "resolve_branch_tip", AsyncMock(return_value=(HEAD, ""))
@@ -470,8 +479,6 @@ async def test_retry_finishes_pr_creation_after_accepted_submission_interruption
     assert task["status"] == "review" and task["submission_generation"] == 1
     git.create_pr.assert_not_awaited()
     monkeypatch.setattr(lifecycle, "_open_pr_for_accepted_submission", complete)
-    # Shadow the newer built-in even when the test host ships recent SQLite.
-    await db.create_function("unixepoch", 1, None)
     dispatch = AsyncMock()
     monkeypatch.setattr(lifecycle, "_dispatch_cross_model_review", dispatch)
     await services.submit_for_review(db, task_id)
@@ -502,13 +509,13 @@ async def test_concurrent_retry_does_not_duplicate_pr_creation(db, db_dsn, monke
 
     git.push_branch = AsyncMock(side_effect=push)
     task_id = await _running_pair_task(db)
-    await db.create_function("unixepoch", 1, None)
+    await _disable_unixepoch(db)
     first = asyncio.create_task(services.submit_for_review(db, task_id))
     try:
         await asyncio.wait_for(pushing.wait(), timeout=10)
         other = await connect(db_dsn)
         try:
-            await other.create_function("unixepoch", 1, None)
+            await _disable_unixepoch(other)
             repeated = await services.submit_for_review(other, task_id)
         finally:
             await other.close()
