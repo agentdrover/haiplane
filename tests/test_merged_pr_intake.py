@@ -470,9 +470,17 @@ async def test_retry_finishes_pr_creation_after_accepted_submission_interruption
     assert task["status"] == "review" and task["submission_generation"] == 1
     git.create_pr.assert_not_awaited()
     monkeypatch.setattr(lifecycle, "_open_pr_for_accepted_submission", complete)
+    # Shadow the newer built-in even when the test host ships recent SQLite.
+    await db.create_function("unixepoch", 1, None)
+    dispatch = AsyncMock()
+    monkeypatch.setattr(lifecycle, "_dispatch_cross_model_review", dispatch)
     await services.submit_for_review(db, task_id)
     task = await repo.get_task(db, task_id)
     assert (task["pr_number"], task["submission_generation"]) == (512, 1)
+    assert task["submission_sha"] == HEAD
+    submission = await repo.get_submission(db, task_id, 1)
+    assert submission["delivery_pr_pending"] == 0
+    dispatch.assert_awaited_once_with(db, task_id)
     git.create_pr.assert_awaited_once()
 
 
@@ -494,11 +502,13 @@ async def test_concurrent_retry_does_not_duplicate_pr_creation(db, db_dsn, monke
 
     git.push_branch = AsyncMock(side_effect=push)
     task_id = await _running_pair_task(db)
+    await db.create_function("unixepoch", 1, None)
     first = asyncio.create_task(services.submit_for_review(db, task_id))
     try:
         await asyncio.wait_for(pushing.wait(), timeout=10)
         other = await connect(db_dsn)
         try:
+            await other.create_function("unixepoch", 1, None)
             repeated = await services.submit_for_review(other, task_id)
         finally:
             await other.close()
