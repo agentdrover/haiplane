@@ -169,8 +169,10 @@ async def _intent_claim(state: SubmitContext, generation: int):
     deadline = asyncio.get_running_loop().time() + _PR_OPERATION_SECONDS
     async with write_transaction(db):
         async with db.execute(
-            "UPDATE submissions SET delivery_pr_pending=unixepoch('now')+? "
-            "WHERE task_id=? AND generation=? AND delivery_pr_pending BETWEEN 1 AND unixepoch('now') "
+            "UPDATE submissions SET delivery_pr_pending="
+            "CAST(strftime('%s','now') AS INTEGER)+? "
+            "WHERE task_id=? AND generation=? "
+            "AND delivery_pr_pending BETWEEN 1 AND CAST(strftime('%s','now') AS INTEGER) "
             "RETURNING delivery_pr_pending",
             (_PR_LEASE_SECONDS, state.task_id, generation),
         ) as cursor:
