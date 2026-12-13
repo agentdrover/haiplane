@@ -6,6 +6,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import aiosqlite
@@ -247,6 +248,8 @@ def configured_route() -> CursorRoute | None:
     spool, profile = route.spool, route.profile
     if local_reviewer.runner_problem(spool):
         return None
+    if route.remote and remote.sandbox_receipt(Path(spool), time.time()) is None:
+        return None
     capabilities = local_reviewer.runner_capabilities(spool)
     if (
         capabilities is None
@@ -287,11 +290,19 @@ async def dispatch_if_managed(
         return False
     route = configured_route()
     if route is None:
+        configured = configured_profile_spool()
+        sandbox_unready = (
+            configured is not None
+            and configured.remote
+            and remote.sandbox_receipt(Path(configured.spool), time.time()) is None
+        )
         await gates.note_review_blocker(
             db,
             task,
             gates.ReviewBlocker(
-                "pilot_cursor_subscription_unavailable",
+                "pilot_cursor_sandbox_unavailable"
+                if sandbox_unready
+                else "pilot_cursor_subscription_unavailable",
                 "operator",
                 "restore_subscription_runner",
             ),
