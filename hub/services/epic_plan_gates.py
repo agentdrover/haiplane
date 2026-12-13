@@ -29,6 +29,39 @@ from hub.services import (
     verdict_owner,
 )
 
+VERDICT_NOT_DELEGATED = "pilot_verdict_not_delegated"
+
+
+async def verdict_scope_refusal(
+    db: aiosqlite.Connection, task_id: int, project: Any
+) -> tuple[str, str] | None:
+    if project is None or project["slug"] != epic_plan.PROJECT:
+        return None
+    if task_id in epic_plan.LEAVES and await managed(db, task_id):
+        return None
+    if await epic_plan_canary.managed(db, task_id):
+        return (
+            VERDICT_NOT_DELEGATED,
+            "Вердикт контрольного плана остаётся за владельцем.",
+        )
+    return (
+        "pilot_verdict_outside_scope",
+        "Задача вне четырёх листов пилота #2373. Вердикт остаётся за человеком.",
+    )
+
+
+async def require_unmanaged_verdict_scope(
+    db: aiosqlite.Connection, task_id: int, *, human_caller: bool
+) -> None:
+    if human_caller:
+        return
+    project = await repo.resolve_project_for_task(db, task_id)
+    if refusal := await verdict_scope_refusal(db, task_id, project):
+        reason, _ = refusal
+        raise epic_plan.PlanRefusal(
+            reason, details={"reason": reason, "task_id": task_id}
+        )
+
 
 async def _one(db: aiosqlite.Connection, query: str, values: tuple) -> Any:
     rows = await fetchall(db, query, values)
@@ -688,7 +721,7 @@ async def approval_refusal(
             not project_policy.verdict_is_delegated(policy)
             or "delegate_clean_r0_r2_verdict" not in decision.snapshot.allowed_actions
         ):
-            return "pilot_verdict_not_delegated"
+            return VERDICT_NOT_DELEGATED
     return ""
 
 
