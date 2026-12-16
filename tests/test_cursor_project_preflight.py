@@ -1,9 +1,11 @@
 """Exercise the preflight-only project lane without a provider process."""
 
 import json
+import runpy
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -207,3 +209,81 @@ def test_assembly_refuses_wrong_pair_or_evidence_in_the_wrong_order(staged_route
         preflight.assemble(
             route, denied, accepted.model_copy(update={"received_at": now + 60})
         )
+
+
+@pytest.mark.parametrize(
+    "scenario", ["missing", "legacy", "denied", "ready", "wrong_uid"]
+)
+async def test_native_probe_evidence_on_project_route(
+    client, staged_route, tmp_path, monkeypatch, scenario
+):
+    scripts = Path(__file__).resolve().parents[1] / "deploy/review-runner"
+    probe = runpy.run_path(str(scripts / "cursor-subscription-review.py"))[
+        "_ready_probe"
+    ]
+    worker = runpy.run_path(str(scripts / "cursor-remote-worker.py"))
+    runtime = staged_route.runtime.model_copy(
+        update={"cursor_worker_sha256": worker["_worker_digest"]()}
+    )
+    monkeypatch.setenv(RUNTIME_ENV, runtime.model_dump_json())
+    route = transport.configured_route()
+    assert route is not None
+    native = scenario in ("denied", "ready", "wrong_uid")
+
+    def run(argv, **kwargs):
+        assert native and "--preflight-only" in argv
+        if scenario == "denied":
+            kwargs["stdout"].write(b"uid_map: Operation not permitted")
+            return SimpleNamespace(returncode=2)
+        return SimpleNamespace(returncode=0)
+
+    with monkeypatch.context() as patch:
+        patch.setitem(probe.__globals__, "_authenticated", lambda *_: True)
+        patch.setitem(probe.__globals__, "_sandbox_identity", lambda: native)
+        patch.setitem(probe.__globals__, "_SCRATCH", tmp_path)
+        patch.setattr(probe.__globals__["subprocess"], "run", run)
+        patch.setattr("os.geteuid", lambda: 501 if scenario == "wrong_uid" else 994)
+        answer = probe("fixture", {}, route.account_fingerprint)
+
+    messages = []
+
+    def record(action, **fields):
+        messages.append({"action": action, **fields})
+
+    instance = worker["Worker"](
+        tmp_path,
+        SimpleNamespace(call=record),
+        None,
+        SimpleNamespace(subscription_terms_fingerprint=route.terms_fingerprint),
+        route.account_fingerprint,
+        project_review=scenario != "legacy",
+    )
+    instance.sandbox = worker["_sandbox_result"](
+        answer, route.account_fingerprint, instance.worker_sha, time.time()
+    )
+    instance._heartbeat()
+    (message,) = messages
+    assert message["action"] == "heartbeat"
+    result = await client.post(
+        config.CURSOR_REVIEW_WORKER_PATH,
+        headers={"Authorization": "Bearer " + "9" * 64},
+        json=message,
+    )
+    if scenario in ("legacy", "wrong_uid"):
+        assert result.status_code == 409
+        assert "sandbox_worker_sha256" not in message
+        with pytest.raises(ValueError, match="no valid project Cursor heartbeat"):
+            preflight.capture(route)
+        return
+    assert result.status_code == 200
+    if scenario == "missing":
+        with pytest.raises(ValueError, match="no native preflight result"):
+            preflight.capture(route)
+    elif scenario == "denied":
+        assert (
+            preflight.capture(route).sandbox_failure
+            == "cursor_sandbox_preflight_failed"
+        )
+    else:
+        assert preflight.capture(route).sandbox is not None
+    assert transport.ready_route() is None
