@@ -65,6 +65,8 @@ def heartbeat(
     now: float,
     sandbox: SandboxReceipt | None = None,
     sandbox_failure: SandboxFailure | None = None,
+    *,
+    sandbox_worker_sha256: str | None = None,
 ) -> bool:
     payload = {
         "time": now,
@@ -77,6 +79,8 @@ def heartbeat(
         "sandbox": sandbox.model_dump() if sandbox is not None else None,
         "sandbox_failure": sandbox_failure,
     }
+    if sandbox_worker_sha256 is not None:
+        payload["sandbox_worker_sha256"] = sandbox_worker_sha256
     try:
         with _sandbox_lock(spool):
             spool_protocol._write_spool_file(

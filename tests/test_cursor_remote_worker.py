@@ -69,9 +69,7 @@ class Runner:
         self.deadline_checks = 0
 
     async def _execute(self, cfg, jobdir):
-        assert (Path(cfg.scratch) / worker_module.DEADLINE_MARKER).read_text() == (
-            "1795611111\n"
-        )
+        assert not (Path(cfg.scratch) / ".subscription-start-before").exists()
         assert (Path(jobdir) / "start-requested").is_file()
         assert (Path(jobdir) / "prompt.txt").read_text() == "prompt"
         self.calls.append(jobdir)
@@ -91,6 +89,48 @@ def worker(state, hub, runner):
 
 def calls(hub, action):
     return [payload for name, payload in hub.requested if name == action]
+
+
+@pytest.mark.parametrize("project_review", [False, True])
+def test_negative_heartbeat_identifies_only_the_project_worker(
+    tmp_path, project_review
+):
+    hub = Hub()
+    cfg = SimpleNamespace(subscription_terms_fingerprint="a" * 64)
+    instance = worker_module.Worker(
+        tmp_path, hub, Runner(), cfg, "b" * 64, project_review=project_review
+    )
+    instance.sandbox = worker_module._sandbox_result(
+        {"account": "b" * 64, "status": "cursor_sandbox_preflight_failed"},
+        "b" * 64,
+        worker_module._worker_digest(),
+        time.time(),
+    )
+    instance._heartbeat()
+    (beat,) = calls(hub, "heartbeat")
+    assert beat["sandbox_failure"] == "cursor_sandbox_preflight_failed"
+    if project_review:
+        assert beat["sandbox_worker_sha256"] == worker_module._worker_digest()
+    else:
+        assert "sandbox_worker_sha256" not in beat
+
+
+def test_project_worker_reports_unavailable_after_its_file_changes(
+    tmp_path, monkeypatch
+):
+    hub = Hub()
+    cfg = SimpleNamespace(subscription_terms_fingerprint="a" * 64)
+    instance = worker_module.Worker(
+        tmp_path, hub, Runner(), cfg, "b" * 64, project_review=True
+    )
+    instance.sandbox = worker_module.SandboxStatus(failure=worker_module.SANDBOX_FAILED)
+    monkeypatch.setattr(worker_module, "_worker_digest", lambda: "f" * 64)
+
+    instance._heartbeat()
+
+    (beat,) = calls(hub, "heartbeat")
+    assert beat["sandbox_failure"] == "cursor_sandbox_check_unavailable"
+    assert "sandbox_worker_sha256" not in beat
 
 
 @pytest.mark.asyncio
@@ -184,6 +224,7 @@ def test_startup_verifies_account_without_review_command(monkeypatch):
         )
 
     monkeypatch.setattr(worker_module.subprocess, "run", check)
+    monkeypatch.setattr(worker_module, "_same_cursor_launch_files", lambda: True)
     cfg = SimpleNamespace(
         argv=("/usr/bin/sudo", "-n", "-u", "cursor-user", "/review-wrapper")
     )
@@ -201,6 +242,36 @@ def test_startup_verifies_account_without_review_command(monkeypatch):
     ]
     mismatch = worker_module._check_cursor_account(cfg, "c" * 64, worker_sha)
     assert mismatch.failure == worker_module.ACCOUNT_UNVERIFIED
+
+
+def test_worker_pins_its_launch_files():
+    assert worker_module._file_digest(worker_module.CURSOR_RUNNER) == (
+        worker_module.CURSOR_RUNNER_SHA
+    )
+    assert worker_module._file_digest(path.with_name("cursor-k8-entry.py")) == (
+        worker_module.CURSOR_ENTRY_SHA
+    )
+    assert worker_module._file_digest(worker_module.CURSOR_UNPACKER) == (
+        worker_module.CURSOR_UNPACKER_SHA
+    )
+    assert worker_module._file_digest(worker_module.CURSOR_WRAPPER) == (
+        worker_module.CURSOR_WRAPPER_SHA
+    )
+
+
+def test_ready_probe_refuses_mixed_runner_and_entry_revisions(monkeypatch):
+    def unexpected_check(*args, **kwargs):
+        pytest.fail("a mixed Cursor installation must not reach the OAuth probe")
+
+    monkeypatch.setattr(worker_module.subprocess, "run", unexpected_check)
+    monkeypatch.setattr(worker_module, "_same_cursor_launch_files", lambda: False)
+    cfg = SimpleNamespace(argv=("/usr/bin/sudo", "-n", "-u", "cursor-user"))
+    assert (
+        worker_module._check_cursor_account(
+            cfg, "b" * 64, worker_module._worker_digest()
+        ).failure
+        == worker_module.SANDBOX_CHECK_UNAVAILABLE
+    )
 
 
 @pytest.mark.asyncio
@@ -240,7 +311,7 @@ def test_stale_check_only_result_refuses_start():
 
 
 @pytest.mark.parametrize(
-    "changed", ["helper", "profile", "worker", "restrict", "expired"]
+    "changed", ["helper", "profile", "worker", "restrict", "expired", "launch_files"]
 )
 def test_last_runtime_check_refuses_drift(tmp_path, monkeypatch, changed):
     helper, profile, restrict = [
@@ -252,6 +323,7 @@ def test_last_runtime_check_refuses_drift(tmp_path, monkeypatch, changed):
     monkeypatch.setattr(worker_module, "SANDBOX_HELPER", helper)
     monkeypatch.setattr(worker_module, "SANDBOX_PROFILE", profile)
     monkeypatch.setattr(worker_module, "APPARMOR_RESTRICT", restrict)
+    monkeypatch.setattr(worker_module, "_same_cursor_launch_files", lambda: True)
     proof = sandbox_payload(worker=worker_module._worker_digest())
     proof["helper"] = worker_module._file_digest(helper)
     proof["profile"] = worker_module._file_digest(profile)
@@ -266,6 +338,8 @@ def test_last_runtime_check_refuses_drift(tmp_path, monkeypatch, changed):
         monkeypatch.setattr(worker_module, "_worker_digest", lambda: "d" * 64)
     elif changed == "restrict":
         restrict.write_text("0")
+    elif changed == "launch_files":
+        monkeypatch.setattr(worker_module, "_same_cursor_launch_files", lambda: False)
     else:
         proof["checked_at"] -= 30
     with pytest.raises(worker_module.JobRefused):

@@ -18,6 +18,9 @@ from hub.epic_plan_view import (
 from hub.services import (
     epic_plan,
     epic_plan_canary,
+    epic_plan_project_review_dispatch as project_review_dispatch,
+    epic_plan_project_review_policy as project_review_policy,
+    epic_plan_project_review_reservation as project_review_reservation,
     epic_plan_review_only,
     epic_plan_review_only_successor as successor,
 )
@@ -49,6 +52,50 @@ def require_signed_browser_request(
         request, presented or request.headers.get(CSRF_HEADER_NAME)
     ):
         raise HTTPException(403, detail={"reason": "plan_csrf_required"})
+
+
+_PROJECT_REVIEW_POLICY_PATH = "/api/projects/{slug}/epic-plan/review-policy"
+
+
+@router.get("/api/tasks/{task_id}/epic-plan/project-review-evidence")
+async def api_project_review_evidence(
+    task_id: int, request: Request, response: Response
+) -> project_review_reservation.EvidenceStatus:
+    response.headers["Cache-Control"] = "no-store"
+    check_reader(request, epic_plan_canary.APPROVAL_TASK)
+    return await project_review_reservation.read_status(_db(request), task_id)
+
+
+@router.post("/api/tasks/{task_id}/epic-plan/project-review-dispatch")
+async def api_dispatch_project_review(
+    task_id: int, request: Request, response: Response
+) -> project_review_reservation.Reservation:
+    response.headers["Cache-Control"] = "no-store"
+    require_signed_browser_request(request)
+    identity = check_reader(request, epic_plan_canary.APPROVAL_TASK)
+    return await project_review_dispatch.dispatch(_db(request), task_id, identity)
+
+
+@router.get(_PROJECT_REVIEW_POLICY_PATH)
+async def api_project_review_policy(
+    slug: str, request: Request, response: Response, enabled: bool | None = None
+) -> project_review_policy.PolicyView:
+    response.headers["Cache-Control"] = "no-store"
+    identity = check_reader(request, epic_plan_canary.APPROVAL_TASK)
+    return await project_review_policy.preview(_db(request), slug, identity, enabled)
+
+
+@router.post(_PROJECT_REVIEW_POLICY_PATH)
+async def api_decide_project_review_policy(
+    slug: str,
+    request: Request,
+    response: Response,
+    body: project_review_policy.PolicyChoice,
+) -> project_review_policy.PolicyDecision:
+    response.headers["Cache-Control"] = "no-store"
+    require_signed_browser_request(request)
+    identity = check_reader(request, epic_plan_canary.APPROVAL_TASK)
+    return await project_review_policy.change(_db(request), slug, body, identity)
 
 
 @router.get("/api/tasks/{epic_id}/epic-plan")

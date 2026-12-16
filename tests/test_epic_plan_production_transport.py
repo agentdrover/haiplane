@@ -635,7 +635,7 @@ def test_cursor_deadline_checked_after_oauth_without_calling_model(
     )
     main = runpy.run_path(str(path))["main"]
     monkeypatch.setitem(main.__globals__, "_authenticated", lambda *_args: True)
-    monkeypatch.setitem(main.__globals__, "_sandbox_preflight", lambda: True)
+    monkeypatch.setitem(main.__globals__, "_sandbox_preflight", lambda: "ready")
     monkeypatch.setattr(
         "sys.argv",
         [
@@ -663,7 +663,7 @@ def test_cursor_starts_under_absolute_runtime_limit(monkeypatch, tmp_path):
     )
     main = runpy.run_path(str(path))["main"]
     monkeypatch.setitem(main.__globals__, "_authenticated", lambda *_args: True)
-    monkeypatch.setitem(main.__globals__, "_sandbox_preflight", lambda: True)
+    monkeypatch.setitem(main.__globals__, "_sandbox_preflight", lambda: "ready")
     monkeypatch.setattr(
         "sys.argv",
         [

@@ -4708,10 +4708,12 @@ def _note_unknown_reviewer(task_id: int, expected_principal: int | None) -> None
 
 async def _automation_not_applicable_to_review(db, task):
     from hub.services.epic_plan_cursor import uses_subscription_route
+    from hub.services.epic_plan_project_review_reservation import owns_slot
     from hub.services.network_receipt import dedicated_worker_required
 
     return (
         automation_not_applicable(task)
+        or await owns_slot(db, task)
         or (db.in_transaction and await uses_subscription_route(db, task["id"]))
         or await dedicated_worker_required(db, task["id"])
     )
@@ -5615,6 +5617,7 @@ async def _insert_local_dispatch(
     second_door: bool,
     *,
     subscription_reservation: Any = None,
+    project_reservation: bool = False,
 ) -> tuple[int | None, str]:
     """Строка локального заказа, лента и событие — одна транзакция (#1653).
 
@@ -5627,6 +5630,12 @@ async def _insert_local_dispatch(
 
     Подписочный Cursor коммитит заказ вместе с допуском и одноразовым кодом.
     """
+    if project_reservation and (
+        second_door or subscription_reservation is not None or not db.in_transaction
+    ):
+        raise RuntimeError(
+            "The project review dispatch requires its reservation transaction"
+        )
     task_id = int(task["id"])
     try:
         if second_door:
@@ -5657,14 +5666,18 @@ async def _insert_local_dispatch(
         await report_binding.bind_code_to_dispatch(
             db, order.access_code, dispatch_id, task_id, generation, principal_id
         )
+        location = (
+            f"Машинное ревью зарезервировано для песочницы Cursor на K8: {why}. "
+            if project_reservation
+            else f"Машинное ревью запущено ЛОКАЛЬНО: {why}, "
+            "прогон идёт на хосте хаба под песочницей (#1180). "
+        )
         await repo.add_task_update(
             db,
             task_id,
             "hub",
             "status",
-            f"Машинное ревью запущено ЛОКАЛЬНО: {why}, "
-            f"прогон идёт на хосте хаба под песочницей (#1180). "
-            f"Профиль {order.profile}{_named_local_model(order.model)}, "
+            location + f"Профиль {order.profile}{_named_local_model(order.model)}, "
             f"прогон {run_id}. Правила репозитория: "
             f"{order.rules_note} (#873). Предмет ревью: {order.diff_note} (#874). "
             f"{snapshot_note(order.snapshot)}"
@@ -5692,7 +5705,7 @@ async def _insert_local_dispatch(
             await epic_plan_gates.attach_dispatch(
                 db, subscription_reservation, dispatch_id
             )
-        else:
+        elif not project_reservation:
             await db.commit()
         return dispatch_id, run_id
     except BaseException:

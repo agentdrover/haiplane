@@ -224,12 +224,12 @@ def _grant(snapshot: ReviewOnlySnapshot) -> authority.SpendingGrant:
     )
 
 
-def _pin_report(order, snapshot: ReviewOnlySnapshot):
+def pin_report(order, *, generation: int, sha: str, model: str):
     pin = json.dumps(
         {
-            "expected_generation": snapshot.generation,
-            "reviewed_sha": snapshot.sha,
-            "model": snapshot.model,
+            "expected_generation": generation,
+            "reviewed_sha": sha,
+            "model": model,
         },
         separators=(",", ":"),
     )
@@ -250,7 +250,12 @@ async def _insert_replacement(db, context: source.Source, order):
     grant = _grant(snapshot)
     work_id = await spend.record(db, grant)
     permit = await gates._issued_review_access(db, work_id, grant)
-    bound = _pin_report(cursor.bind_order_access(order, permit), snapshot)
+    bound = pin_report(
+        cursor.bind_order_access(order, permit),
+        generation=snapshot.generation,
+        sha=snapshot.sha,
+        model=snapshot.model,
+    )
     dispatch_id, _ = await review_dispatch._insert_local_dispatch(
         db,
         context.task,

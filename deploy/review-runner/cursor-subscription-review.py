@@ -125,12 +125,32 @@ def _sandbox_identity() -> bool:
         return False
 
 
-def _sandbox_preflight() -> bool:
+_READY = "ready"
+_UNAVAILABLE = "cursor_sandbox_check_unavailable"
+_DENIED = "cursor_sandbox_preflight_failed"
+
+
+def _native_result(code: int, detail: bytes) -> str:
+    # Only the pinned helper's observed namespace denial is negative evidence.
+    # A new diagnostic needs an independent offline check before we can count it.
+    if len(detail) > 4096:
+        return _UNAVAILABLE
+    if code == 0 and b"Operation not permitted" not in detail:
+        return _READY
+    if code == 2 and re.fullmatch(
+        rb"[ -~]*\buid_map\b: Operation not permitted(?: \(os error 1\))?",
+        detail.strip(),
+    ):
+        return _DENIED
+    return _UNAVAILABLE
+
+
+def _sandbox_preflight() -> str:
     if not _sandbox_identity():
-        return False
+        return _UNAVAILABLE
     try:
         if _SCRATCH.resolve(strict=True) != _SCRATCH:
-            return False
+            return _UNAVAILABLE
         with tempfile.TemporaryDirectory(prefix="sandbox-check-", dir=_SCRATCH) as path:
             workspace = Path(path) / "workspace"
             home = Path(path) / "home"
@@ -152,26 +172,29 @@ def _sandbox_preflight() -> bool:
                     }
                 )
             )
-            mark = subprocess.run(  # nosec B603 - pinned helper, synthetic input only
-                [
-                    str(_HELPER),
-                    "--policy",
-                    str(policy),
-                    "--preflight-only",
-                    "--",
-                    "/usr/bin/true",
-                ],
-                cwd=workspace,
-                env=review_environment(home),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-        return mark.returncode == 0 and _sandbox_identity()
+            with tempfile.TemporaryFile(dir=path) as diagnostic:
+                mark = subprocess.run(  # nosec B603 - pinned helper, synthetic input only
+                    [
+                        str(_HELPER),
+                        "--policy",
+                        str(policy),
+                        "--preflight-only",
+                        "--",
+                        "/usr/bin/true",
+                    ],
+                    cwd=workspace,
+                    env=review_environment(home),
+                    stdin=subprocess.DEVNULL,
+                    stdout=diagnostic,
+                    stderr=subprocess.STDOUT,
+                    timeout=5,
+                    check=False,
+                )
+                diagnostic.seek(0)
+                result = _native_result(mark.returncode, diagnostic.read(4097))
+        return result if _sandbox_identity() else _UNAVAILABLE
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return False
+        return _UNAVAILABLE
 
 
 def _ready_probe(
@@ -179,8 +202,9 @@ def _ready_probe(
 ) -> dict[str, str | int]:
     if not _authenticated(binary, env, account):
         return {"account": account, "status": "cursor_account_unverified"}
-    if not _sandbox_preflight():
-        return {"account": account, "status": "cursor_sandbox_preflight_failed"}
+    status = _sandbox_preflight()
+    if status != _READY:
+        return {"account": account, "status": status}
     return {
         "account": account,
         "status": "ready",
@@ -220,7 +244,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return 75
-    if not _sandbox_preflight():
+    if _sandbox_preflight() != _READY:
         print("Cursor sandbox preflight failed for the pinned runtime", file=sys.stderr)
         return 75
     now = time.time()

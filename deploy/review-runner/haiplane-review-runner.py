@@ -925,6 +925,15 @@ def _remove_workdir(workdir: str, unpacker) -> None:  # noqa: ANN001
     shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _write_subscription_deadline(workdir: str, scratch: str, deadline: int) -> None:
+    path = os.path.join(workdir, ".subscription-start-before")
+    # The directory is still private. Snapshot preparation seals it before sudo.
+    with open(path, "x", encoding="ascii") as marker:
+        os.fchown(marker.fileno(), -1, os.stat(scratch).st_gid)
+        os.fchmod(marker.fileno(), 0o440)
+        marker.write(f"{deadline}\n")
+
+
 async def _run(
     cfg: Config,
     jobdir: str,
@@ -944,6 +953,8 @@ async def _run(
     proc: asyncio.subprocess.Process | None = None
     try:
         home = workdir
+        if start_before:
+            _write_subscription_deadline(workdir, cfg.scratch, start_before)
         if snapshot is not None:
             # Приватный workdir (0700) до конца проверки; после неё он закрыт на
             # запись, а писать ревьюеру можно только в ``home`` внутри.

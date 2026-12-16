@@ -5,7 +5,11 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 Hash = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
-SandboxFailure = Literal["cursor_account_unverified", "cursor_sandbox_preflight_failed"]
+SandboxFailure = Literal[
+    "cursor_account_unverified",
+    "cursor_sandbox_preflight_failed",
+    "cursor_sandbox_check_unavailable",
+]
 _MAX_AGE = 30
 _MAX_CLOCK_SKEW = 5
 # SHA-256 digests of the approved K8 helper and AppArmor policy files.

@@ -84,6 +84,7 @@ from typing import Any, NamedTuple
 from hub import config
 from hub.integrations import review_snapshot
 from hub.integrations.protocols import SnapshotArchive
+from hub.integrations.protocols import SubscriptionJob as SubscriptionJob
 from hub.process_kill import kill_process_group
 
 log = logging.getLogger(__name__)
@@ -1214,16 +1215,6 @@ def _take_drain_lock(fd: int) -> None:
             time.sleep(DRAIN_LOCK_POLL_SEC)
 
 
-@dataclass(frozen=True)
-class SubscriptionJob:
-    terms_fingerprint: str
-    start_before: int
-    authority: bytes | None = None
-    dispatch_id: int | None = None
-    sha: str = ""
-    generation: int = 0
-
-
 def _submit_job_unless_draining(
     spool: str,
     prompt: str,
@@ -1664,7 +1655,15 @@ async def _run_via_runner(
         raise
     finally:
         if jobdir:
-            shutil.rmtree(jobdir, ignore_errors=True)
+            if (
+                subscription is not None
+                and subscription.retain_unconfirmed_start
+                and os.path.exists(os.path.join(jobdir, SPOOL_SUBSCRIPTION_STARTED))
+                and not os.path.exists(os.path.join(jobdir, SPOOL_RESULT))
+            ):
+                _cancel_job(jobdir, withdraw=True)
+            else:
+                shutil.rmtree(jobdir, ignore_errors=True)
 
 
 def _old_runner_hint(reason: str) -> str:
