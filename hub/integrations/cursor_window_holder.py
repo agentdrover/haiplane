@@ -182,11 +182,15 @@ def begin(
     deadline = int(time.time()) + 30
     acquire = _drain(path, window.holder_id, "acquire", deadline)
     recheck = _drain(path, window.holder_id, "recheck", deadline)
+    with hold.exclusive(path) as fd:
+        hold.admit(path, fd, "prepare")
+        marker = _marker(path)
+        until = _until(path, window.holder_id)
     started = time.monotonic()
     first = observe()
     with hold.exclusive(path) as fd:
-        marker = _marker(path)
-        until = _idle(path, window, first)
+        hold.require(until == _idle(path, window, first))
+        hold.require(marker == _marker(path))
         hold.require(time.time() < deadline)
         _fresh(started, first, until)
         hold.seal(path, fd, window)

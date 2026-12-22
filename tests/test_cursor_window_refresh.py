@@ -274,5 +274,28 @@ def test_real_marker_six_and_three_hundred(lab, monkeypatch):
         )
     assert snapshot == hold._journal().read_bytes()
     assert restore(lab)
+    lab.sample = replace(start, wall=start.wall + 301, boottime=start.boottime + 301)
     with pytest.raises(hold.Closed):
         refresh()
+
+
+def test_marker_must_not_change_during_first_observation(lab, clock):
+    before = hold._journal().read_bytes()
+
+    def observe():
+        if (
+            (lab.path / "draining")
+            .read_text()
+            .endswith(f"expires={lab.sample.wall + 450}\n")
+        ):
+            return lab.sample
+        replacement = lab.path / "foreign"
+        replacement.write_text(
+            f"owner={lab.window.holder_id}\nexpires={lab.sample.wall + 450}\n"
+        )
+        replacement.replace(lab.path / "draining")
+        return lab.sample
+
+    with pytest.raises(hold.Closed):
+        holder.begin(lab.path, lab.window, observe, lab.signer)
+    assert hold._journal().read_bytes() == before
