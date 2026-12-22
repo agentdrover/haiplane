@@ -32,7 +32,9 @@ BOOT = "11111111-2222-3333-4444-555555555555"
 def lab(tmp_path, monkeypatch):
     path = tmp_path / "cursor"
     path.mkdir()
+    path.chmod(0o2770)
     (path / ".drain.lock").touch()
+    (path / ".drain.lock").chmod(0o660)
     other = tmp_path / "ordinary"
     other.mkdir()
     install_flock(tmp_path / "bin")
@@ -92,6 +94,108 @@ def test_acquire_recheck_expiry_and_verified_restore(lab, monkeypatch):
     assert hold.restore(lab.path, lab.window, signature)
     assert not hold.restore(lab.path, lab.window, signature)
     assert (Path(publish(lab.path)) / "job.json").exists()
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o777, 0o1777, 0o2777, 0o3777])
+def test_unsafe_spool_modes_deny_even_when_unheld(lab, mode):
+    lab.path.chmod(mode)
+    with pytest.raises(hold.Closed):
+        hold.dedicated(lab.path)
+    denied(lab.path)
+
+
+@pytest.mark.parametrize("fault", ["anchor", "replace", "extra_link", "writable"])
+def test_group_writable_queue_cannot_switch_lock(lab, fault):
+    lock = lab.path / ".drain.lock"
+    anchor = hold._anchor(lab.path)
+    assert anchor.parent == lab.path.parent
+    assert anchor.samefile(lock)
+    if fault == "anchor":
+        anchor.unlink()
+    elif fault == "replace":
+        lock.unlink()
+        lock.touch()
+        assert not anchor.samefile(lock)
+    elif fault == "extra_link":
+        os.link(lock, lab.path / "alias")
+    else:
+        lock.chmod(0o666)
+    denied(lab.path)
+    with pytest.raises(hold.Closed):
+        seal(lab)
+
+
+def test_sticky_setgid_service_spool(lab):
+    lab.path.chmod(0o3770)
+    with hold.exclusive(lab.path) as fd:
+        hold.admit(lab.path, fd, "next")
+    seal(lab)
+    denied(lab.path)
+
+
+def test_group_drift_after_provision(lab, monkeypatch):
+    original = Path.stat
+
+    def changed(path, *args, **kwargs):
+        info = original(path, *args, **kwargs)
+        if path == lab.path:
+            return SimpleNamespace(
+                st_gid=info.st_gid + 1, st_mode=info.st_mode, st_uid=info.st_uid
+            )
+        return info
+
+    with hold.exclusive(lab.path) as fd:
+        monkeypatch.setattr(Path, "stat", changed)
+        with pytest.raises(hold.Closed):
+            hold._binding(lab.path, fd)
+
+
+def test_lock_contention_before_provision_leaves_no_anchor(tmp_path, monkeypatch):
+    path = tmp_path / "dedicated"
+    path.mkdir()
+    path.chmod(0o2770)
+    (path / ".drain.lock").touch()
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", str(path))
+    monkeypatch.setattr(config, "HOME", tmp_path)
+    key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    with hold._locked(path), pytest.raises(hold.Closed, match="lock busy"):
+        hold.provision(path, key)
+    assert not hold._anchor(path).exists()
+    hold.provision(path, key)
+
+
+def test_lost_deploy_lock_stops_before_acquire(lab, monkeypatch):
+    (lab.path / ".drain.lock").unlink()
+    monkeypatch.setattr(holder, "_drain", lambda *args: pytest.fail("unexpected drain"))
+    with pytest.raises(hold.Closed):
+        holder.prepare(lab.path, lab.window, lambda: lab.sample, lab.signer)
+
+
+def test_lock_swap_during_initialization_stays_closed(tmp_path, monkeypatch):
+    path = tmp_path / "dedicated"
+    path.mkdir()
+    path.chmod(0o2770)
+    lock = path / ".drain.lock"
+    lock.touch()
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", str(path))
+    monkeypatch.setattr(config, "HOME", tmp_path)
+    original = os.link
+
+    def swap(source, anchor, **kwargs):
+        original(source, anchor, **kwargs)
+        lock.unlink()
+        lock.touch()
+
+    monkeypatch.setattr(os, "link", swap)
+    with pytest.raises(hold.Closed):
+        hold.provision(
+            path, Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        )
+    assert not hold._journal().exists()
+    monkeypatch.delenv(FLAG)
+    denied(path)
 
 
 def test_original_deploy_unchanged_without_feature(lab, monkeypatch):

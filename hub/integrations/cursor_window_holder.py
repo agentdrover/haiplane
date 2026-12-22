@@ -143,6 +143,10 @@ def prepare(
     window.validate()
     hold.dedicated(path)
     hold.require(window.spool == hold.fingerprint(path))
+    # The deploy script can create a missing lock. Check the original inode
+    # before invoking it, then verify it again under the lock before sealing.
+    with hold.exclusive(path) as fd:
+        hold.admit(path, fd, "prepare")
     deadline = int(time.time()) + 30
     acquire = _drain(path, window.holder_id, "acquire", deadline)
     recheck = _drain(path, window.holder_id, "recheck", deadline)

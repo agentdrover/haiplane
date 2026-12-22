@@ -60,7 +60,7 @@ def _exists(path: Path) -> bool:
 def protected(path: Path) -> bool:
     """The flag opts a spool in. Losing the flag cannot clear a previous hold."""
     try:
-        if _exists(_pin(path)) or _exists(_head(path)):
+        if _exists(_pin(path)) or _exists(_head(path)) or _exists(_anchor(path)):
             return True
         configured = config.env_get("EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", "").strip()
         if not configured or path.resolve() != Path(configured).resolve():
@@ -80,11 +80,12 @@ def dedicated(path: Path) -> None:
     require(not ordinary or path.resolve() != Path(ordinary).resolve())
     parent = path.resolve(strict=True).parent.stat()
     require(parent.st_uid in {0, os.geteuid()} and not parent.st_mode & 0o022)
-    mode = path.stat()
-    require(
-        mode.st_uid == os.geteuid()
-        and (not mode.st_mode & 0o022 or bool(mode.st_mode & stat.S_ISVTX))
-    )
+    spool = path.lstat()
+    require(stat.S_ISDIR(spool.st_mode) and spool.st_uid == os.geteuid())
+    # Deployment shares the setgid queue with its service group. Sticky
+    # controls unlinking, not who may write, so never admit world-write.
+    mode = stat.S_IMODE(spool.st_mode)
+    require(not mode & 0o022 or mode in {0o2770, 0o3770})
 
 
 def open_publication_lock(spool: str) -> int | None:
@@ -155,21 +156,30 @@ def _journal() -> Path:
     return config.HOME / ".cursor-window-v1"
 
 
+def _anchor(path: Path) -> Path:
+    return _head(path).with_suffix(".lock")
+
+
 def _binding(path: Path, fd: int) -> dict:
     lock = path / ".drain.lock"
     info = lock.lstat()
+    spool = path.stat()
     require(
         stat.S_ISREG(info.st_mode)
-        and info.st_nlink == 1
+        and info.st_nlink == 2
+        and info.st_uid == os.geteuid()
+        and not info.st_mode & 0o002
+        and info.st_gid == spool.st_gid
         and os.path.samestat(info, os.fstat(fd))
+        and os.path.samestat(info, _anchor(path).lstat())
     )
     # Reassert exclusive ownership on this open file description.
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    return {"spool": fingerprint(path), "lock": fingerprint(lock)}
+    return {"spool": fingerprint(path), "lock": fingerprint(lock), "gid": spool.st_gid}
 
 
 @contextlib.contextmanager
-def exclusive(path: Path):
+def _locked(path: Path):
     """Never wait for flock on the event loop. Busy is a refusal."""
     try:
         fd = os.open(path / ".drain.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -178,12 +188,21 @@ def exclusive(path: Path):
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            _binding(path, fd)
         except OSError as exc:
             raise Closed("lock busy") from exc
         yield fd
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def exclusive(path: Path):
+    with _locked(path) as fd:
+        try:
+            _binding(path, fd)
+        except OSError as exc:
+            raise Closed("lock binding unavailable") from exc
+        yield fd
 
 
 def _head(path: Path) -> Path:
@@ -226,9 +245,19 @@ def provision(path: Path, verifier: bytes) -> None:
     """Offline once, with publishers stopped. Never called by startup or a client."""
     dedicated(path)
     Ed25519PublicKey.from_public_bytes(verifier)
-    with exclusive(path) as fd:
+    require(not _exists(_head(path)) and not _exists(_journal()))
+    # Keep the pre-existing deploy inode alive even if the service group
+    # unlinks the name in the spool. Never replace a missing or stale lock.
+    lock = path / ".drain.lock"
+    info = lock.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    require(info.st_uid == os.geteuid() and info.st_gid == path.stat().st_gid)
+    require(not info.st_mode & 0o002 and not _exists(_anchor(path)))
+    with _locked(path) as fd:
+        require(os.path.samestat(info, os.fstat(fd)) and not _exists(_pin(path)))
+        os.link(lock, _anchor(path), follow_symlinks=False)
+        _sync_parent(_anchor(path))
         binding = _binding(path, fd)
-        require(not _exists(_head(path)) and not _exists(_journal()))
         with _file(_pin(path), os.O_RDWR | os.O_CREAT | os.O_EXCL) as pin:
             digest = hashlib.sha256(verifier).digest()
             require(pin.write(digest) == len(digest))
