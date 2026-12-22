@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import subprocess  # nosec B404 - fixed deploy script only
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,8 +123,8 @@ def _receipt(
         observed=observation.wall,
         monotonic=observation.boottime,
         held_until=until,
-        acquire=acquire,
-        recheck=recheck,
+        acquire=acquire.copy(),
+        recheck=recheck.copy(),
         dedicated=True,
         admission="closed_until_verified_restore",
         queued=0,
@@ -140,6 +141,37 @@ def prepare(
     signer: Ed25519PrivateKey,
 ) -> dict:
     """One local transition. Supply the trusted clock and signer only in the lab."""
+    initial, _ = begin(path, window, observe, signer)
+    return initial
+
+
+def _marker(path: Path) -> tuple[int, int, int]:
+    info = (path / "draining").lstat()
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def _consistent(first: Observation, sample: Observation) -> None:
+    wall = sample.wall - first.wall
+    mono = sample.boottime - first.boottime
+    hold.require(wall >= 0 and mono >= 0 and abs(wall - mono) <= 2)
+
+
+def _fresh(start: float, sample: Observation, until: int) -> None:
+    # Different machines have different boot epochs. Bound the local call
+    # duration, never compare Hub uptime to K8 CLOCK_BOOTTIME.
+    now = time.time()
+    hold.require(0 <= time.monotonic() - start <= 2)
+    hold.require(abs(now - sample.wall) <= 2 and until - int(now) >= 60)
+
+
+def begin(
+    path: Path,
+    window: hold.Window,
+    observe: Callable[[], Observation],
+    signer: Ed25519PrivateKey,
+) -> tuple[dict, Callable[[], dict]]:
+    """Seal once. Only the original trusted holder can refresh, without inputs."""
+    issuer = signer.public_key().public_bytes_raw()
     window.validate()
     hold.dedicated(path)
     hold.require(window.spool == hold.fingerprint(path))
@@ -151,17 +183,61 @@ def prepare(
     acquire = _drain(path, window.holder_id, "acquire", deadline)
     recheck = _drain(path, window.holder_id, "recheck", deadline)
     with hold.exclusive(path) as fd:
-        sample = observe()
-        until = _idle(path, window, sample)
-        first = sample
-        hold.seal(path, fd, window)
-        sample = observe()
-        hold.require(until == _idle(path, window, sample))
-        hold.require(sample.boottime >= first.boottime and sample.wall >= first.wall)
+        hold.admit(path, fd, "prepare")
+        marker = _marker(path)
+        until = _until(path, window.holder_id)
+    started = time.monotonic()
+    first = observe()
+    with hold.exclusive(path) as fd:
+        hold.require(until == _idle(path, window, first))
+        hold.require(marker == _marker(path))
         hold.require(time.time() < deadline)
-        payload = _receipt(window, sample, until, acquire, recheck)
-        signature = signer.sign(b"k8-ops/v1/drain\0" + hold.canonical(payload))
-        return {
-            "payload": payload,
-            "signature": base64.b64encode(signature).decode("ascii"),
-        }
+        _fresh(started, first, until)
+        hold.seal(path, fd, window)
+
+    def issue(sample: Observation, start: float, initial: bool) -> dict:
+        # Only local checks and an in-memory key under the publication lock.
+        with hold.exclusive(path) as fd:
+            hold.require_held(path, fd, window, issuer)
+            hold.require(until == _idle(path, window, sample))
+            hold.require(marker == _marker(path))
+            _consistent(first, sample)
+            if initial:
+                hold.require(time.time() < deadline)
+            payload = _receipt(window, sample, until, acquire, recheck)
+            _fresh(start, sample, until)
+            signature = signer.sign(b"k8-ops/v1/drain\0" + hold.canonical(payload))
+            return dict(
+                payload=payload, signature=base64.b64encode(signature).decode("ascii")
+            )
+
+    started = time.monotonic()
+    previous = observe()
+    receipt = issue(previous, started, True)
+    guard = threading.Lock()
+    pid = os.getpid()
+    usable = True
+
+    def refresh() -> dict:
+        # Loss or ambiguity invalidates this handle, never the durable hold.
+        nonlocal previous, usable
+        hold.require(os.getpid() == pid and guard.acquire(blocking=False))
+        try:
+            hold.require(usable)
+            usable = False
+            with hold.exclusive(path) as fd:
+                hold.require_held(path, fd, window, issuer)
+            started = time.monotonic()
+            sample = observe()
+            hold.require(
+                sample.wall > previous.wall and sample.boottime > previous.boottime
+            )
+            _consistent(previous, sample)
+            result = issue(sample, started, False)
+            previous = sample
+            usable = True
+            return result
+        finally:
+            guard.release()
+
+    return receipt, refresh

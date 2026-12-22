@@ -360,6 +360,15 @@ def seal(path: Path, fd: int, window: Window) -> None:
     log.info("cursor window held generation=%d", window.generation)
 
 
+def require_held(path: Path, fd: int, window: Window, issuer: bytes) -> None:
+    """Check the exact durable hold and independent return key under flock."""
+    dedicated(path)
+    window.validate()
+    with _state(path, fd) as (_, (key, current, restored, _)):
+        require(not restored and current == window)
+        require(key.public_bytes_raw() != issuer)
+
+
 def restore(path: Path, window: Window, signature: bytes) -> bool:
     """Only a separate verifier can attest restoration. A repeat has no effect."""
     require(protected(path))
