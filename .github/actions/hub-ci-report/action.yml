@@ -19,6 +19,13 @@ inputs:
       workflow does NOT pass it: the code of a task branch runs in this job.
     required: false
     default: ""
+  hub-read-mode:
+    description: >-
+      Set home-infra-pr only for the isolated K8 home-infra pull_request
+      collector. Requires https://haiplane.com and hub-read-token alone.
+      Empty keeps the existing collect and satellite report modes.
+    required: false
+    default: ""
   hub-read-token:
     description: >-
       Token of a ci_reader principal bound to the project (#1686): it can read
@@ -118,6 +125,7 @@ runs:
       env:
         HAIPLANE_HUB_URL: ${{ inputs.hub-url }}
         HAIPLANE_HUB_CI_TOKEN: ${{ inputs.hub-token }}
+        HAIPLANE_HUB_CI_READ_MODE: ${{ inputs.hub-read-mode }}
         HAIPLANE_HUB_CI_READ_TOKEN: ${{ inputs.hub-read-token }}
         HAIPLANE_HUB_CI_RESULTS_DIR: ${{ inputs.results-dir }}
         HEAD_SHA: ${{ inputs.head-sha }}
@@ -134,6 +142,14 @@ runs:
         # sits three levels up from this action directory. The fallback covers
         # the hub's own workflow, which uses the action by local path.
         script="${GITHUB_ACTION_PATH}/../../../scripts/ci_report_to_hub.py"
+        if [ -n "$HAIPLANE_HUB_CI_READ_MODE" ]; then
+          # Only the pinned action tree. Never import from the PR checkout.
+          # Keep credentials out of argv. Discard environment overrides before
+          # starting the system interpreter, including OpenSSL configuration.
+          unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES
+          unset SSL_CERT_FILE SSL_CERT_DIR SSLKEYLOGFILE
+          exec /usr/bin/python3 -I -S -B "$script"
+        fi
         if [ ! -f "$script" ]; then
           script="scripts/ci_report_to_hub.py"
         fi
