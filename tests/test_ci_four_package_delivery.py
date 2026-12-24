@@ -772,13 +772,14 @@ async def test_rejects_changed_initial_workflow_pin(ref):
 
 
 @pytest.mark.asyncio
-async def test_rejects_transient_change_of_pr_merge():
+@pytest.mark.parametrize("changed_read", [2, 3])
+async def test_rejects_transient_change_of_pr_merge(changed_read):
     evidence = haiplane_evidence()
     original = evidence.get
 
     async def transient(endpoint):
         row, more = await original(endpoint)
-        if endpoint.endswith("/pulls/268") and evidence.pr_reads == 2:
+        if endpoint.endswith("/pulls/268") and evidence.pr_reads == changed_read:
             row["merge_commit_sha"] = "0" * 40
         return row, more
 
