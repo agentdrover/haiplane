@@ -80,9 +80,10 @@ import time
 from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 from typing import Any, NamedTuple
+from pathlib import Path
 
 from hub import config
-from hub.integrations import review_snapshot
+from hub.integrations import cursor_window_hold, review_snapshot
 from hub.integrations.protocols import SnapshotArchive
 from hub.process_kill import kill_process_group
 
@@ -1185,20 +1186,6 @@ def drain_refusal() -> str:
     return "" if owner is None else f"{DRAIN_REASON} [{owner}]"
 
 
-def _open_drain_lock(spool: str) -> int | None:
-    """Файловый замок выкладки. ``None`` — открыть нельзя (прав нет)."""
-    path = os.path.join(spool, SPOOL_DRAIN_LOCK)
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-    try:
-        fd = os.open(path, flags, 0o660)
-    except OSError as exc:
-        log.warning("drain lock %s not opened (%s): publishing unguarded", path, exc)
-        return None
-    with contextlib.suppress(OSError):
-        os.fchmod(fd, 0o660)  # nosec B103 - группе хаба и деплоя, не миру
-    return fd
-
-
 def _take_drain_lock(fd: int) -> None:
     end = time.monotonic() + DRAIN_LOCK_WAIT_SEC
     while True:
@@ -1255,9 +1242,13 @@ def _submit_job_unless_draining(
     staged = _stage_snapshot(spool, snapshot) if snapshot is not None else ""
     fd = None
     try:
-        fd = _open_drain_lock(spool)
-        if fd is not None:
-            _take_drain_lock(fd)
+        try:
+            fd = cursor_window_hold.open_publication_lock(spool)
+            if fd is not None:
+                _take_drain_lock(fd)
+            cursor_window_hold.admit(Path(spool), fd, "publish")
+        except cursor_window_hold.Closed as exc:
+            raise DrainActive(DRAIN_REASON) from exc
         owner = _fresh_drain_marker(spool)
         if owner is not None:
             raise DrainActive(f"{DRAIN_REASON} [{owner}]")

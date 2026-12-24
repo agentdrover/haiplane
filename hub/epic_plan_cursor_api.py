@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ from pydantic import (
 )
 
 from hub import config
+from hub.integrations import cursor_window_hold as hold
 from hub.integrations import local_reviewer
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_cursor_remote as spool
@@ -235,6 +237,36 @@ async def _snapshot_offer(
     )
 
 
+async def _admit_operation(
+    request: Request, path: Path, profile, op: _Operation
+) -> Response:
+    if isinstance(op, _Start):
+        return await _start(request, path, profile.evidence().terms_fingerprint, op)
+    return await run_in_threadpool(_handle, path, profile, op)
+
+
+async def _serialized_operation(
+    request: Request, path: Path, profile, op: _Operation
+) -> Response:
+    # The task owning the descriptor must outlive all thread pool effects.
+    with hold.exclusive(path) as fd:
+        await run_in_threadpool(hold.admit, path, fd, op.action)
+        return await _admit_operation(request, path, profile, op)
+
+
+async def _wait_for_commit(request, path, profile, op):
+    task = asyncio.create_task(_serialized_operation(request, path, profile, op))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # HTTP disconnect cannot cancel an authorization already being written.
+        try:
+            await asyncio.shield(task)
+        except Exception:
+            log.warning("Cursor request disconnected before confirmation")
+        raise
+
+
 @router.post(config.CURSOR_REVIEW_WORKER_PATH, include_in_schema=False)
 async def cursor_worker(request: Request) -> Response:
     _require_worker(request)
@@ -243,10 +275,13 @@ async def cursor_worker(request: Request) -> Response:
     if configured is None:
         raise _failure(404, "cursor_worker_unconfigured")
     path = Path(configured.spool)
-    if isinstance(op, _Start):
-        return await _start(
-            request, path, configured.profile.evidence().terms_fingerprint, op
-        )
+    if isinstance(op, (_Start, _Claim, _Next)):
+        try:
+            if hold.protected(path):
+                return await _wait_for_commit(request, path, configured.profile, op)
+        except hold.Closed as exc:
+            raise _failure(409, "cursor_worker_spool_draining") from exc
+        return await _admit_operation(request, path, configured.profile, op)
     if (
         isinstance(op, _Input)
         and op.part == "snapshot"

@@ -61,11 +61,13 @@ provenance — run id, URL, event, time — written inside each evidence block).
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
 import shlex
 import shutil
+import ssl
 import subprocess  # nosec B404 - runs the task's own declared commands, in CI
 import sys
 import time
@@ -546,6 +548,10 @@ def parse_ran_commands(raw: str) -> dict[str, str]:
         head, _, command = line.strip().partition(" ")
         command = command.strip()
         mapped = _OUTCOME_MAP.get(head.strip().lower())
+        if env_get("HUB_CI_READ_MODE") and (
+            mapped == "skipped" or ran.get(command) == "fail"
+        ):
+            continue
         if command and mapped:
             ran[command] = mapped
     return ran
@@ -1061,12 +1067,89 @@ def _write_failed(task_id: int, head_sha: str, reason: str) -> int:
     return 0
 
 
-def main() -> int:
+def _pr_card(task_id: int, reader: str) -> dict | None:
+    """One direct TLS GET. No URL handlers, redirect follows or retries."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    # Use the compiled CA bundle path, not the environment-resolved cafile.
+    # Unlike create_default_context this does not enable SSLKEYLOGFILE either.
+    context.load_verify_locations(cafile=ssl.get_default_verify_paths().openssl_cafile)
+    conn = http.client.HTTPSConnection("haiplane.com", 443, timeout=30, context=context)
+    try:
+        conn.request(
+            "GET",
+            f"/api/tasks/{task_id}",
+            headers={"Authorization": f"Bearer {reader}", "Accept": "application/json"},
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            return None
+        limit = 2 * 1024 * 1024
+        declared = response.length
+        data = response.read(limit + 1)
+        if len(data) > limit or (declared is not None and len(data) != declared):
+            return None
+        card = json.loads(data)
+        if (
+            not isinstance(card, dict)
+            or type(card.get("id")) is not int
+            or card["id"] != task_id
+        ):
+            return None
+        project = card.get("project")
+        if not isinstance(project, dict) or project.get("slug") != "home-infra":
+            return None
+        return card
+    finally:
+        conn.close()
+
+
+def _strict_collect(task_id: int, head_sha: str, reader: str) -> int:
+    """A selected strict mode cannot fall back to reading or writing elsewhere."""
+    if (
+        env_get("HUB_CI_READ_MODE") != "home-infra-pr"
+        or env_get("HUB_URL") != "https://haiplane.com"
+        or os.environ.get("GITHUB_REPOSITORY") != "agentdrover/home-infra"
+        or os.environ.get("GITHUB_EVENT_NAME") != "pull_request"
+        or not reader
+        or "\r" in reader
+        or "\n" in reader
+        or env_get("HUB_CI_TOKEN")
+    ):
+        return _write_failed(
+            task_id, head_sha, "card_read_failed: invalid PR configuration"
+        )
+    try:
+        card = _pr_card(task_id, reader)
+    except (*NETWORK_ERRORS, ValueError, RecursionError) as exc:
+        return _write_failed(
+            task_id, head_sha, f"card_read_failed: {safe_failure(exc)}"
+        )
+    if card is None:
+        return _write_failed(task_id, head_sha, "card_read_failed: PR response refused")
+    return _collect(card, task_id, head_sha)
+
+
+def _collect(task: dict, task_id: int, head_sha: str) -> int:
+    try:
+        payload = build_results(task, head_sha)
+    except Exception as exc:  # noqa: BLE001 - a crash must still leave a result
+        return _write_failed(
+            task_id, head_sha, f"collector_crashed: {safe_failure(exc)}"
+        )
+    path = write_results(payload, task_id)
+    log(
+        f"collected {len(payload['ac_results'])} AC result(s), "
+        f"validation={payload['validation_status']}; written to {path} — "
+        "the trusted workflow reports them"
+    )
+    return 0
+
+
+def main(*, pr_reader: str | None = None) -> int:
     base = env_get("HUB_URL").rstrip("/")
     read_token = env_get("HUB_CI_READ_TOKEN")
-    # Collect mode never touches the report key, even if the environment has it.
-    token = read_token or env_get("HUB_CI_TOKEN")
-    if not base or not token:
+    strict = env_get("HUB_CI_READ_MODE")
+    if not strict and (not base or not (read_token or env_get("HUB_CI_TOKEN"))):
         log(
             "HAIPLANE_HUB_URL / HAIPLANE_HUB_CI_READ_TOKEN "
             "not configured — reporting nothing; the hub will read this as "
@@ -1077,11 +1160,19 @@ def main() -> int:
     task_id = task_id_from_branch()
     if task_id is None:
         return 0
+    if strict and not re.fullmatch(r"[a-f0-9]{40}", os.environ.get("HEAD_SHA", "")):
+        log("strict PR collection requires the explicit branch head")
+        return 1
     head_sha = reported_commit()
     if not head_sha:
         log("no commit to report — a report must name its commit; reporting nothing")
         return 0
 
+    if strict:
+        return _strict_collect(
+            task_id, head_sha, read_token if pr_reader is None else pr_reader
+        )
+    token = read_token or env_get("HUB_CI_TOKEN")
     card_url = f"{base}/api/tasks/{task_id}"
     task = read_card(card_url, token) if read_token else hub_request(card_url, token)
     if task is None:
@@ -1098,25 +1189,10 @@ def main() -> int:
             )
         return 0
 
-    try:
-        payload = build_results(task, head_sha)
-    except Exception as exc:  # noqa: BLE001 - a crash must still leave a result
-        if not read_token:
-            raise
-        return _write_failed(
-            task_id,
-            head_sha,
-            f"collector_crashed: {safe_failure(exc)}",
-        )
     if read_token:
-        path = write_results(payload, task_id)
-        log(
-            f"collected {len(payload['ac_results'])} AC result(s), "
-            f"validation={payload['validation_status']}; written to {path} — "
-            "the trusted workflow reports them"
-        )
-        return 0
+        return _collect(task, task_id, head_sha)
 
+    payload = build_results(task, head_sha)
     result = hub_request(f"{base}/api/tasks/{task_id}/ci-run-report", token, payload)
     if result is None:
         log("report not delivered — the hub will read this as unknown")
@@ -1132,4 +1208,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if env_get("HUB_CI_READ_MODE"):
+        if sys.argv[1:] != ["--pr-reader-fd"] or env_get("HUB_CI_READ_TOKEN"):
+            sys.exit("strict mode requires the pinned action reader pipe")
+        with os.fdopen(3, "rb") as source:
+            reader = source.read(4097)
+        if len(reader) > 4096 or not reader.isascii():
+            reader = b""  # a configuration failure still writes an unknown result
+        sys.exit(main(pr_reader=reader.decode("ascii")))
     sys.exit(main())
