@@ -548,6 +548,10 @@ def parse_ran_commands(raw: str) -> dict[str, str]:
         head, _, command = line.strip().partition(" ")
         command = command.strip()
         mapped = _OUTCOME_MAP.get(head.strip().lower())
+        if env_get("HUB_CI_READ_MODE") and (
+            mapped == "skipped" or ran.get(command) == "fail"
+        ):
+            continue
         if command and mapped:
             ran[command] = mapped
     return ran
@@ -988,10 +992,6 @@ def build_results(task: dict, head_sha: str) -> dict:
 
     commands = task.get("validation_commands") or []
     ran_commands = parse_ran_commands(env_get("HUB_CI_RAN"))
-    if env_get("HUB_CI_READ_MODE"):
-        ran_commands = {
-            cmd: status for cmd, status in ran_commands.items() if status != "skipped"
-        }
     if ran_commands:
         log(
             f"this job already ran {len(ran_commands)} command(s); "
@@ -1214,6 +1214,6 @@ if __name__ == "__main__":
         with os.fdopen(3, "rb") as source:
             reader = source.read(4097)
         if len(reader) > 4096 or not reader.isascii():
-            sys.exit("invalid reader credential")
+            reader = b""  # a configuration failure still writes an unknown result
         sys.exit(main(pr_reader=reader.decode("ascii")))
     sys.exit(main())

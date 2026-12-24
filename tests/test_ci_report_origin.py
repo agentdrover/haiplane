@@ -392,3 +392,44 @@ def _pr_card(task_id, reader):
     assert run.returncode == 0, run.stderr
     assert READER not in run.stdout + run.stderr
     assert result(tmp_path)["validation_status"] == "pass"
+
+
+@pytest.mark.parametrize("second", ["skipped", "cancelled", "pass"])
+def test_strict_outcomes_keep_original_failure(report, monkeypatch, second):
+    monkeypatch.setenv(
+        "HAIPLANE_HUB_CI_RAN", f"failure python3 -V\n{second} python3 -V"
+    )
+    assert report.build_results(CARD, SHA)["validation_status"] == "fail"
+
+
+@pytest.mark.parametrize("invalid", ["x" * 4097, "ключ"])
+def test_malformed_reader_writes_unknown(report, monkeypatch, tmp_path, invalid):
+    import subprocess
+
+    path = ROOT / ".github/actions/hub-ci-report"
+    step = yaml.safe_load((path / "action.yml").read_text())["runs"]["steps"][0]
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        in (
+            "PATH",
+            "HEAD_SHA",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_REPOSITORY",
+            "GITHUB_HEAD_REF",
+        )
+        or key.startswith("HAIPLANE_HUB_")
+    }
+    env.update(GITHUB_ACTION_PATH=str(path), HAIPLANE_HUB_CI_READ_TOKEN=invalid)
+    run = subprocess.run(
+        ["bash", "-ec", step["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0
+    assert invalid not in run.stdout + run.stderr
+    assert result(tmp_path)["validation_status"] == "unknown"
