@@ -29,9 +29,10 @@ SKIPPED = {
     ci.HOSTED_COLLECTOR,
 }
 PACKAGE_STEPS = {"Record exact suite manifest", "Full suite partition"}
+LEGACY_COLLECT = "Collect AC test and validation results for the Hub"
+PR_COLLECT = "Collect AC test and validation results for the Hub (K8 PR)"
 COLLECTOR_STEPS = {
     "Summarize selected suite",
-    "Collect AC test and validation results for the Hub",
     "Upload results for the trusted k8 sender",
 }
 EVENT_STEPS = {
@@ -228,8 +229,25 @@ def _package_origin(
     return number
 
 
+def _collector_executed(
+    run: ci.Facts, collector: ci.Facts, attempt: int, workflow: str
+) -> bool:
+    split = workflow == ci.FOUR_PACKAGE_WORKFLOW_D
+    required = COLLECTOR_STEPS | {PR_COLLECT if split else LEGACY_COLLECT}
+    if not _executed(run, collector, attempt, "evidence-0", required):
+        return False
+    # _executed verifies unique step names. In D the other branch must be skipped.
+    return not split or any(
+        step["name"] == LEGACY_COLLECT and ci._job_completed(step, "skipped")
+        for step in collector["steps"]
+    )
+
+
 def _physical_jobs(
-    run: ci.Facts, attempts: list[dict[str, ci.Facts]], check_rows: list[ci.Facts]
+    run: ci.Facts,
+    attempts: list[dict[str, ci.Facts]],
+    check_rows: list[ci.Facts],
+    workflow: str,
 ) -> dict[int, list[ci.Facts]]:
     expected_names = PACKAGES.keys() | SKIPPED | {ci.K8_COLLECTOR}
     if any(jobs.keys() != expected_names for jobs in attempts):
@@ -245,8 +263,8 @@ def _physical_jobs(
     collected_in, collector = _last_execution(
         run, attempts, checks, ci.K8_COLLECTOR, "evidence-0"
     )
-    if collected_in != latest or not _executed(
-        run, collector, latest, "evidence-0", COLLECTOR_STEPS
+    if collected_in != latest or not _collector_executed(
+        run, collector, latest, workflow
     ):
         raise ci.Unverified(
             "collector did not execute its required steps in the latest attempt"
@@ -511,7 +529,7 @@ async def prove(
     run = selection
     head, base, merge = _run_binding(run, pr, pull)
     history = histories[run["id"]]
-    physical = _physical_jobs(run, history, checks)
+    physical = _physical_jobs(run, history, checks, policy[0])
     numbers = sorted(physical)
     rows, artifacts, _ = await asyncio.gather(
         _attempt_rows(get, api, run["id"], numbers),

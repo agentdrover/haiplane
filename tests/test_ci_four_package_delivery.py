@@ -656,3 +656,91 @@ async def test_forge_downloads_only_exact_archives_with_bounded_size(monkeypatch
     )
     assert result.outcome == CIProbeOutcome.passed, result
     assert downloaded == ["15526068609", "15527567692"]
+
+
+WORKFLOW_D_BLOB = "e08c97d751fba3a76080d08970b3ee0786e75294"  # pragma: allowlist secret
+LEGACY_STEP = "Collect AC test and validation results for the Hub"
+PR_STEP = "Collect AC test and validation results for the Hub (K8 PR)"
+
+
+def haiplane_evidence(base=WORKFLOW_C_BLOB, attempt=1):
+    evidence = current_workflow_evidence()
+    if attempt == 1:
+        evidence.first_attempt_only()
+    evidence.data["base_workflow"]["sha"] = base
+    for ref in ("head", "merge"):
+        evidence.data[f"{ref}_workflow"]["sha"] = WORKFLOW_D_BLOB
+    steps = evidence.job(attempt, selection.K8_COLLECTOR)["steps"]
+    old = next(step for step in steps if step["name"] == LEGACY_STEP)
+    steps.insert(steps.index(old), old | {"name": PR_STEP})
+    old["conclusion"] = "skipped"
+    return evidence
+
+
+@pytest.mark.asyncio
+async def test_proves_haiplane_pr_workflow():
+    for base in (WORKFLOW_C_BLOB, WORKFLOW_D_BLOB):
+        for attempt in (1, 2):
+            evidence = haiplane_evidence(base, attempt)
+            result = await evidence.probe()
+            assert result.outcome == CIProbeOutcome.passed, (base, attempt, result)
+            assert result.reason == "ci_ordinary_pr_proved"
+            assert len(evidence.archive_reads) == attempt
+
+
+@pytest.mark.asyncio
+async def test_rejects_haiplane_collector_mismatch():
+    for name in (LEGACY_STEP, PR_STEP):
+        for change in ("missing", "duplicate", "wrong", "unfinished", "moved"):
+            evidence = haiplane_evidence()
+            steps = evidence.job(1, selection.K8_COLLECTOR)["steps"]
+            step = next(s for s in steps if s["name"] == name)
+            if change == "duplicate":
+                steps.append(step.copy())
+            elif change == "unfinished":
+                step["status"] = "in_progress"
+            elif change == "wrong":
+                step["conclusion"] = "success" if name == LEGACY_STEP else "skipped"
+            else:
+                steps.remove(step)
+                if change == "moved":
+                    evidence.job(1, PACKAGE)["steps"].append(step)
+            result = await evidence.probe()
+            assert result.outcome == CIProbeOutcome.unavailable, (name, change, result)
+    # A D collector must never satisfy the existing C/C profile.
+    evidence = haiplane_evidence()
+    for ref in ("head", "merge"):
+        evidence.data[f"{ref}_workflow"]["sha"] = WORKFLOW_C_BLOB
+    assert (await evidence.probe()).outcome == CIProbeOutcome.unavailable
+
+
+@pytest.mark.asyncio
+async def test_rejects_unverified_haiplane_pr():
+    for base in (
+        selection.FOUR_PACKAGE_WORKFLOW_A,
+        selection.FOUR_PACKAGE_WORKFLOW_B,
+        "0" * 40,
+    ):
+        assert (
+            await haiplane_evidence(base).probe()
+        ).outcome == CIProbeOutcome.unavailable
+    for ref in ("head", "base", "merge"):
+        evidence = haiplane_evidence()
+        evidence.data[f"{ref}_suite"]["sha"] = "0" * 40
+        assert (await evidence.probe()).outcome == CIProbeOutcome.unavailable, ref
+    unknown = haiplane_evidence()
+    for ref in ("head", "merge"):
+        unknown.data[f"{ref}_workflow"]["sha"] = "0" * 40
+    reverse = current_workflow_evidence()
+    reverse.data["base_workflow"]["sha"] = WORKFLOW_D_BLOB
+    merged = haiplane_evidence()
+    merged.data["merge_workflow"]["sha"] = WORKFLOW_C_BLOB
+    forged = haiplane_evidence(WORKFLOW_D_BLOB, attempt=2)
+    forged.replace_archive(1, {"attempt": 2})
+    absent = haiplane_evidence(WORKFLOW_D_BLOB)
+    absent.data["artifacts"] = {"artifacts": [], "total_count": 0}
+    skipped = haiplane_evidence()
+    skipped.job(1, PACKAGE)["conclusion"] = "skipped"
+    for evidence in (unknown, reverse, merged, forged, absent, skipped):
+        result = await evidence.probe()
+        assert result.outcome == CIProbeOutcome.unavailable, result
