@@ -988,6 +988,10 @@ def build_results(task: dict, head_sha: str) -> dict:
 
     commands = task.get("validation_commands") or []
     ran_commands = parse_ran_commands(env_get("HUB_CI_RAN"))
+    if env_get("HUB_CI_READ_MODE"):
+        ran_commands = {
+            cmd: status for cmd, status in ran_commands.items() if status != "skipped"
+        }
     if ran_commands:
         log(
             f"this job already ran {len(ran_commands)} command(s); "
@@ -1080,8 +1084,9 @@ def _pr_card(task_id: int, reader: str) -> dict | None:
         if response.status != 200:
             return None
         limit = 2 * 1024 * 1024
+        declared = response.length
         data = response.read(limit + 1)
-        if len(data) > limit:
+        if len(data) > limit or (declared is not None and len(data) != declared):
             return None
         card = json.loads(data)
         if (
@@ -1140,7 +1145,7 @@ def _collect(task: dict, task_id: int, head_sha: str) -> int:
     return 0
 
 
-def main() -> int:
+def main(*, pr_reader: str | None = None) -> int:
     base = env_get("HUB_URL").rstrip("/")
     read_token = env_get("HUB_CI_READ_TOKEN")
     strict = env_get("HUB_CI_READ_MODE")
@@ -1155,13 +1160,18 @@ def main() -> int:
     task_id = task_id_from_branch()
     if task_id is None:
         return 0
+    if strict and not re.fullmatch(r"[a-f0-9]{40}", os.environ.get("HEAD_SHA", "")):
+        log("strict PR collection requires the explicit branch head")
+        return 1
     head_sha = reported_commit()
     if not head_sha:
         log("no commit to report — a report must name its commit; reporting nothing")
         return 0
 
     if strict:
-        return _strict_collect(task_id, head_sha, read_token)
+        return _strict_collect(
+            task_id, head_sha, read_token if pr_reader is None else pr_reader
+        )
     token = read_token or env_get("HUB_CI_TOKEN")
     card_url = f"{base}/api/tasks/{task_id}"
     task = read_card(card_url, token) if read_token else hub_request(card_url, token)
@@ -1198,4 +1208,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if env_get("HUB_CI_READ_MODE"):
+        if sys.argv[1:] != ["--pr-reader-fd"] or env_get("HUB_CI_READ_TOKEN"):
+            sys.exit("strict mode requires the pinned action reader pipe")
+        with os.fdopen(3, "rb") as source:
+            reader = source.read(4097)
+        if len(reader) > 4096 or not reader.isascii():
+            sys.exit("invalid reader credential")
+        sys.exit(main(pr_reader=reader.decode("ascii")))
     sys.exit(main())

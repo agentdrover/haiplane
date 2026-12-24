@@ -77,6 +77,7 @@ def test_collect(report, tmp_path, monkeypatch):
     with patch.object(http.client, "HTTPSConnection", autospec=True) as connect:
         client = connect.return_value
         response = client.getresponse.return_value
+        response.length = None
         response.status = 200
         response.read.return_value = json.dumps(CARD).encode()
         assert report.main() == 0
@@ -128,6 +129,7 @@ def test_fail_closed(report, tmp_path, capsys, failure):
     with patch.object(http.client, "HTTPSConnection", autospec=True) as connect:
         client = connect.return_value
         response = client.getresponse.return_value
+        response.length = None
         response.status = 200
         response.read.return_value = b"private-body"
         response.headers = {
@@ -295,3 +297,98 @@ def test_action_uses_its_own_interpreter_and_helper(tmp_path):
     assert run.returncode == 0
     assert result(tmp_path)["reason"] == "card_read_failed: invalid PR configuration"
     assert READER not in run.stdout + run.stderr
+
+
+def test_incomplete_body_with_valid_json(report, tmp_path):
+    import io
+    from unittest.mock import Mock
+
+    raw = json.dumps(CARD).encode()
+    sock = Mock()
+    sock.makefile.return_value = io.BytesIO(
+        f"HTTP/1.1 200 OK\r\nContent-Length: {len(raw) + 1}\r\n\r\n".encode() + raw
+    )
+    response = http.client.HTTPResponse(sock)
+    response.begin()
+    with patch.object(http.client, "HTTPSConnection") as connect:
+        connect.return_value.getresponse.return_value = response
+        assert report.main() == 0
+    assert result(tmp_path)["validation_status"] == "unknown"
+
+
+@pytest.mark.parametrize("head", ["", "x" * 40, "a" * 39])
+def test_no_merge_fallback(report, monkeypatch, head):
+    monkeypatch.setenv("HEAD_SHA", head)
+    monkeypatch.setenv("GITHUB_SHA", "b" * 40)
+    with patch.object(report, "_pr_card") as request:
+        assert report.main() == 1
+        request.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["skipped", "cancelled"])
+def test_strict_skipped_does_not_count_as_executed(report, monkeypatch, outcome):
+    import sys
+
+    command = f"{sys.executable} -c 'raise SystemExit(2)'"
+    monkeypatch.setenv("HAIPLANE_HUB_CI_RAN", f"{outcome} {command}")
+    payload = report.build_results(dict(CARD, validation_commands=[command]), SHA)
+    assert payload["validation_status"] == "fail"
+
+
+def test_action_reader_pipe_is_consumed_before_child(report, tmp_path):
+    import subprocess
+
+    step = yaml.safe_load(
+        (ROOT / ".github/actions/hub-ci-report/action.yml").read_text()
+    )["runs"]["steps"][0]
+    action = tmp_path / ".github/actions/hub-ci-report"
+    action.mkdir(parents=True)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("ci_report_to_hub.py", "ci_safe_failure.py"):
+        (scripts / name).write_bytes((ROOT / "scripts" / name).read_bytes())
+    # Substitute just the network boundary in an isolated copy of this exact script.
+    path = scripts / "ci_report_to_hub.py"
+    stub = """
+def _pr_card(task_id, reader):
+    assert reader == 'fixture-marker-3646'
+    assert not env_get('HUB_CI_READ_TOKEN')
+    try:
+        os.fstat(3)
+    except OSError:
+        pass
+    else:
+        raise AssertionError('reader pipe still open')
+    return dict(id=task_id, validation_commands=['python3 -V'])
+
+"""
+    path.write_text(
+        path.read_text().replace(
+            'if __name__ == "__main__":', stub + 'if __name__ == "__main__":'
+        )
+    )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        in (
+            "PATH",
+            "HEAD_SHA",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_REPOSITORY",
+            "GITHUB_HEAD_REF",
+        )
+        or key.startswith("HAIPLANE_HUB_")
+    }
+    env.update(GITHUB_ACTION_PATH=str(action), HAIPLANE_HUB_CI_RAN="")
+    run = subprocess.run(
+        ["bash", "-ec", step["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    assert READER not in run.stdout + run.stderr
+    assert result(tmp_path)["validation_status"] == "pass"
