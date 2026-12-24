@@ -772,7 +772,9 @@ async def _equivalent(
         )
     if blocked := _independent(list(bound.by_id.values()), statuses):
         return blocked
-    await _recheck(get, pull_path, run_path, refs, runs)
+    rechecked = await _recheck(get, pull_path, run_path, refs, runs)
+    if policy[0] in FOUR_PACKAGE_SUITE_BLOBS:
+        github_ci_four_packages.require_unchanged_pull(pull, rechecked)
     fresh_policy, fresh_snapshot = await asyncio.gather(
         policy_proof(get, api, sha, base, base_ref), _commit_ci(get, api, sha)
     )
@@ -901,9 +903,10 @@ async def _recheck(
     run_path: str,
     refs: tuple[str, str, str, str],
     runs: list[Facts],
-) -> None:
+) -> Facts:
     pr, fresh = await asyncio.gather(
         read(get, pull_path), pages(get, run_path, "workflow_runs")
     )
     if pr_refs(pr) != refs or index(fresh, "id") != index(runs, "id"):
         raise Unverified("PR refs or workflow runs changed during the probe")
+    return pr
