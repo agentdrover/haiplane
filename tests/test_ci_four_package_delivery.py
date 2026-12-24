@@ -721,9 +721,14 @@ async def test_rejects_unverified_haiplane_pr():
         selection.FOUR_PACKAGE_WORKFLOW_B,
         "0" * 40,
     ):
-        assert (
-            await haiplane_evidence(base).probe()
-        ).outcome == CIProbeOutcome.unavailable
+        evidence = haiplane_evidence(base)
+        if base == selection.FOUR_PACKAGE_WORKFLOW_A:
+            evidence.data["base_suite"]["sha"] = selection.FOUR_PACKAGE_SUITE_BLOBS[
+                base
+            ]
+        result = await evidence.probe()
+        assert result.outcome == CIProbeOutcome.unavailable, result
+        assert "outside the audited CI profile" in result.details
     for ref in ("head", "base", "merge"):
         evidence = haiplane_evidence()
         evidence.data[f"{ref}_suite"]["sha"] = "0" * 40
@@ -740,7 +745,11 @@ async def test_rejects_unverified_haiplane_pr():
     absent = haiplane_evidence(WORKFLOW_D_BLOB)
     absent.data["artifacts"] = {"artifacts": [], "total_count": 0}
     skipped = haiplane_evidence()
-    skipped.job(1, PACKAGE)["conclusion"] = "skipped"
-    for evidence in (unknown, reverse, merged, forged, absent, skipped):
+    package = skipped.job(1, PACKAGE)
+    package["conclusion"] = skipped.check(package)["conclusion"] = "skipped"
+    result = await skipped.probe()
+    assert result.outcome == CIProbeOutcome.unavailable, result
+    assert f"physical execution of {PACKAGE} did not succeed" in result.details
+    for evidence in (unknown, reverse, merged, forged, absent):
         result = await evidence.probe()
         assert result.outcome == CIProbeOutcome.unavailable, result
