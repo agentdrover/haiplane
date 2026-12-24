@@ -733,9 +733,11 @@ async def _equivalent(
     run_path = f"{api}/actions/runs?head_sha={sha}"
     runs = await pages(get, run_path, "workflow_runs")
     selection = _select(runs, ref, sha, pr)
-    strict_first = selection is None
+    first_pins = None
     if selection is None:
-        selection = await _first_four_package_pr(get, api, runs, refs, pull, pr)
+        selection, first_pins = await _first_four_package_pr(
+            get, api, runs, refs, pull, pr
+        )
     if selection is None or isinstance(selection, CIProbeResult):
         return selection
     if contract_fingerprint != PILOT_CONTRACT:
@@ -748,6 +750,8 @@ async def _equivalent(
         _commit_ci(get, api, sha),
         _read_histories(get, api, audited),
     )
+    if first_pins is not None and first_pins != (policy[0], policy[1], policy[0]):
+        raise Unverified("initial PR workflow pins differ from the audited profile")
     checks, statuses = snapshot
     bound = CheckSnapshot(checks)
     for run in audited:
@@ -759,7 +763,7 @@ async def _equivalent(
             get, get_archive, api, pr, pull, policy, selection, histories, checks
         )
     else:
-        if strict_first:
+        if first_pins is not None:
             raise Unverified(
                 "four-package PR requires audited head and base workflow pins"
             )
@@ -811,17 +815,15 @@ async def _first_four_package_pr(
     refs: tuple[str, str, str, str],
     pull: Facts,
     pr: int,
-) -> Facts | None:
+) -> tuple[Facts | None, tuple[str, str, str] | None]:
     # GitHub executes the merge ref, which can inherit a newer workflow from base.
     ref, sha, _, base = refs
     merge = pull.get("merge_commit_sha")
     if not isinstance(merge, str) or not SHA.fullmatch(merge):
         raise Unverified("PR merge commit is missing")
+    pins = sorted({sha, base, merge})
     versions = await asyncio.gather(
-        *(
-            read(get, f"{api}/contents/{WORKFLOW}?ref={pin}")
-            for pin in sorted({sha, base, merge})
-        )
+        *(read(get, f"{api}/contents/{WORKFLOW}?ref={pin}") for pin in pins)
     )
     if not all(
         isinstance(item, dict)
@@ -831,8 +833,13 @@ async def _first_four_package_pr(
     ):
         raise Unverified("PR workflow version is unreadable")
     if any(item["sha"] in FOUR_PACKAGE_SUITE_BLOBS for item in versions):
-        return _successful_pr(runs, ref, sha, pr)
-    return None
+        blobs = {pin: item["sha"] for pin, item in zip(pins, versions, strict=True)}
+        return _successful_pr(runs, ref, sha, pr), (
+            blobs[sha],
+            blobs[base],
+            blobs[merge],
+        )
+    return None, None
 
 
 def _successful_pr(runs: list[Facts], ref: str, sha: str, pr: int) -> Facts:

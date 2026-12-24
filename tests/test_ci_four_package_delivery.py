@@ -753,3 +753,19 @@ async def test_rejects_unverified_haiplane_pr():
     for evidence in (unknown, reverse, merged, forged, absent):
         result = await evidence.probe()
         assert result.outcome == CIProbeOutcome.unavailable, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ref", ["head", "base", "merge"])
+async def test_rejects_changed_initial_workflow_pin(ref):
+    evidence = haiplane_evidence()
+    key = f"{ref}_workflow"
+    evidence.fresh_evidence[key] = evidence.data[key].copy()
+    # D/D and D/C are both audited, but a change between them is not.
+    evidence.data[key]["sha"] = (
+        WORKFLOW_D_BLOB if ref == "base" else selection.FOUR_PACKAGE_WORKFLOW_B
+    )
+    result = await evidence.probe()
+    assert result.outcome == CIProbeOutcome.unavailable, result
+    assert "initial PR workflow pins" in result.details
+    assert not evidence.archive_reads
