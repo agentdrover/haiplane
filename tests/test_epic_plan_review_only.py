@@ -32,6 +32,7 @@ from hub.services import (
     review_dispatch,
 )
 from tests import submit_dry_run_support as support
+from tests.cursor_sandbox_wire_support import seed_sandbox_heartbeat
 from tests.test_auto_verdict import _CLEAN_REVIEW
 from tests.test_epic_plan_control_after_47 import (
     independent as independent,
@@ -313,7 +314,12 @@ async def _worker_job(
             assert descriptor.json()["commit"] == public_commit
 
     async def start():
-        return await call("start", **holder)
+        proof = seed_sandbox_heartbeat(
+            Path(run.route.spool),
+            run.route.profile.evidence().terms_fingerprint,
+            holder,
+        )
+        return await call("start", **holder, sandbox=proof)
 
     return start, result.text
 
