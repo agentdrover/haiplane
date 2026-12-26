@@ -347,3 +347,33 @@ async def test_outside_pilot_steward_return_requires_human(db, pilot):
 
     await lifecycle.record_review_verdict(db, 2381, body, human_caller=True)
     assert (await repo.get_task(db, 2381))["review_verdict"] == "changes_requested"
+
+
+async def test_revoked_pilot_steward_return_requires_human(client, db, prepared):
+    _, owner, _, _ = prepared
+    await _put_submission(db, 2377, 1, HEAD)
+    await _revoke_pilot(client, db, owner)
+    body = TaskReviewVerdict(
+        verdict="changes_requested", agent="steward", comments="Fix the fixture"
+    )
+    with pytest.raises(HTTPException) as refused:
+        await lifecycle.record_review_verdict(
+            db, 2377, body, applied_by_steward=True, expected_generation=1
+        )
+    assert refused.value.status_code == 409
+    assert refused.value.detail == {"reason": "plan_revoked", "task_id": 2377}
+    assert not (await repo.get_task(db, 2377))["review_verdict"]
+    assert not await _events(db, "review_verdict_recorded", 2377)
+    await lifecycle.record_review_verdict(db, 2377, body, human_caller=True)
+    assert (await repo.get_task(db, 2377))["review_verdict"] == "changes_requested"
+
+
+async def test_active_pilot_keeps_steward_return(db, prepared):
+    await _put_submission(db, 2377, 1, HEAD)
+    body = TaskReviewVerdict(
+        verdict="changes_requested", agent="steward", comments="Fix the fixture"
+    )
+    await lifecycle.record_review_verdict(
+        db, 2377, body, applied_by_steward=True, expected_generation=1
+    )
+    assert (await repo.get_task(db, 2377))["review_verdict"] == "changes_requested"

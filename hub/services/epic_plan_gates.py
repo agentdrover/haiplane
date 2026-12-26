@@ -708,6 +708,14 @@ async def active_signature_refusal(db: aiosqlite.Connection, task_id: int) -> st
     return ""
 
 
+async def require_steward_return_scope(db: aiosqlite.Connection, task_id: int) -> None:
+    await require_unmanaged_verdict_scope(db, task_id, human_caller=False)
+    if reason := await active_signature_refusal(db, task_id):
+        raise epic_plan.PlanRefusal(
+            reason, details={"reason": reason, "task_id": task_id}
+        )
+
+
 async def verdict_preview_pins_refusal(
     db: aiosqlite.Connection, task: dict[str, Any], plan_version: str
 ) -> str:
