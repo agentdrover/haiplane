@@ -85,6 +85,13 @@ def _ci_contract_view(policy: dict) -> dict[str, Any]:
     }
 
 
+def _notes_space(policy: dict, slug: str = "") -> str | None:
+    try:
+        return project_policy.notesforllm_space_of(policy, slug)
+    except ValueError:
+        return None
+
+
 REGISTRY: dict[str, PolicyEntry] = {
     "dor": PolicyEntry(
         lambda p: project_policy.gate_value_of(p, "dor"),
@@ -197,6 +204,9 @@ REGISTRY: dict[str, PolicyEntry] = {
         project_policy.base_fetch_wait_hours_of,
         "project_policy.base_fetch_wait_hours_of",
         "BASE_FETCH_WAIT_HOURS",
+    ),
+    "notesforllm_space": PolicyEntry(
+        _notes_space, "project_policy.notesforllm_space_of"
     ),
     "critic_host": PolicyEntry(
         project_policy.critic_host_of, "project_policy.critic_host_of"
@@ -466,7 +476,12 @@ def key_rows(project: Any) -> list[dict[str, Any]]:
     расписания, истории и стюарда.
     """
     policy = project_policy.gate_policy_of(project)
-    return [_key_row(key, entry, policy) for key, entry in REGISTRY.items()]
+    rows = [_key_row(key, entry, policy) for key, entry in REGISTRY.items()]
+    slug = dict(project).get("slug", "") if project is not None else ""
+    for row in rows:
+        if row["key"] == "notesforllm_space":
+            row.update(value=_notes_space(policy, slug), default=_notes_space({}, slug))
+    return rows
 
 
 async def policy_brief(db: aiosqlite.Connection, project: Any) -> dict[str, Any]:

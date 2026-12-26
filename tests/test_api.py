@@ -5407,3 +5407,74 @@ async def test_list_project_resolution_matches_the_card_resolver(db):
     ancestry = {1: {"id": 1, "parent_id": None, "project_id": 9999}}
     assert project_resolver(projects)(ancestry, 1)["slug"] == "default"
     assert project_resolver(projects, missing_is_none=True)(ancestry, 1) is None
+
+
+async def test_task_handoff_roundtrip_through_service(client, db, monkeypatch, caplog):
+    import json
+    from hub import config
+    from tests.handoff_support import NOTE, SECRET, events, setup_handoff
+    from tests.test_chat_pair import _implementer_session, _pair_start_implementer
+
+    h = await setup_handoff(client, db, monkeypatch, "ssh-identity-doctor")
+    session = await _implementer_session(h, h.tid)
+    await _pair_start_implementer(h, h.tid, session)
+    caplog.set_level("DEBUG")
+    resp = await client.post(h.path, headers=session, json=NOTE)
+    assert resp.status_code == 200, resp.text
+    read = await client.get(h.path, headers=session)
+    assert read.status_code == 200 and read.json() == resp.json()
+    assert read.json()["current_state"] == NOTE["current_state"]
+    assert read.json()["author"] == config.CHAT_PAIR_AGENT
+    post, get = h.notes.calls
+    assert (
+        post.url.path
+        == get.url.path
+        == f"/v1/spaces/ssh-identity-doctor/tasks/task-{h.tid}/handoff"
+    )
+    assert json.loads(post.content) == dict(NOTE, author_agent=config.CHAT_PAIR_AGENT)
+    written = await events(h)
+    assert len(written) == 1
+    event = written[0]
+    assert event["actor"] == config.CHAT_PAIR_AGENT and event["project_id"] == h.pid
+    link = json.loads(event["payload"])
+    assert set(link) == {"link"} and link["link"].startswith(h.path + "#")
+    assert (
+        NOTE["current_state"] not in event["payload"] and SECRET not in event["payload"]
+    )
+    assert SECRET not in resp.text + caplog.text
+    assert NOTE["current_state"] not in caplog.text
+
+
+async def test_task_handoff_uses_project_space_mapping(client, db, monkeypatch):
+    from tests.handoff_support import setup_handoff
+
+    h = await setup_handoff(client, db, monkeypatch)
+    await db.execute(
+        """UPDATE projects SET gate_policy='{"notesforllm_space":"task_ai_hub"}' WHERE id=?""",
+        (h.pid,),
+    )
+    await db.commit()
+    resp = await client.get(h.path, headers=h.human_auth)
+    assert resp.status_code == 404
+    assert (
+        h.notes.calls[0].url.path
+        == f"/v1/spaces/task_ai_hub/tasks/task-{h.tid}/handoff"
+    )
+
+
+async def test_task_handoff_disabled_without_service(client, db, monkeypatch):
+    from hub import config
+    from tests.handoff_support import NOTE, events, setup_handoff
+
+    h = await setup_handoff(client, db, monkeypatch)
+    monkeypatch.setattr(config, "NOTESFORLLM_URL", " ")
+    for method in ("GET", "POST"):
+        resp = await client.request(
+            method,
+            h.path,
+            headers=h.human_auth,
+            json=NOTE if method == "POST" else None,
+        )
+        assert resp.status_code == 503
+        assert resp.json()["detail"]["message"] == "служба не настроена"
+    assert not h.notes.calls and not await events(h)

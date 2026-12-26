@@ -1,0 +1,229 @@
+"""Isolation, failures and concurrency beyond the four pinned AC nodeids."""
+
+import json
+
+import httpx
+import pytest
+
+from hub import config, models
+from tests.handoff_support import NOTE, SECRET, events, setup_handoff
+from tests.test_chat_pair import _implementer_session, _pair_start_implementer
+from tests.test_project_path import _project, _task, _epic
+
+
+@pytest.fixture
+async def h(client, db, monkeypatch):
+    return await setup_handoff(client, db, monkeypatch)
+
+
+async def test_sibling_and_foreign_task(h):
+    own = await _implementer_session(h, h.tid)
+    sibling = await _implementer_session(h, h.tid)
+    await _pair_start_implementer(h, h.tid, own)
+    other = await _task(h.db, await _project(h.db, "another"), "other")
+    for task_id in (other, 999999):
+        path = f"/api/tasks/{task_id}/handoff"
+        assert (await h.client.get(path, headers=own)).status_code == 403
+        assert (await h.client.post(path, headers=own, json=NOTE)).status_code == 403
+    assert (await h.client.post(h.path, headers=sibling, json=NOTE)).status_code == 403
+    assert not h.notes.calls
+    assert (await h.client.post(h.path, headers=own, json=NOTE)).status_code == 200
+    assert (await h.client.get(h.path, headers=sibling)).status_code == 200
+
+
+async def test_manual_holder_and_release(h):
+    claim = await h.client.post(
+        f"/api/tasks/{h.tid}/claim",
+        headers=h.agent_auth,
+        json={"agent": "other", "session_id": "manual"},
+    )
+    assert claim.status_code == 200
+    result = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    assert result.status_code == 200 and result.json()["author"] == "other"
+    await h.db.execute(
+        "UPDATE tasks SET status='open', claimed_by=NULL WHERE id=?", (h.tid,)
+    )
+    await h.db.commit()
+    assert (
+        await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    ).status_code == 403
+    assert len(h.notes.calls) == 1
+
+
+async def test_cannot_impersonate_by_claim_name(h, monkeypatch):
+    who = config.TokenIdentity("other", "agent", principal_id=777)
+    monkeypatch.setitem(config.HUB_TOKENS, "db-other", who)
+    resp = await h.client.post(
+        f"/api/tasks/{h.tid}/claim",
+        headers=h.agent_auth,
+        json={"agent": "other", "session_id": "manual"},
+    )
+    assert resp.status_code == 200
+    denied = await h.client.post(
+        h.path, headers={"Authorization": "Bearer db-other"}, json=NOTE
+    )
+    assert denied.status_code == 403 and not h.notes.calls
+
+
+async def test_inherited_space_and_legacy_task_key(h):
+    pid = await _project(h.db, "project-two")
+    root = await _epic(h.db, pid)
+    tid = await _task(h.db, pid, "child", parent=root)
+    path = f"/api/tasks/{tid}/handoff"
+    await h.db.execute(
+        "UPDATE projects SET gate_policy=? WHERE id=?",
+        (json.dumps({"notesforllm_space": "legacy_v2"}), pid),
+    )
+    await h.db.commit()
+    resp = await h.client.post(path, headers=h.human_auth, json=NOTE)
+    assert resp.status_code == 200
+    page = h.notes.pages[f"/v1/spaces/legacy_v2/tasks/task-{tid}/handoff"]
+    page["task_id"] = f"p:q:task-{tid}/branch"
+    page["unknown"] = SECRET
+    read = await h.client.get(path, headers=h.agent_auth)
+    assert read.status_code == 200 and SECRET not in read.text
+    assert read.json()["task_id"] == page["task_id"]
+    for k, value in [
+        ("space", "default"),
+        ("task", f"task-{tid}0"),
+        ("task_id", f"task-{tid}0/branch"),
+        ("goal", SECRET),
+    ]:
+        old = page[k]
+        page[k] = value
+        resp = await h.client.get(path, headers=h.agent_auth)
+        assert resp.status_code == 502
+        assert SECRET not in resp.text
+        page[k] = old
+
+
+@pytest.mark.parametrize(
+    "bad", ["other/task", "..", "%2f", "a?b", "", False, {"slug": "x"}]
+)
+async def test_policy_rejects_non_slug(h, bad):
+    policy = {"notesforllm_space": bad}
+    with pytest.raises(ValueError):
+        models.validated_gate_policy(policy)
+    await h.db.execute(
+        "UPDATE projects SET gate_policy=? WHERE id=?", (json.dumps(policy), h.pid)
+    )
+    await h.db.commit()
+    assert (await h.client.get(h.path, headers=h.human_auth)).status_code == 503
+    assert not h.notes.calls
+
+
+async def test_inactive_binding_does_not_leak_to_default(h):
+    assert models.validated_gate_policy({"notesforllm_space": "task_ai_hub"})
+    pid = await _project(h.db, "pending")
+    tid = await _task(h.db, pid, "pending-task")
+    await h.db.execute("UPDATE projects SET status='proposed' WHERE id=?", (pid,))
+    await h.db.commit()
+    assert (
+        await h.client.get(f"/api/tasks/{tid}/handoff", headers=h.agent_auth)
+    ).status_code == 503
+    assert not h.notes.calls
+
+
+async def test_missing_token_and_invalid_input(h, monkeypatch):
+    for field in ("space", "author_agent", "task", "unknown", "goal"):
+        resp = await h.client.post(
+            h.path, headers=h.human_auth, json={**NOTE, field: {"secret": SECRET}}
+        )
+        assert resp.status_code == 422 and SECRET not in resp.text
+    monkeypatch.setattr(config, "NOTESFORLLM_TOKEN", "")
+    assert (await h.client.get(h.path, headers=h.human_auth)).status_code == 503
+    assert (
+        await h.client.post(h.path, headers=h.human_auth, json=NOTE)
+    ).status_code == 503
+    assert not h.notes.calls and not await events(h)
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (403, "handoff_denied"),
+        (500, "handoff_unavailable"),
+        (302, "handoff_unavailable"),
+        (404, "handoff_unavailable"),
+        (422, "handoff_rejected"),
+        (200, "handoff_invalid_response"),
+        ("timeout", "handoff_timeout"),
+        ("transport", "handoff_transport"),
+    ],
+)
+async def test_external_failures_are_safe(h, caplog, code, reason):
+    def fail(request):
+        if code == "timeout":
+            raise httpx.ReadTimeout(SECRET)
+        if code == "transport":
+            raise httpx.ConnectError(SECRET)
+        return httpx.Response(
+            code, text=SECRET, headers={"location": "https://elsewhere.invalid"}
+        )
+
+    h.notes.failure = fail
+    caplog.set_level("DEBUG")
+    resp = await h.client.post(h.path, headers=h.human_auth, json=NOTE)
+    assert resp.json()["detail"]["reason"] == reason
+    assert SECRET not in resp.text + caplog.text
+    assert NOTE["goal"] not in resp.text + caplog.text
+    assert len(h.notes.calls) == 1 and not await events(h)
+
+
+async def test_handoff_race_does_not_log_a_new_holders_event(h):
+    session = await _implementer_session(h, h.tid)
+    await _pair_start_implementer(h, h.tid, session)
+
+    async def change(request):
+        h.notes.failure = None
+        await h.db.execute("UPDATE tasks SET claim_nonce=NULL WHERE id=?", (h.tid,))
+        await h.db.commit()
+        return h.notes.reply(request)
+
+    h.notes.failure = change
+    resp = await h.client.post(h.path, headers=session, json=NOTE)
+    assert resp.status_code == 403 and not await events(h)
+
+
+async def test_replay_records_one_link_and_no_task_update(h):
+    for _ in range(2):
+        resp = await h.client.post(h.path, headers=h.human_auth, json=NOTE)
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "no-store"
+        assert (
+            json.loads(h.notes.calls[-1].content)["idempotency_key"]
+            == NOTE["idempotency_key"]
+        )
+    assert len(await events(h)) == 1
+    card = await h.client.get(f"/api/tasks/{h.tid}", headers=h.human_auth)
+    assert NOTE["current_state"] not in card.text and SECRET not in card.text
+
+
+async def test_no_read_and_read_only(h, monkeypatch):
+    for perm in ("tasks.update", "tasks.read"):
+        who = config.TokenIdentity("human", "human", permissions=frozenset({perm}))
+        monkeypatch.setitem(config.HUB_TOKENS, "scoped", who)
+        headers = {"Authorization": "Bearer scoped"}
+        if perm == "tasks.update":
+            assert (await h.client.get(h.path, headers=headers)).status_code == 403
+        assert (
+            await h.client.post(h.path, headers=headers, json=NOTE)
+        ).status_code == 403
+    assert not h.notes.calls
+
+
+async def test_cross_project_change_during_read(h):
+    assert (
+        await h.client.post(h.path, headers=h.human_auth, json=NOTE)
+    ).status_code == 200
+    other = await _project(h.db, "new-project")
+
+    async def move(request):
+        h.notes.failure = None
+        await h.db.execute("UPDATE tasks SET project_id=? WHERE id=?", (other, h.tid))
+        await h.db.commit()
+        return h.notes.reply(request)
+
+    h.notes.failure = move
+    resp = await h.client.get(h.path, headers=h.human_auth)
+    assert resp.status_code == 409 and NOTE["goal"] not in resp.text

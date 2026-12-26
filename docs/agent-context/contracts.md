@@ -489,3 +489,11 @@ ID первоначального failed-заказа. Тело содержит
 и согласованные несекретные настройки pairing для установленного Hub.
 Сверьте защищённость HTTP, расписание, квитанцию и состояние клиента до
 выхода из окна.
+
+### Task handoff (#1505)
+
+- `GET /api/tasks/{task_id}/handoff` reads the latest page. `POST` writes it. Both return the notesforllm page as JSON. Use `hp-hub handoff N` for GET or `hp-hub handoff N --write` with a JSON object on stdin for POST. MCP `hub_task_handoff(task_id=N)` reads. Pass the same object as `write` to replace the page.
+- Write fields are `goal`, `current_state`, `first_next_step` (1–20000 characters each) and `idempotency_key` (1–200). Optional fields are `title`, `provenance`, `verified`, `risks`, `after_that`. Reuse the key on retries. The service deduplicates by space and task and may return a newer page on replay. A timeout or a lost claim after POST leaves the remote outcome uncertain. Read before retrying.
+- Configure a trusted service base URL and its Bearer token through `HAIPLANE_NOTESFORLLM_URL` and `HAIPLANE_NOTESFORLLM_TOKEN` (also accepts unprefixed names). Use HTTPS outside a trusted private transport. Missing settings yield 503 `handoff_disabled` without network I/O. GET 404 `handoff_missing` means no handoff. Access refusal by the service, transport errors and invalid responses yield 502 with distinct reasons. Timeout yields 504.
+- The Hub derives `author_agent` from the caller, `task-<id>` from the route and space from the bound project's `gate_policy.notesforllm_space`. The default is the project slug, except that the Hub project `default` uses its historical `task_ai_hub`. Inactive, inconsistent or unreadable bindings fail closed. No client-supplied routing, credentials or author.
+- Authenticated task readers can read within their credential's allowlist. Writes additionally require `tasks.update` and a human or current holder. Implementer tokens must match the bound task and session claim marker. Only a local link with a page revision fingerprint enters the `handoff_written` event. The Hub stores no handoff body. A remote write and local event are separate transactions.

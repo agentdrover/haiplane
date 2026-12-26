@@ -358,6 +358,9 @@ curl -sS https://<hub>/api/whoami -H "Authorization: Bearer $TOKEN"
 5. Повторный / неизвестный / просроченный код — 401 `chat_pair_invalid`, как
    у intake. Нет действующего агента-принципала — 503 на выдаче кода.
 
+В своей задаче исполнитель читает последнюю передачу через `GET /api/tasks/{id}/handoff`.
+После захвата он может записать её через POST. [Поля запроса и повтор после ошибки](agent-context/contracts.md#task-handoff-1505).
+
 TTL сессии тот же `HAIPLANE_CHAT_PAIR_TTL_SECONDS` (7200), что у intake;
 исключение — заказ хосту: срок из `run_seconds` заказа (#1960).
 **Продления нет:** новый маршрут не добавляется в implementer allowlist.
