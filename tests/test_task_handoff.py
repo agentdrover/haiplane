@@ -731,3 +731,39 @@ async def test_new_db_pair_start_can_write_with_an_alias(h):
     ).status_code == 403
     response = await h.client.post(h.path, headers=auth, json=NOTE)
     assert response.status_code == 200 and response.json()["author"] == "current"
+
+
+async def test_db_pair_start_cannot_replace_initial_handoff_principal(h):
+    from hub.services import admin
+
+    async def auth(name):
+        person = await admin.create_principal(
+            h.db, kind="agent", username=name, role_slug="agent"
+        )
+        key = await admin.create_api_key(h.db, person["id"], name=name)
+        return {"Authorization": f"Bearer {key['plaintext_key']}"}
+
+    first, second = await auth("first"), await auth("second")
+    path = f"/api/tasks/{h.tid}"
+    claim = await h.client.post(
+        path + "/claim", headers=first, json={"agent": "first", "session_id": "same"}
+    )
+    assert claim.status_code == 200
+    assert (await h.client.post(h.path, headers=first, json=NOTE)).status_code == 200
+    started = await h.client.post(
+        path + "/pair-start",
+        headers=second,
+        json={
+            "assigned_agent": "first",
+            "session_id": "same",
+            "git_mode": "remote",
+            "plan": "go",
+        },
+    )
+    assert started.status_code == 200
+    denied = await h.client.post(
+        h.path, headers=second, json={**NOTE, "idempotency_key": "second"}
+    )
+    assert denied.status_code == 403
+    assert (await h.client.post(h.path, headers=first, json=NOTE)).status_code == 403
+    assert len(h.notes.calls) == 1

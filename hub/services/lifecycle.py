@@ -2111,6 +2111,7 @@ async def _pair_start_write(
     if starting_status == "open":
         update_fields["handoff_env_actor"] = handoff_env_actor
         update_fields["handoff_capture"] = secrets.token_hex(16)
+        update_fields["handoff_principal_id"] = implementer_principal_id
     await _stamp_claim(
         db, update_fields, starting_status, caller_run, session_token, task_id
     )
@@ -5348,6 +5349,7 @@ async def _claim_write(
     claim_fields: dict[str, Any] = {
         "handoff_env_actor": handoff_env_actor,
         "handoff_capture": secrets.token_hex(16),
+        "handoff_principal_id": implementer_principal_id,
         "claimed_by": body.agent,
         "claim_session_id": body.session_id or None,
         "claimed_at": datetime.now(UTC).replace(microsecond=0).isoformat(),

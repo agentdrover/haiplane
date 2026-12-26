@@ -97,8 +97,12 @@ def _manual_holder(task: dict[str, Any], identity: TokenIdentity) -> bool:
     # acquisition's attribution takes precedence over that historical ID.
     actor = task["handoff_env_actor"]
     if actor is None:
-        return identity.principal_id is not None and (
-            task["implementer_principal_id"] == identity.principal_id
+        # Continuing a claim may change the recorded implementer. It
+        # cannot transfer the original holder's handoff authority.
+        return (
+            identity.principal_id is not None
+            and task["handoff_principal_id"] == identity.principal_id
+            and task["implementer_principal_id"] == identity.principal_id
         )
     if (
         identity.auth_source != "env"
