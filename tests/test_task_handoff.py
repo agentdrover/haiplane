@@ -497,3 +497,54 @@ async def test_env_assignment_rechecked_after_http(h):
     assert denied.status_code == 403
     assert len(h.notes.pages) == 1
     assert not await events(h)
+
+
+async def test_cli_handoff_sends_compact_utf8_to_rest(h, monkeypatch, capsys):
+    import io
+
+    from hub import cli
+
+    text = "я" * 15000
+    body = dict(NOTE, goal=text, current_state=text, first_next_step=text)
+    sent = []
+
+    def capture(request, **kwargs):
+        sent.append(request.data)
+        return io.BytesIO(b"{}")
+
+    monkeypatch.setattr(cli, "HUB_TOKEN", "")
+    monkeypatch.setattr(cli, "HUB_URL", "https://hub.invalid")
+    monkeypatch.setattr(cli.urllib.request, "urlopen", capture)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(body)))
+    args = cli.build_parser().parse_args(["handoff", str(h.tid), "--write"])
+    assert args.func(args) == 0
+    assert capsys.readouterr().out.strip() == "{}"
+    assert len(sent) == 1
+    response = await h.client.post(
+        h.path,
+        content=sent[0],
+        headers={**h.human_auth, "Content-Type": "application/json"},
+    )
+    assert response.status_code == 200
+    assert response.json()["current_state"] == text
+
+
+@pytest.mark.parametrize("bad", ["[]", "{"])
+async def test_unreadable_policy_does_not_advertise_handoff_space(h, bad):
+    from hub import repository
+    from hub.services import effective_policy
+
+    await h.db.execute("UPDATE projects SET gate_policy=? WHERE id=?", (bad, h.pid))
+    await h.db.commit()
+    project = await repository.get_project(h.db, h.pid)
+    row = next(
+        item
+        for item in effective_policy.key_rows(project)
+        if item["key"] == "notesforllm_space"
+    )
+    assert row["value"] is None
+    assert row["source"] == "invalid"
+    assert row["default"] == "task_ai_hub"
+    response = await h.client.get(h.path, headers=h.agent_auth)
+    assert response.status_code == 503
+    assert not h.notes.calls

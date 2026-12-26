@@ -481,9 +481,16 @@ def key_rows(project: Any) -> list[dict[str, Any]]:
     ``effective_policy``, и форма проекта, которой нужны только ключи без
     расписания, истории и стюарда.
     """
-    policy = project_policy.gate_policy_of(project)
+    policy = project_policy.stored_policy_or_none(project)
     slug = dict(project).get("slug", "") if project is not None else ""
-    return [_key_row(key, entry, policy, slug) for key, entry in REGISTRY.items()]
+    rows = [_key_row(key, entry, policy or {}, slug) for key, entry in REGISTRY.items()]
+    # A malformed policy disables handoff. Its default is still useful for
+    # comparison, but must not be advertised as the active destination.
+    if project is not None and policy is None:
+        for row in rows:
+            if row["key"] == "notesforllm_space":
+                row.update(value=None, source="invalid")
+    return rows
 
 
 async def policy_brief(db: aiosqlite.Connection, project: Any) -> dict[str, Any]:

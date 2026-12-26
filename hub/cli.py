@@ -71,7 +71,10 @@ def _api(
     """
     base_url = _validated_hub_base_url()
     url = urllib.parse.urljoin(f"{base_url}/", path.lstrip("/"))
-    data = json.dumps(body).encode() if body is not None else None
+    if body is not None and path.endswith("/handoff"):
+        data = cli_handoff.encode_body(body)
+    else:
+        data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", "application/json")

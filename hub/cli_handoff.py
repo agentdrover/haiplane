@@ -6,6 +6,13 @@ import sys
 from collections.abc import Callable
 
 
+def encode_body(body: dict) -> bytes:
+    """Apply the handoff byte limit to compact UTF-8, as for MCP and notes."""
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8", errors="backslashreplace"
+    )
+
+
 def add_parser(sub: argparse._SubParsersAction, api: Callable) -> None:
     parser = sub.add_parser(
         "handoff", help="Read the task handoff or write it from stdin"
