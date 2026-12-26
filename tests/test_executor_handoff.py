@@ -387,3 +387,49 @@ async def test_truncation_keeps_a_meaningful_step_after_leading_space(db, monkey
     fields = json.loads(orders[0]["prompt_text"].splitlines()[-1])
     assert fields["current_state"].strip() == "done"
     assert fields["first_next_step"].strip() == "next"
+
+
+async def test_replayed_post_cannot_endorse_a_different_page_by_the_same_author(
+    db, monkeypatch
+):
+    """Ответ на повтор может содержать последнюю запись старого проекта."""
+    from hub.integrations.notesforllm import HandoffError, HandoffWrite
+    from hub.services import executor_handoff as handoff, task_handoff
+    from tests.handoff_support import Notes, SECRET
+
+    project, task = await d._launch_project(db, slug="new-owner")
+    prior = await repo.create_project(db, slug="prior", name="prior")
+    await repo.update_project(
+        db, prior, gate_policy='{"notesforllm_space":"new-owner"}'
+    )
+    await repo.update_task(db, task, project_id=prior)
+    await db.commit()
+    writer = config.TokenIdentity("previous", role="human")
+    body = HandoffWrite(
+        goal="test",
+        current_state="requested",
+        first_next_step="step",
+        idempotency_key="retry",
+    )
+    service = Notes()
+
+    def handle(req):
+        result = service.reply(req)
+        if len(service.calls) == 1:
+            raise httpx.ReadTimeout("response lost")
+        return result
+
+    notes(monkeypatch, handle)
+    monkeypatch.setattr(config, "NOTESFORLLM_TOKEN", SECRET)
+    with pytest.raises(HandoffError, match="вовремя"):
+        await task_handoff.exchange(db, task, writer, body)
+    # В том же пространстве другой прогон того же автора обновил страницу.
+    prior_page = next(iter(service.pages.values()))
+    prior_page.update(page_id="other-page", current_state="old-private")
+    await repo.update_project(db, prior, gate_policy="{}")
+    await repo.update_task(db, task, project_id=project["id"])
+    await db.commit()
+    replay = await task_handoff.exchange(db, task, writer, body)
+    assert replay.page_id == "other-page"
+    prompt = await handoff.prepare(db, task, project)
+    assert "old-private" not in await prompt()

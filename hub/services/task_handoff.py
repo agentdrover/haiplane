@@ -189,8 +189,13 @@ async def exchange(
             raise HandoffError(
                 409, "handoff_target_changed", "проект или держатель изменился"
             )
-        # A repeated idempotency key can return another writer's newer page.
-        if note.author == identity.username:
+        # A replay can return a newer page by the same author, even one from
+        # a former project. Only attest the fields this holder actually sent.
+        if (
+            note.author == identity.username
+            and note.current_state == body.current_state
+            and note.first_next_step == body.first_next_step
+        ):
             await _record_page(db, task_id, target, identity.username, note.page_id)
     return note
 
