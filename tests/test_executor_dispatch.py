@@ -34,6 +34,10 @@ from hub.services.executor_dispatch import (
     poll_executor_runs,
 )
 from hub.services.orchestration import practice_metrics
+from tests.executor_handoff_cases import (  # noqa: F401 - nodeid двух AC #1506
+    test_executor_order_includes_last_handoff,
+    test_executor_order_without_handoff_says_so,
+)
 
 #: Не похоже на настоящий ключ нарочно: secret_scan читает дерево.
 _FAKE_KEY = "not-a-real-cursor-key-1410"

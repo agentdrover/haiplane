@@ -141,6 +141,10 @@ class Refusal:
 CREATE_OUTCOME_UNKNOWN_STATUSES: frozenset[int] = frozenset({404})
 
 
+EXECUTOR_RETRY_CODES = frozenset({"rate_limit_exceeded", "usage_limit_exceeded"})
+EXECUTOR_ERROR_CODES = EXECUTOR_RETRY_CODES | {"invalid_model", "rate_limited"}
+
+
 async def _attempt(
     method: str,
     path: str,
@@ -156,10 +160,21 @@ async def _attempt(
         return None, Refusal(detail="CURSOR_API_KEY не задан")
     url = f"{(config.CURSOR_API_URL or 'https://api.cursor.com').rstrip('/')}{path}"
     headers = {"Authorization": f"Bearer {config.CURSOR_API_KEY.strip()}"}
+    # Провайдер может вернуть часть заказа (код и передача) даже в error.code.
+    executor = str((json_body or {}).get("name", "")).startswith(
+        f"{AGENT_MARKER_PREFIX}:executor:"
+    )
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.request(method, url, json=json_body, headers=headers)
         if resp.status_code // 100 != 2:
+            if executor:
+                log.warning("cursor cloud executor -> HTTP %s", resp.status_code)
+                code = _error_code(resp)
+                return None, Refusal(
+                    status=resp.status_code,
+                    code=code if code in EXECUTOR_ERROR_CODES else "",
+                )
             log.warning(
                 "cursor cloud %s %s -> HTTP %s: %s",
                 method,
@@ -182,8 +197,12 @@ async def _attempt(
         # ``str(exc)`` ПУСТ — в журнале оставалось «failed:» и ничего, и
         # причину пришлось восстанавливать по арифметике времени. Класс
         # называет её сразу: ReadTimeout и ConnectError — разные разговоры.
-        detail = scrub_secrets(
-            f"{type(exc).__name__}: {exc}".strip().rstrip(":").strip()
+        detail = (
+            type(exc).__name__
+            if executor
+            else scrub_secrets(
+                f"{type(exc).__name__}: {exc}".strip().rstrip(":").strip()
+            )
         )
         log.warning("cursor cloud %s %s failed: %s", method, path, detail)
         return None, Refusal(kind=type(exc).__name__, detail=detail[:300])

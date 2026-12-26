@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
@@ -41,11 +42,12 @@ from hub import config
 from hub import repository as repo
 from hub.integrations import cursor_cloud
 from hub.services import chat_pair, orchestrator_queue, owner_minutes, project_policy
-from hub.services import rework_admission, rework_launch
+from hub.services import executor_handoff, rework_admission, rework_launch
 from hub.services.executor_prompts import (  # noqa: F401 - рамка читается как el.*
     CONFLICT_DATA_CLOSE,
     CONFLICT_DATA_OPEN,
     conflict_block as _conflict_block,
+    pushed_branch as _pushed_branch,
 )
 from hub.db import fetchall, write_transaction
 from hub.services.executor_dispatch import OUTCOME_FAILED, OUTCOME_RUNNING, task_budget
@@ -100,7 +102,7 @@ REASON_RESERVATION_ABANDONED = (
 
 #: Отказы, которые стоит повторить с паузой (F0 и 22–24.09): лимит частоты
 #: и исчерпанный лимит аккаунта, который Cursor отдаёт то 429, то кодом.
-_RETRY_CODES = frozenset({"rate_limit_exceeded", "usage_limit_exceeded"})
+_RETRY_CODES = cursor_cloud.EXECUTOR_RETRY_CODES
 
 
 @dataclass
@@ -289,22 +291,6 @@ async def _live_run(
     return ""
 
 
-def _pushed_branch(task: dict[str, Any]) -> str:
-    """Ветка задачи, если она есть на форджe; пусто — стартовать на базе.
-
-    Имя ветки хаб пишет уже на pair-start, а запушена она может быть позже
-    или никогда: 28.09 прогон #1450 отменили по потолку до пуша, и заказ на
-    это имя стартовал бы на несуществующей ссылке (#1452). Сдача закрепляет
-    вершину запушенной ветки — поэтому признак «ветка есть» — сдача.
-
-    Сдача — по поколению, а не по sha (находка ревью #1452): хаб принимает
-    сдачу и без пина, когда вершину прочитать не удалось, а вердикт на
-    уехавшую вершину пин стирает (#1283) — ветка при этом на форджe есть.
-    """
-    branch = (task.get("branch") or "").strip()
-    return branch if branch and int(task.get("submission_generation") or 0) > 0 else ""
-
-
 def _prompt(
     task: dict[str, Any],
     base: str,
@@ -313,6 +299,7 @@ def _prompt(
     discipline: str,
     extra: str = "",
     branch: str = "",
+    handoff: str = "",
 ) -> str:
     """Промпт исполнителя: обмен кода — первым, дальше дисциплина (#1441, F3).
 
@@ -349,7 +336,9 @@ def _prompt(
         f"код {code}. Он живёт {config.CHAT_PAIR_CODE_SECONDS} с.\n\n"
         f"Ты исполнитель задачи #{task['id']} хаба Haiplane: {task['title']}. "
         f"Хаб — {hub_url}, по HTTP с сессией из обмена. {branch_line}\n\n"
-        f"{discipline.strip()}\n" + (f"\n{extra.strip()}\n" if extra.strip() else "")
+        f"{discipline.strip()}\n"
+        + (f"\n{extra.strip()}\n" if extra.strip() else "")
+        + handoff
     )
 
 
@@ -395,6 +384,7 @@ class _Sending:
     code_until: float
     sent: list[cursor_cloud.ModelParam]
     dropped: list[cursor_cloud.ModelParam]
+    prompt: Callable[[], Awaitable[str]] | None = None
     dropped_refusal: cursor_cloud.Refusal | None = None
 
     def code_lasts(self) -> bool:
@@ -412,6 +402,8 @@ async def _send(
     Третье значение — ``True``: код не доживёт, нового вызова не было
     (``st.sent`` — то, что ушло в последний раз).
     """
+    if st.prompt:
+        order["prompt_text"] = await st.prompt()
     if not st.code_lasts():
         return None, None, True
     st.sent = list(st.want)
@@ -421,6 +413,8 @@ async def _send(
     if (created or {}).get("agent") or not _params_refused(st.sent, refusal):
         return created, refusal, False
     st.dropped, st.dropped_refusal, st.want = st.sent, refusal, []
+    if st.prompt:
+        order["prompt_text"] = await st.prompt()
     if not st.code_lasts():
         return None, None, True
     st.sent = []
@@ -448,6 +442,7 @@ async def _create(
     order: dict[str, Any],
     params: list[cursor_cloud.ModelParam] | None = None,
     code_left_s: float = float("inf"),
+    prompt: Callable[[], Awaitable[str]] | None = None,
 ) -> _Created:
     """Заказать агента с повторами.
 
@@ -462,7 +457,7 @@ async def _create(
     """
     limit = max(1, config.EXECUTOR_LAUNCH_MAX_ATTEMPTS)
     last = ""
-    st = _Sending(list(params or []), _clock() + code_left_s, [], [])
+    st = _Sending(list(params or []), _clock() + code_left_s, [], [], prompt)
 
     def _out(agent_id: str, run_id: str, failed: str) -> _Created:
         return _Created(
@@ -699,7 +694,11 @@ async def _order(
         # сдачи (признака _pushed_branch) у поколения ещё нет.
         "starting_ref": starting_ref,
         "model_id": model,
-        "prompt_text": _prompt(
+    }
+    handoff = await executor_handoff.prepare(db, task_id, project)
+
+    async def prompt() -> str:
+        return _prompt(
             task,
             base,
             code,
@@ -707,8 +706,9 @@ async def _order(
             str(skill["content"]),
             extra,
             on_branch,
-        ),
-    }
+            await handoff(),
+        )
+
     # #1563: что хаб отправил провайдеру, остаётся в строке прогона.
     # Коммит до сети: открытая запись держала бы write-лок на весь вызов
     # провайдера (_CREATE_TIMEOUT), класс #1428.
@@ -724,6 +724,7 @@ async def _order(
         order,
         cursor_cloud.parse_model_params(config.EXECUTOR_MODEL_PARAMS),
         await _code_left_s(db, row_id),
+        prompt,
     )
     agent_id, run_id, failed = made.agent_id, made.run_id, made.failed
     if failed:
