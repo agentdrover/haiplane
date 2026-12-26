@@ -112,6 +112,13 @@ def _own_database_lock(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_handoff(monkeypatch):
+    """Даже при локальной настройке заказ в тестах не обращается к живой службе."""
+    monkeypatch.setattr(config, "NOTESFORLLM_URL", "")
+    monkeypatch.setattr(config, "NOTESFORLLM_TOKEN", "")
+
+
+@pytest.fixture(autouse=True)
 def _no_random_deep_lot(monkeypatch):
     """Жребий deep (#1403) выключен: тесты профилей не должны зависеть от хеша.
 
