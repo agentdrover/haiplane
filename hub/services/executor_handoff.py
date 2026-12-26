@@ -57,6 +57,22 @@ def render(state: str, step: str) -> str:
     return prefix + template.format(left, right)
 
 
+def _space(project: Any) -> str:
+    policy = project_policy.stored_policy_or_none(project)
+    if policy is None:
+        raise ValueError("invalid project policy")
+    return project_policy.notesforllm_space_of(policy, project["slug"])
+
+
+async def _shared(db: aiosqlite.Connection, target: task_handoff.Target) -> bool:
+    # Ключ записи не содержит project_id. Даже архивный проект мог оставить
+    # запись с тем же task_id до переноса задачи, в том числе по наследованию.
+    for other in await repo.list_projects(db, include_archived=True):
+        if other["id"] != target.project_id and _space(other) == target.space:
+            return True
+    return False
+
+
 async def _target(
     db: aiosqlite.Connection, task_id: int, project: Any
 ) -> task_handoff.Target:
@@ -72,6 +88,8 @@ async def _target(
             or target.project_id != project["id"]
             or current["repo"] != project["repo"]
             or current["forge"] != project["forge"]
+            or target.space != _space(project)
+            or await _shared(db, target)
         ):
             raise notesforllm.HandoffError(
                 409, "handoff_target_changed", "получатель изменился"
@@ -92,20 +110,15 @@ async def prepare(
     elif not db.in_transaction:
         try:
             target = await _target(db, task_id, project)
-            policy = project_policy.stored_policy_or_none(project)
-            if (
-                policy is not None
-                and target.space
-                == project_policy.notesforllm_space_of(policy, project["slug"])
-            ):
-                note = await notesforllm.exchange(target.space, task_id)
+            note = await notesforllm.exchange(target.space, task_id)
+            if note.current_state.strip() and note.first_next_step.strip():
                 block = render(note.current_state, note.first_next_step)
         except notesforllm.HandoffError as exc:
             if exc.reason == "handoff_missing":
                 block = _HEADER + "передачи нет\n"
             elif exc.reason == "handoff_disabled":
                 block = _DISABLED
-        except (aiosqlite.Error, ValueError):
+        except (aiosqlite.Error, ValueError, RecursionError):
             block = _UNAVAILABLE
 
     async def current() -> str:
@@ -113,7 +126,12 @@ async def prepare(
             try:
                 if db.in_transaction or await _target(db, task_id, project) != target:
                     return _UNAVAILABLE
-            except (aiosqlite.Error, notesforllm.HandoffError):
+            except (
+                aiosqlite.Error,
+                ValueError,
+                RecursionError,
+                notesforllm.HandoffError,
+            ):
                 return _UNAVAILABLE
         return block
 

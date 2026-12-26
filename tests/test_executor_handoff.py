@@ -99,6 +99,8 @@ async def test_all_cloud_orders_keep_instructions_first(
         "space",
         "task",
         "token",
+        "current_state",
+        "first_next_step",
         "changed",
         "moved",
         "repo",
@@ -122,6 +124,8 @@ async def test_untrusted_or_unavailable_note_is_discarded(
             return httpx.Response(200, json={"text": "private-state"})
         if failure in ("space", "task"):
             data[failure] = "foreign"
+        if failure in ("current_state", "first_next_step"):
+            data[failure] = "  "
         if failure == "token":
             data["goal"] = config.NOTESFORLLM_TOKEN
         if failure == "changed":
@@ -275,3 +279,41 @@ async def test_safe_diagnostics_preserve_executor_retry_semantics(
         assert refusal.kind == "ReadTimeout" and refusal.is_transport
     else:
         assert refusal.code == mode and d.el._should_retry(refusal)
+
+
+@pytest.mark.parametrize("timing", ["before", "during"])
+async def test_shared_space_cannot_replay_a_previous_projects_note(
+    db, monkeypatch, timing
+):
+    project, task = await d._launch_project(db, slug="current")
+    other = await repo.create_project(db, slug="prior", name="prior")
+
+    async def collide():
+        await repo.update_project(
+            db, other, gate_policy='{"notesforllm_space":"current"}'
+        )
+        await db.commit()
+
+    if timing == "before":
+        await collide()
+        await repo.update_task(db, task, project_id=other)
+        await repo.update_task(db, task, project_id=project["id"])
+    await db.commit()
+    seen = []
+
+    async def read(req):
+        seen.append(req.url.path)
+        if timing == "during":
+            await collide()
+        return httpx.Response(200, json=page(req, "prior-state", "prior-step"))
+
+    notes(monkeypatch, read)
+    orders = d._creator(monkeypatch, [d._CREATED])
+    result = await d.el.launch_executor(
+        db, project, issuer_principal_id=await d._human(db)
+    )
+    assert result.launched
+    prompt = orders[0]["prompt_text"]
+    assert "prior-state" not in prompt and "prior-step" not in prompt
+    assert "передача недоступна" in prompt
+    assert len(seen) == int(timing == "during")
