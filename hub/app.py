@@ -168,6 +168,7 @@ from hub.mcp_catalog import (
 from hub.services import accepted_delivery_retry
 from hub.services import admin as admin_svc
 from hub.services import chat_pair, rework_launch
+from hub.handoff_api import router as handoff_router
 from hub.services import owner_minutes, policy_change, project_policy, triage_inbox
 from hub.services.brief_failure import scrub_strings
 from hub.services.refusal_publish import update_views
@@ -546,6 +547,7 @@ app.add_middleware(mcp_http.McpStreamableAcceptCompatMiddleware)
 app.add_middleware(HostAllowlistMiddleware, allowed_hosts=config.HUB_ALLOWED_HOSTS)
 app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 app.include_router(web_router)
+app.include_router(handoff_router)
 app.include_router(verdict_evidence_router)
 app.include_router(decisions_router)
 app.include_router(agent_passport_router)
@@ -2770,6 +2772,10 @@ async def _validation_error(request: Request, exc: RequestValidationError):
     секрет: стандартный ответ pydantic возвращает ``input`` целиком. Для этого
     маршрута остаются место и вид ошибки; остальные маршруты — как были.
     """
+    if request.url.path.endswith("/handoff"):
+        return JSONResponse(
+            status_code=422, content={"detail": {"reason": "handoff_invalid_request"}}
+        )
     if request.url.path.endswith("/submit-review"):
         errors = [
             {
@@ -3588,6 +3594,7 @@ async def api_pair_start_task(
         implementer_principal_id=(identity.principal_id if identity.is_agent else None),
         caller_is_agent=identity.is_agent,
         session_token=_implementer_token(request, identity),
+        handoff_env_actor=_handoff_env_actor(identity),
         after=lambda: _record_slot_capture(request, identity, task_id),
     )
     return view
@@ -3610,9 +3617,20 @@ async def api_claim_task(
         implementer_principal_id=(identity.principal_id if identity.is_agent else None),
         caller_is_agent=identity.is_agent,
         session_token=_implementer_token(request, identity),
+        handoff_env_actor=_handoff_env_actor(identity),
     )
     await _record_slot_capture(request, identity, task_id)
     return view
+
+
+def _handoff_env_actor(identity) -> str | None:
+    # NULL selects DB principal checks. An unowned capture (e.g. a human
+    # starting work) must not resurrect a previous holder's principal.
+    if identity.is_agent and identity.principal_id is not None:
+        return None
+    return (
+        identity.username if identity.is_agent and identity.auth_source == "env" else ""
+    )
 
 
 def _implementer_token(request: Request, identity) -> str:

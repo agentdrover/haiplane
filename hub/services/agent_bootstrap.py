@@ -111,7 +111,9 @@ def _safe_value(row: dict[str, Any]) -> str:
 
 def safe_policy_brief(data: dict[str, Any]) -> list[str]:
     """Brief политики для пакета: только безопасные значения (не format_policy_brief)."""
-    shown = [r for r in data["keys"] if r["source"] in ("project", "derived")]
+    shown = [
+        r for r in data["keys"] if r["source"] in ("project", "derived", "invalid")
+    ]
     parts = [f"{r['key']} = {_safe_value(r)} [{r['source']}]" for r in shown]
     steward = data["steward"]
     mode = [str(steward.get(k, "")) for k in ("requested", "effective")]

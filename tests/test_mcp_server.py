@@ -6112,3 +6112,42 @@ async def test_refusal_of_a_known_task_names_the_project(
     # Задача не прочитана (нет такой) — отказ без project.
     unknown = json.loads(await hub_report_done(987654, "готово", agent="a"))
     assert "project" not in unknown, unknown
+
+
+async def test_task_handoff_parity_and_write_rights(client, db, monkeypatch, capsys):
+    import io
+    from hub import cli, mcp_server
+    from tests.handoff_support import NOTE, setup_handoff
+
+    h = await setup_handoff(client, db, monkeypatch)
+    denied = await client.post(h.path, headers=h.agent_auth, json=NOTE)
+    assert denied.status_code == 403 and not h.notes.calls
+    assert (
+        await client.post(h.path, headers=h.human_auth, json=NOTE)
+    ).status_code == 200
+    resp = await client.get(h.path, headers=h.agent_auth)
+    assert resp.status_code == 200
+    expected = resp.json()
+    assert expected["author"] == "writer"
+
+    async def read(path):
+        return (await client.get(path, headers=h.agent_auth)).json()
+
+    async def write(path, body):
+        return (await client.post(path, headers=h.human_auth, json=body)).json()
+
+    monkeypatch.setattr(mcp_server, "_api_get", read)
+    monkeypatch.setattr(mcp_server, "_api_post", write)
+    assert json.loads(await mcp_server.hub_task_handoff(h.tid)) == expected
+    assert json.loads(await mcp_server.hub_task_handoff(h.tid, NOTE)) == expected
+    from unittest.mock import Mock
+
+    api = Mock(return_value=expected)
+    monkeypatch.setattr(cli, "_api", api)
+    parser = cli.build_parser()
+    for argv, params in [([], ("GET", h.path)), (["--write"], ("POST", h.path, NOTE))]:
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(NOTE)))
+        args = parser.parse_args(["handoff", str(h.tid), *argv])
+        assert args.func(args) == 0
+        api.assert_called_with(*params)
+        assert json.loads(capsys.readouterr().out) == expected

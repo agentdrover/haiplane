@@ -29,6 +29,7 @@ from pydantic import Field
 from hub import brand, config
 from hub.actionable_errors import normalize_api_error_detail
 from hub.expected_sha import put_expected_sha_in
+from hub.mcp_handoff import HandoffInput
 from hub.mcp_http_compat import mounted_mcp_request
 from hub.mcp_internal_auth import identity_context_get, identity_is_human
 from hub.services.mcp_telemetry import record_call
@@ -1687,6 +1688,17 @@ _drop_generated_titles("hub_task_status", ("task_id", "updates", "full"))
 
 
 @mcp.tool()
+async def hub_task_handoff(
+    task_id: int,
+    write: HandoffInput = None,
+) -> str:
+    """Read task_id’s last handoff or pass write to replace it."""
+    path = f"/api/tasks/{task_id}/handoff"
+    result = await _api_get(path) if write is None else await _api_post(path, write)
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool()
 async def hub_task_update(
     task_id: int,
     content: str,
@@ -1697,10 +1709,10 @@ async def hub_task_update(
     """Add a status update or report to a task.
 
     Args:
-        task_id: The task ID to update
-        content: Update text — status report, blocker description, or completion report
-        agent: Name of the agent posting the update
-        kind: Type of update: 'status', 'report', 'blocker', 'done', 'review', or 'arbitration'.
+        task_id: Task ID
+        content: Status, blocker or completion text
+        agent: Posting agent
+        kind: 'status', 'report', 'blocker', 'done', 'review', or 'arbitration'.
             Prefer hub_report_done for completion (deprecated alias, same validator).
         finding_outcomes: same as hub_report_done (#1155).
     """
