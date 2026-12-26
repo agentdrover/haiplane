@@ -4428,16 +4428,22 @@ async def _vstep_has_a_submission(state: VerdictContext) -> None:
 
 
 async def _vstep_pilot_approval(state: VerdictContext) -> None:
-    if state.body.verdict.value != "approved":
-        return
-    from hub.services.network_receipt_submission import require_owner_verdict
-
-    await require_owner_verdict(state)
     from hub.services.epic_plan_gates import (
         approval_refusal,
         managed,
         require_unmanaged_verdict_scope,
     )
+
+    if state.body.verdict.value != "approved":
+        # The steward must respect the same human-only scope when returning work.
+        if state.applied_by_steward:
+            await require_unmanaged_verdict_scope(
+                state.db, state.task_id, human_caller=state.human_caller
+            )
+        return
+    from hub.services.network_receipt_submission import require_owner_verdict
+
+    await require_owner_verdict(state)
 
     if not await managed(state.db, state.task_id):
         await require_unmanaged_verdict_scope(

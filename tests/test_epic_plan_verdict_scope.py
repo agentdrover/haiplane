@@ -324,3 +324,26 @@ async def test_pilot_security_finding_preserves_loud_escalation(
     task = await repo.get_task(db, 2377)
     assert task["status"] == "review"
     assert task["review_verdict"] is None
+
+
+async def test_outside_pilot_steward_return_requires_human(db, pilot):
+    await _put_submission(db, 2381, 1, HEAD)
+    body = TaskReviewVerdict(
+        verdict="changes_requested", agent="steward", comments="Fix the fixture"
+    )
+    with pytest.raises(HTTPException) as refused:
+        await lifecycle.record_review_verdict(
+            db, 2381, body, applied_by_steward=True, expected_generation=1
+        )
+    assert refused.value.status_code == 409
+    assert refused.value.detail == {
+        "reason": "pilot_verdict_outside_scope",
+        "task_id": 2381,
+    }
+    task = await repo.get_task(db, 2381)
+    assert task["status"] == "review"
+    assert not task["review_verdict"]
+    assert not await _events(db, "review_verdict_recorded", 2381)
+
+    await lifecycle.record_review_verdict(db, 2381, body, human_caller=True)
+    assert (await repo.get_task(db, 2381))["review_verdict"] == "changes_requested"
