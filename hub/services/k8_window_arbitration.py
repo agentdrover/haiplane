@@ -415,12 +415,12 @@ class K8WindowArbitration:
                 return row, author
             await _record(db, actor, row, "revoked", "access_denied", self._clock())
 
-    async def _holding(self, db: aiosqlite.Connection, actor: Actor) -> str | None:
+    async def _holding(self, db: aiosqlite.Connection, actor: Actor) -> Evidence | None:
         current = await _current(db)
         if current is None:
             return None
         if current["state"] == "owner_required":
-            return "owner_required"
+            return Evidence("owner_required", {}, self._clock())
         now = self._clock()
         holder = await _access(db, current["session_id"], WRITE, now)
         now = self._clock()
@@ -431,8 +431,8 @@ class K8WindowArbitration:
             or not _unexpired(holder.expires_at, now)
         ):
             await _record(db, actor, current, "owner_required", "unknown_outcome", now)
-            return "owner_required"
-        return "earlier_request"
+            return Evidence("owner_required", {}, now)
+        return Evidence("earlier_request", {}, now)
 
     async def decide(self, db: aiosqlite.Connection, cookie: str) -> Prediction | None:
         """Evaluate FIFO, never a caller-nominated winner."""
@@ -444,11 +444,7 @@ class K8WindowArbitration:
             if head is None:
                 return None
             row, author = head
-            facts = (
-                Evidence(holding, {}, self._clock())
-                if holding
-                else await _evidence(db, self._pins, row, self._clock)
-            )
+            facts = holding or await _evidence(db, self._pins, row, self._clock)
             now = facts.now
             # The write lock freezes membership and revocation, not the clock.
             if expired := _expired(row, now):

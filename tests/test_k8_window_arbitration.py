@@ -673,3 +673,24 @@ async def test_timeout_audit_retains_observation_context(stand, monkeypatch, ste
         assert record["previous_reason"] == (
             "unknown_inventory" if step == "retry" else "submitted"
         )
+
+
+async def test_busy_reason_uses_the_time_of_the_holder_check(stand, monkeypatch):
+    s = stand
+    await s.pair()
+    await s.facts()
+    await s.issue(s.db, s.a)
+    arb = s.shadow()
+    original = arb._holding
+    s.now += 59_999
+    checked_at = s.now
+
+    async def tick_after_check(*args):
+        observed = await original(*args)
+        s.now += 1
+        return observed
+
+    monkeypatch.setattr(arb, "_holding", tick_after_check)
+    assert (await arb.decide(s.db, s.b)).reason == "earlier_request"
+    assert (await s.audit())[-1]["observed_ms"] == checked_at
+    assert (await s.shadow().decide(s.db, s.b)).reason == "owner_required"
