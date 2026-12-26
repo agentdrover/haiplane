@@ -1,0 +1,889 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>GitHub и личные проекты · Haiplane Hub</title>
+  <style>
+    /* Токены из hub/static/style.css. Встроены для автономного просмотра. */
+    :root {
+      color-scheme: dark;
+      --bg: #0c0e14;
+      --surface: #171a24;
+      --surface-hover: #1e2130;
+      --surface-active: #252838;
+      --border: #252838;
+      --border-subtle: #1e2130;
+      --text: #e4e7f0;
+      --text-secondary: #a0a5b8;
+      --accent: #6c5ce7;
+      --accent-light: #a29bfe;
+      --accent-dim: rgba(108, 92, 231, 0.12);
+      --c2-red: #f0605d;
+      --c2-red-bg: rgba(240, 96, 93, 0.14);
+      --c2-red-ink: #ffb3b0;
+      --c2-amber: #f0a73a;
+      --c2-amber-bg: rgba(240, 167, 58, 0.14);
+      --c2-amber-ink: #ffd48a;
+      --c2-green-bg: rgba(63, 191, 122, 0.14);
+      --c2-green-ink: #9be3bd;
+      --sp-1: 4px;
+      --sp-2: 8px;
+      --sp-3: 12px;
+      --sp-4: 16px;
+      --sp-5: 20px;
+      --sp-6: 24px;
+      --sp-8: 32px;
+      --sidebar-w: 232px;
+      --radius: 8px;
+      --radius-lg: 12px;
+      --radius-pill: 100px;
+      --font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      --shadow-glow: 0 0 16px rgba(108, 92, 231, 0.15);
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        color-scheme: light;
+        --bg: #f4f5f8;
+        --surface: #ffffff;
+        --surface-hover: #f1f2f6;
+        --surface-active: #e6e8ef;
+        --border: #d5d9e2;
+        --border-subtle: #e6e8ee;
+        --text: #14171c;
+        --text-secondary: #4a525c;
+        --accent: #5b4bd6;
+        --accent-light: #4637b8;
+        --accent-dim: rgba(91, 75, 214, 0.10);
+        --c2-red: #c62828;
+        --c2-red-bg: #fdeceb;
+        --c2-red-ink: #8a1a1a;
+        --c2-amber: #b06a00;
+        --c2-amber-bg: #fff2d4;
+        --c2-amber-ink: #683e00;
+        --c2-green-bg: #e1f4e7;
+        --c2-green-ink: #114f28;
+        --shadow-glow: 0 0 16px rgba(91, 75, 214, 0.12);
+      }
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { font-size: 14px; -webkit-font-smoothing: antialiased; }
+    body { margin: 0; color: var(--text); background: var(--bg); font: 1rem/1.6 var(--font); }
+    button, input, select {
+      font: inherit;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg);
+      color: var(--text);
+      min-height: 44px;
+      min-width: 0;
+    }
+    button {
+      display: inline-flex; align-items: center; justify-content: center;
+      padding: var(--sp-2) var(--sp-4);
+      background: transparent; color: var(--text-secondary);
+      font-weight: 600; cursor: pointer; touch-action: manipulation;
+    }
+    button:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
+    button:disabled { cursor: default; color: var(--text-secondary); background: var(--surface-active); }
+    button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    button.primary:hover:not(:disabled) { background: var(--accent); box-shadow: var(--shadow-glow); color: #fff; }
+    button.danger { background: var(--c2-red-bg); color: var(--c2-red-ink); border-color: var(--c2-red); }
+    button.danger:hover:not(:disabled) { background: var(--surface-hover); color: var(--c2-red-ink); }
+    :focus-visible { outline: 2px solid var(--accent-light); outline-offset: 3px; }
+    a { color: var(--accent-light); }
+    input, select { padding: var(--sp-2) var(--sp-3); width: 100%; }
+    select {
+      -webkit-appearance: none; appearance: none; padding-right: var(--sp-8);
+      background-image: linear-gradient(45deg, transparent 50%, var(--text-secondary) 50%),
+        linear-gradient(135deg, var(--text-secondary) 50%, transparent 50%);
+      background-position: right 17px center, right 12px center;
+      background-size: 5px 5px; background-repeat: no-repeat;
+    }
+    label { display: grid; gap: var(--sp-1); font-weight: 600; min-width: 0; color: var(--text-secondary); }
+    h1, h2, h3, p, dl, ul, dd, form { margin: 0; }
+    h1 { font-size: 24px; font-weight: 700; line-height: 1.3; letter-spacing: -.5px; }
+    h2 { font-size: 17px; font-weight: 700; line-height: 1.35; }
+    h3 { font-size: 14px; font-weight: 600; line-height: 1.35; }
+    p { max-inline-size: 70ch; }
+    .skip {
+      position: absolute; top: var(--sp-2); left: var(--sp-2); z-index: 110;
+      background: var(--surface); padding: var(--sp-2); transform: translateY(-160%);
+    }
+    .skip:focus { transform: none; }
+    .frame { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); min-height: 100vh; }
+    .rail {
+      display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; overflow-y: auto;
+      background: var(--surface); border-right: 1px solid var(--border); padding: var(--sp-6) 0;
+    }
+    .brand {
+      display: flex; align-items: baseline; gap: var(--sp-2);
+      padding: 0 var(--sp-6) var(--sp-8); font-size: 17px; letter-spacing: -.3px;
+    }
+    .brand strong { font-weight: 700; }
+    .brand span { color: var(--accent-light); }
+    .rail nav { display: grid; gap: var(--sp-1); padding: 0 var(--sp-2); }
+    .rail nav button {
+      justify-content: flex-start; gap: var(--sp-3); padding: var(--sp-2) var(--sp-4);
+      text-align: left; border: 0; font-size: 13px; font-weight: 500;
+    }
+    .rail nav button[aria-current="page"] { color: var(--accent-light); background: var(--accent-dim); }
+    .nav-icon { width: 20px; text-align: center; font-size: 14px; }
+    .nav-short { display: none; }
+    .layout { padding: var(--sp-6) var(--sp-8); min-width: 0; }
+    .preview {
+      display: block; width: min(100%, 560px); margin-bottom: var(--sp-4); padding: 0 var(--sp-4);
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    }
+    .preview summary { cursor: pointer; min-height: 44px; align-content: center; font-weight: 600; color: var(--accent-light); }
+    .preview[open] { padding-bottom: var(--sp-4); }
+    .preview .fields, .preview .actions { margin-bottom: var(--sp-2); }
+    .section-heading { display: grid; gap: var(--sp-1); margin-bottom: var(--sp-6); }
+    .location { font-size: 13px; color: var(--text-secondary); }
+    .muted, #intro { color: var(--text-secondary); }
+    .small { font-size: 13px; }
+    .stack { display: grid; gap: var(--sp-4); align-content: start; min-width: 0; }
+    .panel, .notice {
+      border: 1px solid var(--border); border-radius: var(--radius-lg);
+      padding: var(--sp-5); background: var(--surface); overflow-wrap: anywhere;
+    }
+    .notice { border-left: 3px solid var(--accent-light); }
+    .notice.warn { border-left-color: var(--c2-amber); }
+    .notice.error { border-left-color: var(--c2-red); }
+    .notice p { margin-top: var(--sp-1); color: var(--text-secondary); }
+    .notice .actions { margin-top: var(--sp-3); }
+    .grid { display: grid; gap: var(--sp-4); grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); align-items: start; }
+    .fields { display: grid; gap: var(--sp-3); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+    .tag {
+      display: inline-block; border-radius: var(--radius-pill); padding: 3px var(--sp-2);
+      background: var(--c2-green-bg); color: var(--c2-green-ink);
+      font-weight: 600; font-size: 12px; max-width: 100%; width: fit-content;
+    }
+    .tag.warn { background: var(--c2-amber-bg); color: var(--c2-amber-ink); }
+    .tag.error { background: var(--c2-red-bg); color: var(--c2-red-ink); }
+    .tag.neutral { background: var(--surface-hover); color: var(--text-secondary); }
+    .records { padding: 0; list-style: none; }
+    .record {
+      padding: var(--sp-3) 0; display: flex; flex-wrap: wrap; justify-content: space-between;
+      gap: var(--sp-2) var(--sp-3); align-items: center; border-top: 1px solid var(--border-subtle);
+    }
+    .record:last-child { padding-bottom: 0; }
+    #search-action:empty, #preview-actions:empty { display: none; }
+    .record > div { min-width: 0; }
+    .identity { display: flex; align-items: center; gap: var(--sp-3); }
+    .avatar {
+      display: grid; place-items: center; flex: 0 0 42px; height: 42px; border-radius: 50%;
+      color: var(--accent-light); background: var(--accent-dim); font-weight: 700;
+    }
+    dialog {
+      border: 1px solid var(--border); border-radius: var(--radius-lg); width: min(476px, calc(100% - 32px));
+      max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px);
+      background: var(--surface); color: var(--text); padding: var(--sp-5); overflow: auto;
+    }
+    dialog::backdrop { background: rgba(8, 10, 16, .7); }
+    dialog h2, dialog p { margin-bottom: var(--sp-3); }
+    dialog ul { padding-inline-start: var(--sp-5); margin-bottom: var(--sp-4); }
+    @media (max-width: 1100px) { .layout { padding: var(--sp-6); } }
+    @media (max-width: 768px) {
+      .frame { display: block; }
+      .rail {
+        position: fixed; inset: auto 0 0; height: auto; overflow: visible;
+        border-right: 0; border-top: 1px solid var(--border); z-index: 100;
+        padding: 0 0 env(safe-area-inset-bottom, 0px);
+        padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+      }
+      .brand, .nav-long { display: none; }
+      .rail nav { width: 100%; padding: 0; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0; }
+      .rail nav button {
+        justify-content: center; flex-direction: column; gap: 2px; min-height: 48px;
+        border-radius: 0; padding: 3px 1px; font-size: 11px; line-height: 1.2;
+      }
+      .rail nav button:focus-visible { outline-offset: -3px; }
+      .nav-short { display: inline; }
+      .nav-icon { font-size: 16px; }
+      .layout {
+        padding: var(--sp-4);
+        padding-top: max(var(--sp-4), env(safe-area-inset-top, 0px));
+        padding-left: max(var(--sp-4), env(safe-area-inset-left, 0px));
+        padding-right: max(var(--sp-4), env(safe-area-inset-right, 0px));
+        padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+      }
+      h1 { font-size: 20px; }
+      .grid { grid-template-columns: minmax(0, 1fr); }
+      input, select { font-size: 16px; }
+    }
+    @media (max-width: 420px) {
+      .fields { grid-template-columns: minmax(0, 1fr); }
+      .panel { padding: var(--sp-4); }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#screen-title">К содержанию</a>
+  <div class="frame">
+    <aside class="rail">
+      <div class="brand"><strong>Haiplane</strong><span>Hub</span></div>
+      <nav id="navigation" aria-label="Разделы макета"></nav>
+    </aside>
+    <main class="layout" id="main">
+      <details class="preview">
+        <summary>Просмотр макета</summary>
+        <div class="fields">
+          <label for="view-screen">Экран<select id="view-screen"></select></label>
+          <label for="view-state">Состояние<select id="view-state"></select></label>
+        </div>
+        <div class="actions" id="preview-actions"></div>
+        <p class="small muted">Вымышленные данные. Переходы и действия работают внутри макета, без подключения к внешним системам.</p>
+      </details>
+      <div class="section-heading">
+        <p class="location" id="location"></p>
+        <h1 id="screen-title" tabindex="-1"></h1>
+        <p class="muted" id="intro"></p>
+      </div>
+      <div id="body" class="stack"></div>
+      <noscript><p>Для интерактивного просмотра откройте веб-ссылку на макет в браузере с JavaScript.</p></noscript>
+    </main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-description"></p>
+    <ul id="dialog-details"></ul>
+    <form method="dialog" class="actions">
+      <button value="cancel" autofocus>Отмена</button>
+      <button value="confirm" id="dialog-confirm"></button>
+    </form>
+  </dialog>
+  <script>
+    const screens = {
+      admin: {
+        label: 'Интеграция', title: 'Интеграция GitHub', location: 'Администрирование / Интеграции',
+        intro: 'Настройте приложение GitHub, через которое пользователи Хаба связывают аккаунты и выбирают репозитории.',
+        initial: 'empty', states: {
+          empty: 'Не настроено', register: 'Регистрация', checking: 'Проверка', ready: 'Готово',
+          cancelled: 'Регистрация отменена', expired: 'Срок истёк', error: 'Ошибка проверки', recovery: 'Восстановление', keyUpload: 'Загрузка ключа',
+          keyChecking: 'Проверка нового ключа', keyError: 'Новый ключ отклонён',
+        },
+      },
+      account: {
+        label: 'Моё подключение', title: 'Подключение GitHub', location: 'Настройки / Подключения',
+        intro: 'Свяжите свой аккаунт GitHub, чтобы выбрать репозитории, которыми вы можете управлять.',
+        initial: 'empty', states: {
+          empty: 'Аккаунт не подключён', authorize: 'Авторизация на GitHub', checking: 'Проверка',
+          ready: 'Подключено', reauth: 'Требуется повторная авторизация', error: 'Ошибка подключения', disconnected: 'Отключено',
+        },
+      },
+      repos: {
+        label: 'Репозитории', title: 'Выберите репозиторий', location: 'Проекты / Импорт из GitHub',
+        intro: 'В списке доступны репозитории, которые видят и GitHub App, и ваш аккаунт.',
+        initial: 'normal', states: {
+          loading: 'Загрузка', normal: 'Список', empty: 'Нет доступных репозиториев', partial: 'Частичный список',
+          denied: 'Недостаточно прав', waiting: 'Ожидание организации', error: 'Ошибка получения списка',
+        },
+      },
+      project: {
+        label: 'Новый проект', title: 'Новый личный проект', location: 'Проекты / Импорт из GitHub',
+        intro: 'Проверьте выбранный репозиторий, имя проекта и базовую ветку.',
+        initial: 'form', states: {
+          form: 'Параметры проекта', loading: 'Подготовка', error: 'Ошибка Git', conflict: 'Конфликт повторного импорта',
+          partial: 'Проект создан, готовность частичная', ready: 'Готово к работе', reused: 'Возвращён существующий проект',
+        },
+      },
+      members: {
+        label: 'Участники', title: 'Участники проекта', location: 'Личный проект / Доступ',
+        intro: 'Управляйте доступом к задачам и материалам проекта.',
+        initial: 'empty', states: {
+          empty: 'Только владелец', invite: 'Новое приглашение', pending: 'Приглашение отправлено', accepted: 'Приглашение принято',
+          expired: 'Приглашение истекло', revokedInvite: 'Приглашение отозвано', revoked: 'Доступ отозван',
+          inviteError: 'Не удалось пригласить', recipient: 'Приглашение адресату',
+          foreign: 'Приглашение недоступно', viewer: 'Просмотр наблюдателем', member: 'Просмотр участником',
+          transferForm: 'Запрос передачи владения', transfer: 'Передача владения', transferRecipient: 'Передача адресату',
+          transferDeclined: 'Передача отклонена', ownerChanged: 'Владение передано',
+        },
+      },
+      connection: {
+        label: 'Связь проекта', title: 'Связь проекта с GitHub', location: 'Личный проект / Подключение',
+        intro: 'Проверяйте доступ к GitHub и восстанавливайте связь для операций с репозиторием.',
+        initial: 'active', states: {
+          active: 'Связь активна', limited: 'Доступ ограничен', stale: 'Проверка устарела',
+          paused: 'Операции приостановлены', recovery: 'Восстановление', foreign: 'Проект недоступен', agent: 'Поручение агента',
+        },
+      },
+    };
+    const navigationItems = {
+      admin: ['⚙', 'App'], account: ['✉', 'GitHub'], repos: ['◆', 'Репо'],
+      project: ['＋', 'Импорт'], members: ['★', 'Доступ'], connection: ['▶', 'Связь'],
+    };
+    const repositories = [
+      { name: 'atlas-lab/receipt-tools', description: 'Расчёт и проверка чеков', branches: ['main', 'develop'], allowed: true },
+      { name: 'atlas-lab/team-notes', description: 'Рабочие заметки команды', branches: ['main', 'preview'], allowed: true },
+      { name: 'atlas-lab/design-kit', description: 'Компоненты интерфейсов', branches: ['main'], allowed: false },
+    ];
+    const installations = {
+      atlas: 'Atlas Lab · организация',
+      personal: 'violet-demo · личный аккаунт',
+      requested: 'Atlas Lab · запрос установки',
+    };
+    const $ = (id) => document.getElementById(id);
+    const dialog = $('dialog');
+    const pageBody = $('body');
+    let screen = 'account';
+    let state = 'empty';
+    let repository = repositories[0];
+    let installation = 'atlas';
+    let project = { name: 'Расчёт чеков', branch: 'main' };
+    let invitation = { login: 'mira-demo', role: 'member', accepted: false, checked: false };
+    const importedProjects = new Map();
+    let workProfile = 'automation';
+    let orgApproved = false;
+    let orgChecked = 'сегодня в 10:42';
+    let transferLogin = 'niko-demo';
+    let recoveryTarget = 'account';
+    let onConfirm;
+    let dialogTrigger;
+
+    const escapeHTML = (value) => String(value).replace(/[&<>"']/g, (symbol) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[symbol]));
+    const actions = (...buttons) => '<div class="actions">' + buttons.join('') + '</div>';
+    const button = (label, action, kind = '') =>
+      `<button type="button" class="${kind}" data-action="${action}">${label}</button>`;
+    const tag = (text, tone = '') => `<span class="tag ${tone}">${text}</span>`;
+    const options = (entries, selected) => entries.map(([value, name]) =>
+      `<option value="${escapeHTML(value)}"${value === selected ? ' selected' : ''}>${escapeHTML(name)}</option>`).join('');
+    const notice = (title, text, controls = '', tone = '') =>
+      `<section class="notice ${tone}"><h2>${title}</h2><p>${text}</p>${controls}</section>`;
+    const panel = (title, content) => `<section class="panel stack"><h2>${title}</h2>${content}</section>`;
+    const records = (rows) => '<ul class="records">' + rows.map(([name, detail, end]) =>
+      `<li class="record"><div><h3>${name}</h3>${detail ? `<p class="small muted">${detail}</p>` : ''}</div>${end || ''}</li>`).join('') + '</ul>';
+    const updated = 'Последняя проверка сегодня в 10:42.';
+    const demoUsers = new Set(['mira-demo', 'member-demo', 'niko-demo', 'new-owner-demo', 'viewer-demo']);
+    const effectiveRole = () => invitation.login === 'viewer-demo' ? 'viewer' : invitation.role;
+    const workProfiles = { automation: 'Разработка с CI и исполнителем', git: 'Работа с репозиторием' };
+    const roleNames = { member: 'Участник', viewer: 'Наблюдатель' };
+    const memberRights = {
+      member: 'Читает данные проекта, ведёт задачи и запускает разрешённых исполнителей в пределах системных прав.',
+      viewer: 'Читает задачи и материалы проекта.',
+    };
+
+    function show(nextScreen, nextState, focus = true) {
+      const initial = nextScreen === 'repos'
+        ? { atlas: 'normal', personal: 'empty', requested: 'waiting' }[installation]
+        : screens[nextScreen].initial;
+      screen = nextScreen;
+      state = nextState ?? initial;
+      if (screen !== 'account' || !['authorize', 'checking'].includes(state)) recoveryTarget = 'account';
+      render();
+      if (focus) $('screen-title').focus();
+    }
+
+    function move(nextState) {
+      show(screen, nextState);
+    }
+
+    function confirmAction(title, description, details, label, callback, danger = false, trigger = document.activeElement) {
+      $('dialog-title').textContent = title;
+      $('dialog-description').textContent = description;
+      $('dialog-details').replaceChildren(...details.map((text) => {
+        const item = document.createElement('li');
+        item.textContent = text;
+        return item;
+      }));
+      $('dialog-details').hidden = details.length === 0;
+      const submit = $('dialog-confirm');
+      submit.textContent = label;
+      submit.className = danger ? 'danger' : 'primary';
+      dialogTrigger = trigger;
+      dialog.returnValue = 'cancel';
+      onConfirm = callback;
+      dialog.showModal();
+    }
+
+    dialog.addEventListener('submit', (event) => {
+      if (event.submitter?.value !== 'confirm') return;
+      event.preventDefault();
+      const finish = onConfirm;
+      onConfirm = undefined;
+      dialog.close('confirm');
+      finish?.();
+    });
+
+    dialog.addEventListener('close', () => {
+      if (dialog.open) return;
+      onConfirm = undefined;
+      if (dialog.returnValue !== 'confirm' && dialogTrigger?.isConnected) dialogTrigger.focus();
+    });
+
+    function render() {
+      const current = screens[screen];
+      const isPrivateDenied = state === 'foreign';
+      const isInvitationView = screen === 'members' && ['recipient', 'transferRecipient', 'transferDeclined', 'ownerChanged'].includes(state);
+      const isAgent = screen === 'connection' && state === 'agent';
+      const title = isPrivateDenied || isInvitationView || isAgent ? current.states[state] : current.title;
+      $('location').textContent = isPrivateDenied || isInvitationView ? 'Хаб' : isAgent ? 'Поручение' : current.location;
+      $('screen-title').textContent = title;
+      $('intro').textContent = isPrivateDenied || isInvitationView || isAgent ? '' : current.intro;
+      $('intro').hidden = !$('intro').textContent;
+      $('navigation').innerHTML = Object.entries(screens).map(([key, info]) => {
+        const [icon, short] = navigationItems[key];
+        return `<button type="button" data-action="screen-${key}" aria-label="${info.label}"${key === screen ? ' aria-current="page"' : ''}>
+          <span class="nav-icon" aria-hidden="true">${icon}</span><span class="nav-long">${info.label}</span><span class="nav-short">${short}</span>
+        </button>`;
+      }).join('');
+      $('view-screen').innerHTML = options(Object.entries(screens).map(([key, info]) => [key, info.label]), screen);
+      $('view-state').innerHTML = options(Object.entries(current.states), state);
+      pageBody.innerHTML = renderers[screen]();
+      const previewControls = {
+        members: {
+          pending: ['Открыть как адресат', 'state-recipient'],
+          viewer: ['Вернуться к владельцу', 'state-accepted'],
+          member: ['Вернуться к владельцу', 'state-accepted'],
+          transfer: ['Открыть как получатель передачи', 'state-transferRecipient'],
+          invite: ['Подставить mira-demo', 'demo-invitee'],
+        },
+        repos: { waiting: ['Смоделировать разрешение организации', 'org-approve'] },
+      };
+      const previewControl = previewControls[screen]?.[state];
+      $('preview-actions').innerHTML = previewControl ? button(...previewControl) : '';
+    }
+
+    function renderAdmin() {
+      const checklist = panel('Проверки экземпляра', records([
+        ['Адрес Хаба', 'HTTPS и доверенный адрес возврата', tag('Проверено')],
+        ['Защищённое хранилище', 'Готово принять конфигурацию приложения', tag('Доступно')],
+        ['Связь с GitHub', 'Исходящие запросы и адрес webhook', tag(state === 'error' ? 'Проверка не прошла' : 'Проверено', state === 'error' ? 'error' : '')],
+      ]));
+      const variants = {
+        keyUpload: () => panel('Загрузка нового ключа', '<p>Прикрепите файл ключа, полученный в настройках GitHub App.</p>' +
+          '<p id="key-status" class="small muted" aria-live="polite">В макете доступен демонстрационный файл.</p>' +
+          actions(button('Выбрать демонстрационный файл', 'demo-key'),
+            '<button type="button" class="primary" data-action="state-keyChecking" id="key-verify" disabled>Проверить новый ключ</button>',
+            button('Отмена', 'state-ready'))),
+        keyChecking: () => notice('Проверяем новый ключ', 'Хаб сверяет приложение и проверяет подпись до переключения.',
+          actions(button('Посмотреть результат проверки', 'state-ready', 'primary'))),
+        keyError: () => notice('Новый ключ отклонён', 'Хаб не подтвердил подпись. Действующий ключ сохранён.',
+          actions(button('Загрузить другой файл', 'state-keyUpload', 'primary'), button('К настройке приложения', 'state-ready')), 'error'),
+        empty: () => notice('GitHub App ещё не настроено', 'После регистрации приложение сможет принимать подключения пользователей этого Хаба.',
+          actions(button('Создать приложение', 'state-register', 'primary'))),
+        register: () => notice('Регистрация на GitHub', 'В открывшемся GitHub подтвердите регистрацию приложения для этого Хаба.',
+          actions(button('Подтвердить на GitHub', 'state-checking', 'primary'), button('Отменить регистрацию', 'state-cancelled'))),
+        checking: () => notice('Проверяем регистрацию', 'Хаб проверяет конфигурацию приложения и её связь с текущим запросом.',
+          actions(button('Посмотреть результат проверки', 'state-ready', 'primary'))),
+        ready: () => panel('GitHub App настроено', records([
+          ['Haiplane Atlas', 'Подключено к этому экземпляру Хаба', tag('Готово')],
+          ['Ключ подписи', 'Последняя проверка сегодня в 10:42. Защищённое хранение.', tag('Активен')],
+        ]) + actions(button('Обновить ключ', 'rotate', 'primary'), button('Заменить приложение', 'replace-app'))),
+        cancelled: () => notice('Регистрация отменена', 'Настройка приложения не завершена.', actions(button('Начать регистрацию', 'state-register', 'primary')), 'warn'),
+        expired: () => notice('Время регистрации истекло', 'Начните регистрацию заново, чтобы создать новый запрос.', actions(button('Начать заново', 'state-register', 'primary')), 'warn'),
+        error: () => notice('Возврат с GitHub не подтверждён', 'Хаб не подтвердил связь с GitHub. Проверьте доступность GitHub и повторите проверку.',
+          actions(button('Повторить проверку', 'state-checking', 'primary')), 'error'),
+        recovery: () => notice('Приложение требует восстановления', 'Пользователи смогут продолжить после проверки конфигурации и перепривязки проектов. При утрате ключа хранилища обратитесь к оператору Хаба.',
+          actions(button('Начать повторную регистрацию', 'state-register', 'primary'), button('Импортировать конфигурацию', 'restore-app')), 'warn'),
+      };
+      return '<div class="grid">' + variants[state]() + checklist + '</div>';
+    }
+
+    function renderAccount() {
+      const returningToProject = recoveryTarget === 'connection';
+      const returnText = returningToProject
+        ? 'После подтверждения вернитесь к связи этого проекта с GitHub.'
+        : 'После подтверждения вернитесь к своему подключению в Хабе.';
+      const linked = () => panel('Ваш аккаунт GitHub',
+        '<div class="identity"><span class="avatar" aria-hidden="true">V</span><div><h3>violet-demo</h3><p class="small muted">Аккаунт подтверждён GitHub</p></div></div>' +
+        actions(button('Выбрать репозиторий', 'screen-repos', 'primary'), button('Отключить аккаунт', 'disconnect')));
+      const variants = {
+        empty: () => notice('GitHub ещё не подключён', 'Хаб откроет GitHub для подтверждения вашего аккаунта, затем покажет доступные установки.',
+          actions(button('Подключить GitHub', 'authorize-account', 'primary'))),
+        authorize: () => notice('Подтвердите аккаунт на GitHub', returnText,
+          actions(button('Разрешить доступ на GitHub', 'state-checking', 'primary'), button('Отменить', 'cancel-authorization'))),
+        checking: () => notice('Проверяем аккаунт', 'Хаб подтверждает GitHub-личность и проверяет текущую сессию. ' + returnText,
+          actions(button('Посмотреть результат проверки', 'finish-account', 'primary'))),
+        ready: linked,
+        reauth: () => notice('Нужно подключить аккаунт повторно', 'GitHub запросил новое подтверждение вашего аккаунта. ' + updated,
+          actions(button('Подтвердить на GitHub', 'authorize-account', 'primary')), 'warn'),
+        error: () => notice('Не удалось подтвердить аккаунт', 'Повторите вход с текущей учётной записью Хаба.',
+          actions(button('Повторить подключение', 'authorize-account', 'primary')), 'error'),
+        disconnected: () => notice('Аккаунт GitHub отключён', 'Связанные GitHub-операции собственных проектов приостановлены.',
+          actions(button('Подключить снова', 'authorize-account', 'primary'))),
+      };
+      return variants[state]();
+    }
+
+    function renderRepos() {
+      const pick = panel('Установка GitHub App', `<label for="installation">Аккаунт или организация
+        <select id="installation">${options(Object.entries(installations), installation)}</select></label>` +
+        (state === 'waiting' ? '' : actions(button('Установить на GitHub', 'install-app'))));
+      const list = panel('Доступные репозитории',
+        '<label for="repo-search">Поиск по названию<input type="search" id="repo-search" autocomplete="off"></label>' +
+        '<p id="repo-count" class="small muted" aria-live="polite"></p><div id="search-action"></div><ul id="repo-results" class="records"></ul>' +
+        (state === 'partial' ? notice('Часть списка загружена', 'Показаны уже проверенные репозитории. Остальные страницы ещё не получены.',
+          actions(button('Загрузить ещё', 'load-more', 'primary')), 'warn') : ''));
+      const variants = {
+        loading: () => notice('Загружаем репозитории', 'Проверяем доступ приложения и аккаунта.',
+          actions(button('Посмотреть результат загрузки', 'state-normal', 'primary'))),
+        normal: () => list,
+        empty: () => notice('Нет доступных репозиториев', 'GitHub вернул полный список без доступных репозиториев для этой установки.',
+          actions(button('Настроить доступ на GitHub', 'install-app', 'primary'))),
+        partial: () => list,
+        denied: () => notice('GitHub не разрешает импорт', 'Для импорта нужны права администратора выбранного репозитория и доступ приложения.',
+          actions(button('Вернуться к репозиториям', 'state-normal', 'primary')), 'warn'),
+        waiting: () => notice('Ожидает разрешения организации', `Администратор организации рассматривает запрос установки. Выбор сохранён. Последняя проверка ${orgChecked}.`,
+          actions(button('Проверить снова', 'org-check', 'primary')), 'warn'),
+        error: () => notice('Список репозиториев недоступен', 'GitHub не подтвердил ответ. Повторите получение списка.',
+          actions(button('Повторить загрузку', 'state-loading', 'primary')), 'error'),
+      };
+      return '<div class="grid">' + variants[state]() + pick + '</div>';
+    }
+
+    function renderRepoResults() {
+      const search = $('repo-search');
+      const available = state === 'partial' ? repositories.slice(0, 1) : repositories;
+      const query = search.value.trim().toLowerCase();
+      const matches = available.filter((repo) => repo.name.toLowerCase().includes(query));
+      $('repo-count').textContent = matches.length
+        ? `Показано ${matches.length} из ${available.length} загруженных репозиториев`
+        : 'Среди загруженных репозиториев совпадений нет.' +
+          (state === 'partial' ? ' Остальные страницы ещё не загружены.' : '');
+      $('search-action').innerHTML = query && !matches.length ? button('Очистить поиск', 'clear-search') : '';
+      $('repo-results').innerHTML = matches.map((repo) =>
+        `<li class="record"><div><h3>${repo.name}</h3><p class="small muted">${repo.description}</p></div>${
+          repo.allowed ? button('Выбрать ' + repo.name.split('/')[1], 'repo-' + repositories.indexOf(repo), 'primary')
+            : button('Проверить права', 'state-denied')}</li>`).join('');
+    }
+
+    function renderProject() {
+      const existing = importedProjects.get(repository.name) ?? project;
+      const readiness = (gitReady, allReady) => panel('Готовность к работе', records([
+        ['GitHub API', 'Права приложения и делегирующего пользователя подтверждены.', tag('Готово')],
+        ['Git', gitReady ? 'Рабочая копия доступна.' : 'Создание рабочей копии прервано.', tag(gitReady ? 'Готово' : 'Ошибка', gitReady ? '' : 'error')],
+        ['CI', allReady ? 'Проверки доступны.' : 'Требуется настроить проверки.', tag(allReady ? 'Готово' : 'Требует настройки', allReady ? '' : 'warn')],
+        ['Исполнитель', allReady ? 'Выбранный исполнитель доступен.' : 'Выбранный исполнитель пока недоступен.', tag(allReady ? 'Готово' : 'Не подключён', allReady ? '' : 'warn')],
+      ]));
+      const profile = () => panel('Сценарий работы',
+        `<label for="work-profile">Что нужно для работы
+          <select id="work-profile">${options(Object.entries(workProfiles), workProfile)}</select></label>`);
+      const form = () => panel('Параметры импорта',
+        `<div class="record"><div><h3>${repository.name}</h3><p class="small muted">Выбранный репозиторий</p></div>${button('Изменить выбор', 'screen-repos')}</div>` +
+        `<form id="project-form" class="stack"><div class="fields">
+          <label for="project-name">Имя проекта<input id="project-name" required maxlength="80" value="${escapeHTML(project.name)}"></label>
+          <label for="branch">Базовая ветка<select id="branch">${options(repository.branches.map((name) => [name, name]), project.branch)}</select></label>
+        </div><div class="actions"><button type="submit" class="primary">Создать проект</button></div></form>`);
+      const variants = {
+        form,
+        loading: () => notice('Готовим проект', 'Сверяем доступ и подготавливаем рабочую копию.',
+          actions(button('Посмотреть готовность проекта', 'finish-import', 'primary'))),
+        error: () => notice('Рабочая копия не готова', 'Git завершился с ошибкой. Повтор использует тот же запрос импорта.',
+          actions(button('Повторить подготовку', 'state-loading', 'primary')), 'error') + readiness(false, false),
+        conflict: () => notice('Параметры повторного импорта отличаются', 'Сверьте имя и базовую ветку исходного запроса или откройте свой существующий проект.',
+          actions(button('Сверить параметры', 'state-form', 'primary'), button('Открыть свой проект', 'open-existing')), 'warn'),
+        reused: () => notice('Проект уже существует',
+          `Используется ваш проект «${escapeHTML(existing.name)}», ${repository.name}, ветка ${escapeHTML(existing.branch)}.`,
+          actions(button('Открыть свой проект', 'open-existing', 'primary'))),
+        partial: () => {
+          const canWork = workProfile === 'git';
+          return notice('Проект создан', canWork ? 'Для работы с репозиторием GitHub API и Git готовы.' : 'Для выбранного сценария нужно подключить CI и исполнителя.',
+            actions(canWork ? button('Открыть проект', 'screen-connection', 'primary') : button('Проверить готовность снова', 'state-ready', 'primary'),
+              button('Открыть участников', 'screen-members')), canWork ? '' : 'warn') + profile() + readiness(true, false);
+        },
+        ready: () => notice('Проект готов для выбранного сценария', `«${escapeHTML(project.name)}», ${repository.name}, ветка ${escapeHTML(project.branch)}.`,
+          actions(button('Открыть проект', 'screen-connection', 'primary'), button('Пригласить участника', 'members-invite'))) + profile() + readiness(true, true),
+      };
+      return variants[state]();
+    }
+
+    function renderMembers() {
+      const owner = ['violet-demo', 'Единственный владелец проекта', tag('Владелец')];
+      const projectTitle = `«${escapeHTML(project.name)}»`;
+      const login = escapeHTML(invitation.login);
+      const role = roleNames[invitation.role];
+      const signedIn = `Вы вошли как <strong>${login}</strong>.`;
+      const transferForm = () => panel('Кому передать владение', `<form id="transfer-form" class="stack">
+        <label for="new-owner">Имя учётной записи Хаба<input id="new-owner" required maxlength="80" autocomplete="off"></label>
+        <p class="small muted">Единственный владелец сохраняет права до принятия передачи новым владельцем.</p>
+        <div class="actions"><button type="submit" class="primary">Проверить передачу</button>${button('Отмена', 'state-empty')}</div>
+      </form>`);
+      const inviteForm = () => panel('Кого пригласить',
+        `<form id="invite-form" class="stack"><div class="fields">
+          <label for="invitee">Имя учётной записи Хаба<input id="invitee" required maxlength="80" autocomplete="off"></label>
+          <label for="role">Роль<select id="role">${options(Object.entries(roleNames), 'member')}</select></label>
+        </div><p class="muted small">Укажите точное имя существующей учётной записи. Приглашение действует 7 суток.</p>
+        <div class="actions"><button type="submit" class="primary">Продолжить</button>${button('Отмена', 'state-empty')}</div></form>`);
+      const memberList = (...people) => panel('Состав проекта', records([owner, ...people]) +
+        actions(button('Пригласить', 'state-invite', 'primary'), button('Передать владение', 'transfer-owner')));
+      const variants = {
+        empty: () => memberList(),
+        invite: inviteForm,
+        inviteError: () => notice('Не удалось отправить приглашение', 'Проверьте точное имя учётной записи и право приглашать в этот проект.',
+          actions(button('Вернуться к приглашению', 'state-invite', 'primary')), 'error'),
+        pending: () => memberList([login,
+          `Роль проекта: ${role}. ${invitation.checked ? `При принятии: ${roleNames[effectiveRole()]}.` : 'Эффективные права уточняются.'} Срок — 7 суток.`,
+          tag('Ждёт ответа', 'warn')]) +
+          panel('Приглашение', actions(button('Проверить статус', 'check-invitation', 'primary'), button('Отозвать приглашение', 'revoke-invitation'))),
+        accepted: () => memberList([login,
+          effectiveRole() === invitation.role ? memberRights[effectiveRole()] : `Роль проекта: ${role}. ${memberRights[effectiveRole()]}`,
+          tag(roleNames[effectiveRole()])]) +
+          panel('Доступ участника', actions(button('Отозвать доступ', 'revoke-access'))),
+        expired: () => memberList([login, role + ' · доступ не предоставлен', tag('Срок истёк', 'warn')]) +
+          panel('Приглашение', actions(button('Пригласить снова', 'state-invite', 'primary'))),
+        revokedInvite: () => memberList([login, 'Приглашение закрыто до принятия', tag('Приглашение отозвано', 'neutral')]),
+        revoked: () => memberList([login, 'Доступ к проекту закрыт', tag('Отозвано', 'neutral')]),
+        recipient: () => panel('Вас пригласили в личный проект', `<p>${signedIn}</p>` + records([
+          [`«${escapeHTML(project.name)}»`, 'От владельца violet-demo', tag('Действует 7 суток')],
+          ['Эффективные права', memberRights[effectiveRole()], tag(roleNames[effectiveRole()])],
+        ]) + actions(button('Принять приглашение', 'accept-invitation', 'primary'))),
+        foreign: () => notice('Проверьте учётную запись', 'Откройте действующее приглашение в своей учётной записи Хаба.',
+          actions(button('К моим подключениям', 'screen-account', 'primary')), 'warn'),
+        viewer: () => panel('Ваш доступ', `<p>${signedIn}</p>` + records([
+          [projectTitle, 'Доступны задачи и материалы проекта.', tag('Наблюдатель')],
+        ])),
+        member: () => panel('Ваш доступ', `<p>${signedIn}</p>` + records([
+          [projectTitle, memberRights.member, tag('Участник')],
+        ])),
+        transferForm,
+        transfer: () => panel('Передача ожидает принятия', records([
+          [escapeHTML(transferLogin), 'Адресат должен подтвердить своё право делегирования репозитория.', tag('Ждёт принятия', 'warn')],
+        ]) + '<p>После принятия прежний владелец теряет доступ. Непринятые приглашения отзываются. Остальные участники сохраняют доступ.</p>' +
+        actions(button('Отменить передачу', 'state-empty'))),
+        transferRecipient: () => panel('Запрос на передачу владения', records([
+          [projectTitle, 'Передаёт владелец violet-demo', tag('Личный проект')],
+          [escapeHTML(transferLogin), 'Проверка права делегирования репозитория подтверждена.', tag('Будущий владелец')],
+        ]) + actions(button('Принять владение', 'accept-transfer', 'primary'), button('Отклонить', 'state-transferDeclined'))),
+        transferDeclined: () => notice('Запрос закрыт', 'Проект остаётся у прежнего владельца.',
+          actions(button('К моим подключениям', 'screen-account', 'primary'))),
+        ownerChanged: () => notice('Доступ подтверждён', 'Вы стали владельцем проекта. Для подключения используется ваша проверенная связь GitHub.',
+          actions(button('К моим подключениям', 'screen-account', 'primary'))),
+      };
+      return variants[state]();
+    }
+
+    function renderConnection() {
+      const repo = () => panel('Связь репозитория', records([
+        [repository.name, 'Делегирующий аккаунт violet-demo', tag(screens.connection.states[state], state === 'active' ? '' : 'warn')],
+      ]));
+      const variants = {
+        active: () => repo() + notice('Подключение проверено', updated,
+          actions(button('Проверить снова', 'state-active', 'primary'), button('Отключить аккаунт', 'disconnect'))),
+        limited: () => repo() + notice('Не подтверждено право на операцию GitHub', 'GitHub ограничил операции с репозиторием. Возможность читать проект определяется вашими правами в Хабе. ' + updated,
+          actions(button('Восстановить связь', 'state-recovery', 'primary')), 'warn'),
+        stale: () => repo() + notice('Связь требует проверки', 'Хаб не получил свежего ответа GitHub. ' + updated,
+          actions(button('Проверить снова', 'state-active', 'primary')), 'warn'),
+        paused: () => repo() + notice('Операции GitHub приостановлены', 'Доступ к репозиторию можно восстановить с помощью проверенной связи.',
+          actions(button('Начать восстановление', 'state-recovery', 'primary')), 'warn'),
+        recovery: () => notice('Восстановите доступ к репозиторию', 'Подтвердите аккаунт и снова предоставьте приложению доступ к этому репозиторию.',
+          actions(button('Переподключить GitHub', 'authorize-recovery', 'primary'))),
+        foreign: () => notice('Проверьте доступ', 'Откройте проект, доступный вашей учётной записи.',
+          actions(button('К моим подключениям', 'screen-account', 'primary')), 'warn'),
+        agent: () => panel('Доступ по поручению', records([
+          ['Текущая задача', 'Доступ к материалам и разрешённым действиям по выданному поручению.', tag('Только эта задача')],
+        ]) + '<p class="muted">Управление связью, составом проекта и решения владельца доступны людям с соответствующими правами.</p>'),
+      };
+      return variants[state]();
+    }
+
+    const renderers = {
+      admin: renderAdmin, account: renderAccount,
+      repos: renderRepos, project: renderProject, members: renderMembers, connection: renderConnection,
+    };
+
+    function syncRepoResults() {
+      if ($('repo-search')) renderRepoResults();
+    }
+
+    function requestDisconnect() {
+      const affected = Array.from(importedProjects, ([repo, entry]) => `«${entry.name}» · ${repo}`);
+      if (screen === 'connection' && !importedProjects.has(repository.name)) {
+        affected.push(`«${project.name}» · ${repository.name}`);
+      }
+      confirmAction('Отключить аккаунт GitHub?',
+        'Операции GitHub будут приостановлены для ваших проектов, использующих эту связь.',
+        [...(affected.length ? affected : ['У этой связи пока нет ваших проектов.']),
+          'Для восстановления подключите аккаунт и подтвердите доступ к репозиторию.'],
+        'Отключить аккаунт',
+        () => screen === 'connection' ? move('paused') : move('disconnected'), true);
+    }
+
+    const commands = {
+      'authorize-account': () => { recoveryTarget = 'account'; move('authorize'); },
+      'authorize-recovery': () => { recoveryTarget = 'connection'; show('account', 'authorize'); },
+      'finish-account': () => show(recoveryTarget, recoveryTarget === 'account' ? 'ready' : 'active'),
+      'cancel-authorization': () => show(recoveryTarget, recoveryTarget === 'account' ? 'empty' : 'recovery'),
+      'finish-import': () => {
+        if (!importedProjects.has(repository.name)) importedProjects.set(repository.name, project);
+        move('partial');
+      },
+      'open-existing': () => {
+        project = importedProjects.get(repository.name) ?? project;
+        show('connection', 'active');
+      },
+      'install-app': () => confirmAction('Установить приложение GitHub?',
+        'На GitHub выберите аккаунт или организацию и укажите разрешённые репозитории.',
+        ['Для организации запрос может потребовать согласования её администратором.'],
+        'Продолжить на GitHub', () => {
+          installation = 'requested';
+          orgApproved = false;
+          move('waiting');
+        }),
+      'org-approve': () => {
+        orgApproved = true;
+        $('preview-actions').textContent = 'Разрешение получено на GitHub. Проверьте состояние в карточке.';
+      },
+      'org-check': () => {
+        orgChecked = 'сейчас';
+        if (orgApproved) {
+          installation = 'atlas';
+          move('normal');
+        } else move('waiting');
+      },
+      'clear-search': () => {
+        $('repo-search').value = '';
+        $('repo-search').focus();
+      },
+      'load-more': () => {
+        const query = $('repo-search').value;
+        move('normal');
+        $('repo-search').value = query;
+      },
+      'replace-app': () => confirmAction('Заменить GitHub App?',
+        'Пользователям затрагиваемых подключений потребуется заново подтвердить доступ.',
+        ['Затронуто подключений в примере: 1. GitHub-операции будут приостановлены до перепривязки.', 'Для замены потребуется повторное подтверждение входа.'],
+        'Перейти к подтверждению', () => move('recovery'), true),
+      rotate: () => confirmAction('Обновить ключ подписи?',
+        'После повторного входа загрузите файл нового ключа через защищённую форму Хаба.',
+        ['Сначала Хаб проверит идентификатор приложения и подпись.', 'Прежний ключ отзывают на GitHub после подтверждения нового.'],
+        'Перейти к загрузке', () => move('keyUpload')),
+      'demo-key': () => {
+        $('key-status').textContent = 'Выбран демонстрационный файл приложения. Реальные файлы не читаются.';
+        $('key-verify').disabled = false;
+      },
+      'restore-app': () => confirmAction('Восстановить конфигурацию приложения?',
+        'Хаб проверит конфигурацию через браузерный мастер. Для восстановления связей потребуется перепривязка.',
+        [], 'Продолжить настройку', () => move('checking')),
+      disconnect: requestDisconnect,
+      'revoke-invitation': () => confirmAction('Отозвать приглашение?', 'Приглашение перестанет действовать.',
+        [`Адресат: ${invitation.login}`, `Роль: ${roleNames[invitation.role]}`],
+        'Отозвать приглашение', () => move('revokedInvite'), true),
+      'revoke-access': () => confirmAction('Отозвать доступ к проекту?', 'Участник потеряет возможность читать проект и действовать от его имени.',
+        [`Учётная запись: ${invitation.login}`, `Прежняя эффективная роль: ${roleNames[effectiveRole()]}`, 'Проектные ключи, сессии и ожидающие заказы участника аннулируются.'],
+        'Отозвать доступ', () => move('revoked'), true),
+      'demo-invitee': () => {
+        $('invitee').value = 'mira-demo';
+        $('invitee').focus();
+      },
+      'check-invitation': () => {
+        invitation.checked = true;
+        move(invitation.accepted ? 'accepted' : 'pending');
+      },
+      'accept-invitation': () => {
+        invitation.accepted = true;
+        move(effectiveRole() === 'viewer' ? 'viewer' : 'member');
+      },
+      'accept-transfer': () => confirmAction('Принять владение проектом?',
+        'Связь проекта будет закреплена за вашим проверенным аккаунтом GitHub.',
+        ['Прежний владелец потеряет доступ. Непринятые приглашения отзываются. Остальные участники сохраняют доступ.'],
+        'Принять владение', () => move('ownerChanged')),
+      'transfer-owner': () => move('transferForm'),
+      'members-invite': () => show('members', 'invite'),
+    };
+
+    document.addEventListener('click', (event) => {
+      const control = event.target.closest('button[data-action]');
+      if (!control) return;
+      control.focus({ preventScroll: true });
+      const action = control.dataset.action;
+      if (action.startsWith('screen-')) show(action.slice(7));
+      else if (action.startsWith('state-')) move(action.slice(6));
+      else if (action.startsWith('repo-')) {
+        repository = repositories[Number(action.slice(5))];
+        project = importedProjects.get(repository.name) ?? {
+          name: Number(action.slice(5)) === 0 ? 'Расчёт чеков' : 'Заметки команды',
+          branch: repository.branches[0],
+        };
+        show('project');
+      } else commands[action]();
+      syncRepoResults();
+    });
+
+    document.addEventListener('change', (event) => {
+      const field = event.target;
+      if (field.id === 'view-screen') show(field.value, undefined, false);
+      else if (field.id === 'view-state') {
+        if (screen === 'account') recoveryTarget = 'account';
+        if (screen === 'repos') {
+          if (field.value === 'waiting') installation = 'requested';
+          else if (field.value === 'empty') installation = 'personal';
+          else installation = 'atlas';
+        }
+        show(screen, field.value, false);
+      } else if (field.id === 'installation') {
+        installation = field.value;
+        orgApproved = false;
+        show('repos', { atlas: 'normal', personal: 'empty', requested: 'waiting' }[installation], false);
+        $('installation').focus();
+      } else if (field.id === 'work-profile') {
+        workProfile = field.value;
+        show('project', state, false);
+        $('work-profile').focus();
+      } else return;
+      syncRepoResults();
+    });
+
+    document.addEventListener('input', (event) => {
+      if (event.target.id === 'repo-search') renderRepoResults();
+    });
+
+    function readName(id) {
+      const field = $(id);
+      const value = field.value.trim();
+      field.setCustomValidity(value ? '' : 'Введите имя.');
+      if (!value) {
+        field.reportValidity();
+        field.addEventListener('input', () => field.setCustomValidity(''), { once: true });
+      }
+      return value;
+    }
+
+    document.addEventListener('submit', (event) => {
+      const form = event.target;
+      if (!['project-form', 'invite-form', 'transfer-form'].includes(form.id)) return;
+      event.preventDefault();
+      if (form.id === 'project-form') {
+        const name = readName('project-name');
+        if (!name) return;
+        const requested = { name, branch: $('branch').value };
+        const existing = importedProjects.get(repository.name);
+        project = existing ?? requested;
+        if (!existing) move('loading');
+        else if (existing.name === requested.name && existing.branch === requested.branch) move('reused');
+        else move('conflict');
+      } else if (form.id === 'invite-form') {
+        const login = readName('invitee');
+        if (!login) return;
+        const role = $('role').value;
+        confirmAction('Отправить приглашение?', 'Доступ появится после принятия приглашения этим адресатом.',
+          [`Адресат: ${login}`, `Роль проекта: ${roleNames[role]}`,
+            'Права при принятии будут показаны после проверки системной роли адресата. Срок действия: 7 суток.'],
+          'Отправить приглашение', () => {
+            if (!demoUsers.has(login)) {
+              move('inviteError');
+              return;
+            }
+            invitation = { login, role, accepted: false, checked: false };
+            move('pending');
+          }, false, event.submitter ?? document.activeElement);
+      } else {
+        const login = readName('new-owner');
+        if (!login) return;
+        confirmAction('Предложить передачу владения?', 'Владение изменится после принятия адресатом и проверки его права делегировать репозиторий.',
+          [`Будущий владелец: ${login}`, 'Прежний владелец потеряет доступ. Непринятые приглашения отзываются. Остальные участники сохраняют доступ.'],
+          'Предложить передачу', () => {
+            transferLogin = login;
+            move('transfer');
+          }, false, event.submitter ?? document.activeElement);
+      }
+    });
+
+    show('account', 'empty', false);
+  </script>
+</body>
+</html>
