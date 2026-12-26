@@ -228,7 +228,10 @@ def _assess(
                 return "unknown_outcome"
     if facts["cleanup"]["clear"] != 1:
         return "unknown_cleanup"
-    if any(f["clear"] != 1 for f in facts.values()):
+    # Queue and inventory describe host availability, not the outcome of
+    # this request. A new selection still checks all four sources afresh.
+    required_idle = ("lease",) if closing else ("lease", "queue", "inventory")
+    if any(facts[kind]["clear"] != 1 for kind in required_idle):
         return "busy"
     return "clear"
 

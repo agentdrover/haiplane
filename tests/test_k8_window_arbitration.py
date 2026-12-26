@@ -184,12 +184,66 @@ async def test_restart_timeout_and_duplicate_preserve_ownership(stand):
         await s.facts(number=a.number, **facts)
         assert (await s.close(s.db, s.b, receipt)).state == "owner_required"
         assert await race(s) == []
-    await s.facts(number=a.number)
+    await s.facts(number=a.number, queue={"clear": 0})
     assert (await s.close(s.db, s.b, receipt)).state == "finished"
+    async with s.fresh() as restarted:
+        assert await s.shadow().decide(restarted, s.b) == windows.Prediction(
+            b.number, "queued", "busy"
+        )
+    await s.facts()
     assert await race(s) == [SimulatedReceipt(b.number)]
     assert await race(s) == []
     assert len([r for r in await s.audit() if r["state"] == "selected"]) == 2
     assert (await s.shadow().submit(s.db, s.a, BODY)).state == "finished"
+
+
+@pytest.mark.parametrize("queue_clear", [0, 1])
+async def test_finished_epoch_does_not_imply_idle_inventory(stand, queue_clear):
+    s = stand
+    a, b = await s.pair()
+    await s.facts()
+    receipt = await s.issue(s.db, s.a)
+    s.now += 1
+    await s.facts(number=a.number, queue={"clear": queue_clear}, inventory={"clear": 0})
+    assert await s.close(s.db, s.b, receipt) == windows.Prediction(
+        a.number, "finished", "confirmed"
+    )
+    assert await race(s) == []
+    assert await s.shadow().read(s.db, s.b, b.number) == windows.Prediction(
+        b.number, "queued", "busy"
+    )
+    with pytest.raises(ValueError, match="stale_epoch"):
+        await s.close(s.db, s.a, receipt)
+    await s.facts()
+    assert await race(s) == [SimulatedReceipt(b.number)]
+    assert [r["number"] for r in await s.audit() if r["state"] == "finished"] == [
+        a.number
+    ]
+
+
+@pytest.mark.parametrize(
+    ("invalid", "reason"),
+    [
+        ({"inventory": {"complete": 0}}, "unknown_inventory"),
+        ({"queue": {"source_id": -1}}, "unknown_source"),
+        ({"ages": (30_001, 0, 0, 0)}, "unknown_age"),
+        ({"lease": {"clear": 0}}, "busy"),
+        ({"cleanup": {"clear": 0}}, "unknown_cleanup"),
+    ],
+)
+async def test_busy_host_still_needs_valid_closure_evidence(stand, invalid, reason):
+    s = stand
+    a, _ = await s.pair()
+    await s.facts()
+    receipt = await s.issue(s.db, s.a)
+    s.now += 1
+    facts = {"queue": {"clear": 0}, "inventory": {"clear": 0}, **invalid}
+    await s.facts(number=a.number, **facts)
+    assert await s.close(s.db, s.a, receipt) == windows.Prediction(
+        a.number, "owner_required", reason
+    )
+    await s.facts()
+    assert await race(s) == []
 
 
 async def test_shadow_audits_without_operational_side_effects(stand, monkeypatch):
