@@ -32,6 +32,9 @@ DISPATCH_LOGS_DIR = HOME / ".local" / "state" / "haiplane-dev-dispatch" / "logs"
 DISPATCH_BIN = env_get("DISPATCH_BIN", str(HOME / ".local" / "bin" / "hp-dev-dispatch"))
 
 
+NOTESFORLLM_URL = env_get("NOTESFORLLM_URL", os.getenv("NOTESFORLLM_URL", ""))
+NOTESFORLLM_TOKEN = env_get("NOTESFORLLM_TOKEN", os.getenv("NOTESFORLLM_TOKEN", ""))
+
 GH_BIN = os.environ.get("GH_BIN", "gh")
 
 # #1591: каталоги сервера, внутри которых хаб вправе сверять хэш файла из

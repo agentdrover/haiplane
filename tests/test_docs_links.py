@@ -101,6 +101,8 @@ def test_implementer_allowlist_stays_pinned():
         ("GET", "/api/tasks/{task_id}/readiness"),
         ("GET", "/api/tasks/{task_id}/review-brief"),
         ("GET", "/api/tasks/{task_id}/acceptance_criteria"),
+        ("GET", "/api/tasks/{task_id}/handoff"),
+        ("POST", "/api/tasks/{task_id}/handoff"),
         ("GET", "/api/tasks/{task_id}/updates"),
         ("POST", "/api/tasks/{task_id}/updates"),
         ("POST", "/api/tasks/{task_id}/question"),

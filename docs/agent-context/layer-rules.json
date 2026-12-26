@@ -35,6 +35,8 @@
         "hub.cli_executor_host",
         "hub.cli_executor_quota_probe",
         "hub.cli_agent_outbox",
+        "hub.cli_handoff",
+        "hub.mcp_handoff",
         "hub.roadmap_cli",
         "hub.mcp_server",
         "hub.mcp_catalog",

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
@@ -888,6 +889,20 @@ def base_fetch_wait_hours_of(policy: dict) -> int:
     value = policy.get(BASE_FETCH_WAIT_HOURS_KEY) if isinstance(policy, dict) else None
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         return int(config.BASE_FETCH_WAIT_HOURS)
+    return value
+
+
+def notesforllm_space_of(policy: dict, slug: str = "") -> str:
+    """Only an absent key may inherit the task project's space."""
+    if "notesforllm_space" not in policy and not slug:
+        return ""
+    value = policy.get(
+        "notesforllm_space", "task_ai_hub" if slug == "default" else slug
+    )
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value
+    ):
+        raise ValueError("invalid notesforllm_space")
     return value
 
 

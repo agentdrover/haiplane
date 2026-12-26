@@ -449,6 +449,7 @@ GATE_POLICY_KEYS: tuple[str, ...] = (
     "local_review_fallback",
     "delivery_fresh_base_rerun",  # #1956, читатель project_policy.*_of
     "base_fetch_wait_hours",  # #1992, читатель project_policy.*_of
+    "notesforllm_space",
     "critic_host",  # #1953: хост критика облачной сдачи; project_policy.critic_host_of
     # #1572: владелец объявляет «мерж = доставка» (нет релиз-PR и отдельного
     # выката): срок исхода от даты мержа. Не гейт. Читатель: merge_is_delivery_of.
@@ -3667,6 +3668,7 @@ def validated_gate_policy(v: dict[str, Any]) -> dict[str, Any]:
     _policy.validate_delivery_policy(v)
     from hub.services.project_policy import validate_critic_host
 
+    _policy.notesforllm_space_of(v)
     validate_critic_host(v)
     _validate_slot_dead_minutes(v)
     _validate_executor_launch(v)
