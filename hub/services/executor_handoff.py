@@ -7,7 +7,7 @@ from typing import Any
 
 import aiosqlite
 
-from hub import config
+from hub import config, repository as repo
 from hub.integrations import notesforllm
 from hub.services import project_policy, task_handoff
 
@@ -57,11 +57,26 @@ def render(state: str, step: str) -> str:
     return prefix + template.format(left, right)
 
 
-async def _target(db: aiosqlite.Connection, task_id: int) -> task_handoff.Target:
+async def _target(
+    db: aiosqlite.Connection, task_id: int, project: Any
+) -> task_handoff.Target:
     # Предки и политика должны принадлежать одному снимку. Закрываем его до HTTP.
     await db.execute("BEGIN")
     try:
-        return await task_handoff.target_for_task(db, task_id)
+        target = await task_handoff.target_for_task(db, task_id)
+        # Пространство может пережить смену репозитория. Сверяем получателя
+        # с заказом в том же снимке, иначе данные уйдут в старый репозиторий.
+        current = await repo.get_project(db, target.project_id)
+        if (
+            current is None
+            or target.project_id != project["id"]
+            or current["repo"] != project["repo"]
+            or current["forge"] != project["forge"]
+        ):
+            raise notesforllm.HandoffError(
+                409, "handoff_target_changed", "получатель изменился"
+            )
+        return target
     finally:
         await db.rollback()
 
@@ -76,11 +91,12 @@ async def prepare(
         block = _DISABLED
     elif not db.in_transaction:
         try:
-            target = await _target(db, task_id)
+            target = await _target(db, task_id, project)
             policy = project_policy.stored_policy_or_none(project)
-            if policy is not None and target == task_handoff.Target(
-                project["id"],
-                project_policy.notesforllm_space_of(policy, project["slug"]),
+            if (
+                policy is not None
+                and target.space
+                == project_policy.notesforllm_space_of(policy, project["slug"])
             ):
                 note = await notesforllm.exchange(target.space, task_id)
                 block = render(note.current_state, note.first_next_step)
@@ -95,7 +111,7 @@ async def prepare(
     async def current() -> str:
         if target is not None:
             try:
-                if db.in_transaction or await _target(db, task_id) != target:
+                if db.in_transaction or await _target(db, task_id, project) != target:
                     return _UNAVAILABLE
             except (aiosqlite.Error, notesforllm.HandoffError):
                 return _UNAVAILABLE

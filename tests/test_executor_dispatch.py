@@ -34,10 +34,7 @@ from hub.services.executor_dispatch import (
     poll_executor_runs,
 )
 from hub.services.orchestration import practice_metrics
-from tests.executor_handoff_cases import (  # noqa: F401 - nodeid двух AC #1506
-    test_executor_order_includes_last_handoff,
-    test_executor_order_without_handoff_says_so,
-)
+from tests import executor_handoff_cases
 
 #: Не похоже на настоящий ключ нарочно: secret_scan читает дерево.
 _FAKE_KEY = "not-a-real-cursor-key-1410"
@@ -3905,3 +3902,12 @@ async def test_executor_run_records_the_sent_variant(db, monkeypatch):
     project, task_id = await _launch_project(db, slug="exec-var-adopt")
     assert (await el.launch_executor(db, project, issuer_principal_id=human)).launched
     assert await _last_model(db, task_id) == variant
+
+
+# Согласованные test_ref должны разрешаться и без импорта модуля анализатором Hub.
+async def test_executor_order_includes_last_handoff(db, monkeypatch):
+    await executor_handoff_cases.check_order_includes_last_handoff(db, monkeypatch)
+
+
+async def test_executor_order_without_handoff_says_so(db, monkeypatch):
+    await executor_handoff_cases.check_order_without_handoff_says_so(db, monkeypatch)

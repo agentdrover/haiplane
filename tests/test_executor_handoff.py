@@ -92,7 +92,18 @@ async def test_all_cloud_orders_keep_instructions_first(
 
 @pytest.mark.parametrize(
     "failure",
-    ["timeout", "denied", "bad", "space", "task", "token", "changed", "moved"],
+    [
+        "timeout",
+        "denied",
+        "bad",
+        "space",
+        "task",
+        "token",
+        "changed",
+        "moved",
+        "repo",
+        "forge",
+    ],
 )
 async def test_untrusted_or_unavailable_note_is_discarded(
     db, monkeypatch, failure, caplog
@@ -118,6 +129,9 @@ async def test_untrusted_or_unavailable_note_is_discarded(
             await repo.update_project(
                 db, project["id"], gate_policy='{"notesforllm_space":"changed"}'
             )
+        if failure in ("repo", "forge"):
+            project = await repo.get_project_by_slug(db, "exec-door-launch")
+            await repo.update_project(db, project["id"], **{failure: "other"})
         if failure == "moved":
             pid = await repo.create_project(db, slug="other", name="other")
             await repo.update_task(db, task, project_id=pid)
@@ -142,7 +156,10 @@ async def test_wrong_order_project_never_reads_notes(db, monkeypatch):
 
 
 @pytest.mark.parametrize("status", [400, 429])
-async def test_no_replay_to_another_project_after_refusal(db, monkeypatch, status):
+@pytest.mark.parametrize("move_repo", [True, False])
+async def test_no_replay_to_another_project_after_refusal(
+    db, monkeypatch, status, move_repo
+):
     task, launch = await d._door_launch(db, await d._human(db))
     monkeypatch.setattr(config, "EXECUTOR_MODEL_PARAMS", d._VARIANT_RAW)
     notes(
@@ -154,8 +171,12 @@ async def test_no_replay_to_another_project_after_refusal(db, monkeypatch, statu
     async def send(**kw):
         calls.append(kw["prompt_text"])
         if len(calls) == 1:
-            pid = await repo.create_project(db, slug="moved", name="moved")
-            await repo.update_task(db, task, project_id=pid)
+            if move_repo:
+                project = await repo.get_project_by_slug(db, "exec-door-launch")
+                await repo.update_project(db, project["id"], repo="other/repo")
+            else:
+                pid = await repo.create_project(db, slug="moved", name="moved")
+                await repo.update_task(db, task, project_id=pid)
             await db.commit()
             return None, cursor_cloud.Refusal(status=status)
         return d._CREATED, None

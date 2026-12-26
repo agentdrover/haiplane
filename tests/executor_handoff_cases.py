@@ -40,7 +40,7 @@ def notes(monkeypatch, handle):
     )
 
 
-async def test_executor_order_includes_last_handoff(db, monkeypatch):
+async def check_order_includes_last_handoff(db, monkeypatch):
     from tests import test_executor_dispatch as d
 
     calls = []
@@ -71,7 +71,7 @@ async def test_executor_order_includes_last_handoff(db, monkeypatch):
     ]
 
 
-async def test_executor_order_without_handoff_says_so(db, monkeypatch):
+async def check_order_without_handoff_says_so(db, monkeypatch):
     from tests import test_executor_dispatch as d
 
     calls = []
