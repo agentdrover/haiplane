@@ -3591,6 +3591,11 @@ async def api_pair_start_task(
         implementer_principal_id=(identity.principal_id if identity.is_agent else None),
         caller_is_agent=identity.is_agent,
         session_token=_implementer_token(request, identity),
+        handoff_env_actor=(
+            identity.username
+            if identity.is_agent and identity.auth_source == "env"
+            else None
+        ),
         after=lambda: _record_slot_capture(request, identity, task_id),
     )
     return view
@@ -3613,6 +3618,11 @@ async def api_claim_task(
         implementer_principal_id=(identity.principal_id if identity.is_agent else None),
         caller_is_agent=identity.is_agent,
         session_token=_implementer_token(request, identity),
+        handoff_env_actor=(
+            identity.username
+            if identity.is_agent and identity.auth_source == "env"
+            else None
+        ),
     )
     await _record_slot_capture(request, identity, task_id)
     return view

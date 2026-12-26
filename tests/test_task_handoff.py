@@ -412,11 +412,20 @@ async def test_env_claim_precedes_assignment(h, monkeypatch):
     monkeypatch.setitem(
         config.HUB_TOKENS, "peer", config.TokenIdentity("peer", "agent")
     )
-    await h.db.execute(
-        "UPDATE tasks SET status='running', claim_session_id='manual', "
-        "claimed_by='peer', assigned_agent='other' WHERE id=?",
-        (h.tid,),
+    peer = {"Authorization": "Bearer peer"}
+    claim = await h.client.post(
+        f"/api/tasks/{h.tid}/claim",
+        headers=peer,
+        json={"agent": "peer", "session_id": "manual"},
     )
+    assert claim.status_code == 200
+    started = await h.client.post(
+        f"/api/tasks/{h.tid}/pair-start",
+        headers=peer,
+        json={"plan": "write", "session_id": "manual", "git_mode": "remote"},
+    )
+    assert started.status_code == 200
+    await h.db.execute("UPDATE tasks SET assigned_agent='other' WHERE id=?", (h.tid,))
     await h.db.commit()
     denied = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
     assert denied.status_code == 403 and not h.notes.calls
@@ -463,7 +472,7 @@ async def test_scheduled_handoff_space_inherits_project(client, db, slug, inheri
 async def test_assignment_alone_is_not_a_direct_start(h, status, session, claimed_at):
     await h.db.execute(
         "UPDATE tasks SET status=?, assigned_agent='other', claim_session_id=?, "
-        "claimed_at=?, claimed_by=NULL WHERE id=?",
+        "claimed_at=?, claimed_by=NULL, handoff_env_actor='other' WHERE id=?",
         (status, session, claimed_at, h.tid),
     )
     await h.db.commit()
@@ -544,7 +553,74 @@ async def test_unreadable_policy_does_not_advertise_handoff_space(h, bad):
     )
     assert row["value"] is None
     assert row["source"] == "invalid"
+    from hub.services import agent_bootstrap
+
+    brief = await effective_policy.policy_brief(h.db, project)
+    for formatter in (
+        effective_policy.format_policy_brief,
+        agent_bootstrap.safe_policy_brief,
+    ):
+        assert "notesforllm_space = - [invalid]" in formatter(brief)[0]
     assert row["default"] == "task_ai_hub"
     response = await h.client.get(h.path, headers=h.agent_auth)
     assert response.status_code == 503
     assert not h.notes.calls
+
+
+@pytest.mark.parametrize("route", ["claim", "pair-start"])
+async def test_env_cannot_give_write_access_by_naming_another_agent(
+    h, monkeypatch, route
+):
+    monkeypatch.setitem(
+        config.HUB_TOKENS, "peer", config.TokenIdentity("peer", "agent")
+    )
+    args = (
+        {"agent": "peer"}
+        if route == "claim"
+        else {"assigned_agent": "peer", "plan": "handoff", "git_mode": "remote"}
+    )
+    result = await h.client.post(
+        f"/api/tasks/{h.tid}/{route}",
+        headers=h.agent_auth,
+        json={**args, "session_id": "env-test"},
+    )
+    assert result.status_code == 200
+    denied = await h.client.post(
+        h.path, headers={"Authorization": "Bearer peer"}, json=NOTE
+    )
+    assert denied.status_code == 403
+    assert not h.notes.calls and not await events(h)
+
+
+async def test_legacy_env_claim_needs_fresh_attribution(h):
+    await h.db.execute(
+        "UPDATE tasks SET status='claimed', claim_session_id='old', claimed_by='other', "
+        "assigned_agent='other', handoff_env_actor=NULL WHERE id=?",
+        (h.tid,),
+    )
+    await h.db.commit()
+    response = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    assert response.status_code == 403
+    assert not h.notes.calls
+
+
+async def test_new_claim_replaces_env_attribution(h, monkeypatch):
+    monkeypatch.setitem(
+        config.HUB_TOKENS, "peer", config.TokenIdentity("peer", "agent")
+    )
+    await h.db.execute(
+        "UPDATE tasks SET handoff_env_actor='other' WHERE id=?", (h.tid,)
+    )
+    await h.db.commit()
+    peer = {"Authorization": "Bearer peer"}
+    claimed = await h.client.post(
+        f"/api/tasks/{h.tid}/claim",
+        headers=peer,
+        json={"agent": "peer", "session_id": "fresh"},
+    )
+    assert claimed.status_code == 200
+    assert "handoff_env_actor" not in claimed.json()
+    assert (
+        await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    ).status_code == 403
+    assert (await h.client.post(h.path, headers=peer, json=NOTE)).status_code == 200

@@ -747,7 +747,9 @@ def format_effective_policy(data: dict[str, Any]) -> list[str]:
 
 def format_policy_brief(data: dict[str, Any]) -> list[str]:
     """Короткий блок для hub_my_context: только то, что отличается от умолчаний."""
-    shown = [r for r in data["keys"] if r["source"] in ("project", "derived")]
+    shown = [
+        r for r in data["keys"] if r["source"] in ("project", "derived", "invalid")
+    ]
     parts = [
         f"{r['key']} = {_row_value(r)} [{_source_label(r)}]" + _stored_note(r)
         for r in shown

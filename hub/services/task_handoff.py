@@ -98,7 +98,7 @@ def _manual_holder(task: dict[str, Any], identity: TokenIdentity) -> bool:
         return False
     if identity.principal_id is not None:
         return True
-    if identity.auth_source != "env":
+    if identity.auth_source != "env" or task["handoff_env_actor"] != identity.username:
         return False
     holder = (task["claimed_by"] or "").strip()
     # Direct pair-start from open (#852) sets the session and assignment

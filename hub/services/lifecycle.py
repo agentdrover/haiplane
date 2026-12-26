@@ -2014,6 +2014,7 @@ async def _pair_start_write(
     starting_status: str,
     project_guard: SessionProjectGuard,
     session_token: str = "",
+    handoff_env_actor: str | None = None,
     recheck_signed: Callable[[dict[str, Any], str], Awaitable[None]] | None = None,
     before_pair_transition: Callable[[], Awaitable[None]] | None = None,
 ) -> PairGitMode:
@@ -2105,6 +2106,10 @@ async def _pair_start_write(
             f"Task #{task_id} left {starting_status!r} during pair-start; "
             "retry from its current status",
         )
+    # Handoff attribution only. A start after claim keeps the original
+    # acquisition, even if the caller supplies a different display name.
+    if starting_status == "open":
+        update_fields["handoff_env_actor"] = handoff_env_actor
     await _stamp_claim(
         db, update_fields, starting_status, caller_run, session_token, task_id
     )
@@ -2166,6 +2171,7 @@ async def _pair_start_core(
     implementer_principal_id: int | None = None,
     caller_is_agent: bool = False,
     session_token: str = "",
+    handoff_env_actor: str | None = None,
     before_pair_transition: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[TaskView, Any]:
     """Start an open task in pair mode: running without headless dispatch.
@@ -2283,6 +2289,7 @@ async def _pair_start_core(
             caller=caller,
             implementer_principal_id=implementer_principal_id,
             declared_session=declared_session,
+            handoff_env_actor=handoff_env_actor,
             starting_status=starting_status,
             project_guard=project_guard,
             session_token=session_token if caller_is_agent else "",
@@ -5314,6 +5321,7 @@ async def _claim_write(
     body: TaskClaim,
     implementer_principal_id: int | None,
     session_token: str = "",
+    handoff_env_actor: str | None = None,
 ) -> TaskView | None:
     """The claim's transition and fields, up to the commit (#1433).
 
@@ -5337,6 +5345,7 @@ async def _claim_write(
 
     session_note = f" session={body.session_id}" if body.session_id else ""
     claim_fields: dict[str, Any] = {
+        "handoff_env_actor": handoff_env_actor,
         "claimed_by": body.agent,
         "claim_session_id": body.session_id or None,
         "claimed_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
@@ -5385,6 +5394,7 @@ async def claim_task(
     implementer_principal_id: int | None = None,
     caller_is_agent: bool = False,
     session_token: str = "",
+    handoff_env_actor: str | None = None,
 ) -> TaskView:
     """Claim an open task for a single Cursor agent/session.
 
@@ -5453,7 +5463,12 @@ async def claim_task(
         db, task_id, task["status"], project_guard=project_guard
     ) as area_check:
         won_by_same_holder = await _claim_write(
-            db, task_id, body, implementer_principal_id, session_token
+            db,
+            task_id,
+            body,
+            implementer_principal_id,
+            session_token,
+            handoff_env_actor=handoff_env_actor,
         )
     if won_by_same_holder is not None:
         await project_guard.abort(db)
