@@ -283,7 +283,13 @@ def _server_backed(entry: PolicyEntry) -> bool:
     return bool(str(getattr(config, entry.server_attr, "") or "").strip())
 
 
-def _key_row(key: str, entry: PolicyEntry, policy: dict) -> dict[str, Any]:
+def _project_value(key: str, policy: dict, slug: str) -> Any:
+    if key == "notesforllm_space":
+        return _notes_space(policy, slug)
+    return REGISTRY[key].read(policy)
+
+
+def _key_row(key: str, entry: PolicyEntry, policy: dict, slug: str) -> dict[str, Any]:
     stored = key in policy
     derived = entry.derived_from(policy) if entry.derived_from else ""
     if derived:
@@ -294,9 +300,9 @@ def _key_row(key: str, entry: PolicyEntry, policy: dict) -> dict[str, Any]:
         source = "server" if _server_backed(entry) else "default"
     row: dict[str, Any] = {
         "key": key,
-        "value": entry.read(policy),
+        "value": _project_value(key, policy, slug),
         "source": source,
-        "default": entry.read({}),
+        "default": _project_value(key, {}, slug),
         "reader": entry.reader,
     }
     if stored:
@@ -435,7 +441,7 @@ async def _last_change(
 
 
 def _scheduled_block(
-    policy: dict[str, Any], rows: list[Any]
+    policy: dict[str, Any], rows: list[Any], slug: str
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Ожидающие правки (#1593): список и разбивка по ключам реестра.
 
@@ -455,7 +461,7 @@ def _scheduled_block(
             entry = REGISTRY.get(key)
             if entry is None:
                 continue
-            planned = entry.read(running)
+            planned = _project_value(key, running, slug)
             by_key.setdefault(key, []).append(
                 {
                     "id": item["id"],
@@ -476,12 +482,8 @@ def key_rows(project: Any) -> list[dict[str, Any]]:
     расписания, истории и стюарда.
     """
     policy = project_policy.gate_policy_of(project)
-    rows = [_key_row(key, entry, policy) for key, entry in REGISTRY.items()]
     slug = dict(project).get("slug", "") if project is not None else ""
-    for row in rows:
-        if row["key"] == "notesforllm_space":
-            row.update(value=_notes_space(policy, slug), default=_notes_space({}, slug))
-    return rows
+    return [_key_row(key, entry, policy, slug) for key, entry in REGISTRY.items()]
 
 
 async def policy_brief(db: aiosqlite.Connection, project: Any) -> dict[str, Any]:
@@ -503,6 +505,7 @@ async def effective_policy(db: aiosqlite.Connection, project: Any) -> dict[str, 
         await repo.list_scheduled_policy_changes(
             db, int(project["id"]), state="pending"
         ),
+        project["slug"],
     )
     keys = key_rows(project)
     for row in keys:

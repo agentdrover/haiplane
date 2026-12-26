@@ -85,6 +85,10 @@ async def _writer(
         return await _session_holds(db, task["id"], identity)
     if task["claim_nonce"] or task["executor_run_id"] is not None:
         return False
+    return _manual_holder(task, identity)
+
+
+def _manual_holder(task: dict[str, Any], identity: TokenIdentity) -> bool:
     # The display name in a claim is caller-supplied. A DB claim needs
     # its principal even when the name matches a different API key.
     if (
@@ -92,7 +96,16 @@ async def _writer(
         or task["implementer_principal_id"] != identity.principal_id
     ):
         return False
-    return identity.principal_id is not None or task["claimed_by"] == identity.username
+    if identity.principal_id is not None:
+        return True
+    if identity.auth_source != "env":
+        return False
+    holder = (task["claimed_by"] or "").strip()
+    # Direct pair-start from open (#852) sets the session and assignment
+    # without a claim. Never let assignment override an existing claim.
+    if not holder and task["status"] == "running" and not task["claimed_at"]:
+        holder = (task["assigned_agent"] or "").strip()
+    return bool(holder) and holder == identity.username
 
 
 @dataclass(frozen=True)

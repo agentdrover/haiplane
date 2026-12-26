@@ -378,3 +378,122 @@ async def test_get_rechecks_binding_in_a_second_read_snapshot(h, monkeypatch):
     monkeypatch.setattr(repository, "list_task_ancestry", observe)
     assert (await h.client.get(h.path, headers=h.agent_auth)).status_code == 200
     assert seen == [True, True]
+
+
+async def test_env_pair_start_without_claim_can_write(h, monkeypatch):
+    started = await h.client.post(
+        f"/api/tasks/{h.tid}/pair-start",
+        headers=h.agent_auth,
+        json={
+            "plan": "write handoff",
+            "session_id": "env-direct",
+            "git_mode": "remote",
+        },
+    )
+    assert started.status_code == 200
+    task = started.json()
+    assert task["claimed_by"] is None and task["assigned_agent"] == "other"
+    for token, actor in (
+        ("env-peer", config.TokenIdentity("peer", "agent")),
+        ("db-same", config.TokenIdentity("other", "agent", principal_id=777)),
+    ):
+        monkeypatch.setitem(config.HUB_TOKENS, token, actor)
+        denied = await h.client.post(
+            h.path, headers={"Authorization": f"Bearer {token}"}, json=NOTE
+        )
+        assert denied.status_code == 403
+    assert not h.notes.calls
+    written = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    assert written.status_code == 200
+    assert written.json()["author"] == "other"
+
+
+async def test_env_claim_precedes_assignment(h, monkeypatch):
+    monkeypatch.setitem(
+        config.HUB_TOKENS, "peer", config.TokenIdentity("peer", "agent")
+    )
+    await h.db.execute(
+        "UPDATE tasks SET status='running', claim_session_id='manual', "
+        "claimed_by='peer', assigned_agent='other' WHERE id=?",
+        (h.tid,),
+    )
+    await h.db.commit()
+    denied = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    assert denied.status_code == 403 and not h.notes.calls
+    allowed = await h.client.post(
+        h.path, headers={"Authorization": "Bearer peer"}, json=NOTE
+    )
+    assert allowed.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("slug", "inherited"), [("default", "task_ai_hub"), ("pilot-space", "pilot-space")]
+)
+async def test_scheduled_handoff_space_inherits_project(client, db, slug, inherited):
+    from datetime import timedelta
+
+    from hub.services import effective_policy, policy_change
+    from tests.test_effective_policy import _project as policy_project
+
+    key = "notesforllm_space"
+    await policy_project(db, slug, {key: "custom"})
+    base = policy_change.utcnow() + timedelta(days=1)
+    for i, value in enumerate(("temporary", None)):
+        res = await client.post(
+            f"/api/projects/{slug}/policy-schedule",
+            json={"at": (base + timedelta(hours=i)).isoformat(), "patch": {key: value}},
+        )
+        assert res.status_code == 201
+    summary = (await client.get(f"/api/projects/{slug}/effective-policy")).json()
+    row = next(x for x in summary["keys"] if x["key"] == key)
+    assert (row["value"], row["default"]) == ("custom", inherited)
+    assert [item["value"] for item in row["scheduled"]] == ["temporary", inherited]
+    text = "\n".join(effective_policy.format_effective_policy(summary))
+    assert f"→ {inherited} с " in text
+
+
+@pytest.mark.parametrize(
+    ("status", "session", "claimed_at"),
+    [
+        ("claimed", "manual", None),
+        ("running", None, None),
+        ("running", "manual", "2026-10-20 00:00:00"),
+    ],
+)
+async def test_assignment_alone_is_not_a_direct_start(h, status, session, claimed_at):
+    await h.db.execute(
+        "UPDATE tasks SET status=?, assigned_agent='other', claim_session_id=?, "
+        "claimed_at=?, claimed_by=NULL WHERE id=?",
+        (status, session, claimed_at, h.tid),
+    )
+    await h.db.commit()
+    denied = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    assert denied.status_code == 403
+    assert not h.notes.calls
+
+
+async def test_env_assignment_rechecked_after_http(h):
+    started = await h.client.post(
+        f"/api/tasks/{h.tid}/pair-start",
+        headers=h.agent_auth,
+        json={
+            "plan": "write handoff",
+            "session_id": "env-change",
+            "git_mode": "remote",
+        },
+    )
+    assert started.status_code == 200
+
+    async def change(request):
+        h.notes.failure = None
+        await h.db.execute(
+            "UPDATE tasks SET assigned_agent='peer' WHERE id=?", (h.tid,)
+        )
+        await h.db.commit()
+        return h.notes.reply(request)
+
+    h.notes.failure = change
+    denied = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    assert denied.status_code == 403
+    assert len(h.notes.pages) == 1
+    assert not await events(h)
