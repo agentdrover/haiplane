@@ -24,6 +24,7 @@ from hub.services import (
     epic_plan_cursor_remote,
     epic_plan_dispatch,
     epic_plan_gates,
+    epic_plan_review_only as review_only,
     epic_plan_review_only_source as source,
     executor_orders,
     host_redeem,
@@ -46,6 +47,7 @@ from tests.test_epic_plan_control_after_47 import (
 )
 from tests.test_epic_plan_control_after_48 import (
     control_candidate as control_candidate,
+    control_case_task_id as control_case_task_id,
     signed_flow_after_48 as signed_flow_after_48,
     spent_reported_rescue as spent_reported_rescue,
 )
@@ -243,7 +245,15 @@ async def _action(client, case, version, action):
     )
 
 
-async def _worker_job(client, case, dispatch_id: int):
+async def _worker_job(
+    client,
+    case,
+    dispatch_id: int,
+    *,
+    public_commit: str | None = None,
+    snapshot_status: int = 200,
+    restore_snapshot_route=None,
+):
     run = case.worker.await_args.kwargs["subscription_run"]
     prompt = case.worker.await_args.args[4]
     key = epic_plan_cursor_remote.configured_key()
@@ -267,17 +277,40 @@ async def _worker_job(client, case, dispatch_id: int):
         "nonce": "1" * 32,
     }
 
-    async def call(action, **fields):
+    async def call(action, *, accept: str | None = None, **fields):
+        headers = {"Authorization": f"Bearer {key}"}
+        if accept:
+            headers["Accept"] = accept
         return await client.post(
             config.CURSOR_REVIEW_WORKER_PATH,
             json={"action": action, **fields},
-            headers={"Authorization": f"Bearer {key}"},
+            headers=headers,
         )
 
     assert (await call("next")).json() == {"job": holder["job"]}
     assert (await call("claim", **holder)).status_code == 200
     result = await call("input", part="prompt", **holder)
     assert result.status_code == 200 and result.text == prompt
+    if public_commit is not None:
+        descriptor = await call(
+            "input",
+            part="snapshot",
+            accept=epic_plan_cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE,
+            **holder,
+        )
+        assert descriptor.status_code == snapshot_status, descriptor.text
+        if restore_snapshot_route is not None:
+            await restore_snapshot_route()
+            assert (await call("claim", **holder)).status_code == 200
+            descriptor = await call(
+                "input",
+                part="snapshot",
+                accept=epic_plan_cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE,
+                **holder,
+            )
+            assert descriptor.status_code == 200, descriptor.text
+        if descriptor.status_code == 200:
+            assert descriptor.json()["commit"] == public_commit
 
     async def start():
         return await call("start", **holder)
@@ -336,7 +369,7 @@ async def test_review_only_preview_and_approval_preserve_the_original_plan(
 
 
 async def test_review_only_start_fences_original_dispatch_and_duplicate_approvals(
-    client, db, db_dsn, past_review
+    client, db, db_dsn, past_review, monkeypatch
 ):
     case = past_review
     version = (await _preview(client, case))["version"]
@@ -344,10 +377,24 @@ async def test_review_only_start_fences_original_dispatch_and_duplicate_approval
         _approve(client, case, version), _approve(client, case, version)
     )
     assert [r.status_code for r in approvals] == [200, 200]
-    dispatched = await asyncio.gather(
-        _action(client, case, version, "dispatch"),
-        _action(client, case, version, "dispatch"),
-    )
+    initial_read = asyncio.Event()
+    continue_replay = asyncio.Event()
+    original = review_only._live_source
+
+    async def order_after_first_signature_read(connection, approval):
+        if not connection.in_transaction and not initial_read.is_set():
+            initial_read.set()
+            await asyncio.wait_for(continue_replay.wait(), timeout=10)
+        return await original(connection, approval)
+
+    monkeypatch.setattr(review_only, "_live_source", order_after_first_signature_read)
+    delayed = asyncio.create_task(_action(client, case, version, "dispatch"))
+    try:
+        await asyncio.wait_for(initial_read.wait(), timeout=10)
+        winner = await _action(client, case, version, "dispatch")
+    finally:
+        continue_replay.set()
+    dispatched = [await delayed, winner]
     assert [r.status_code for r in dispatched] == [200, 200], [
         r.text for r in dispatched
     ]
@@ -596,6 +643,50 @@ async def test_review_only_refuses_drift_before_model(
         db, "SELECT started_at FROM epic_plan_review_only_approvals"
     )
     assert receipt["started_at"] is None
+    case.flow.grok.assert_not_called()
+
+
+@pytest.mark.parametrize("revoke_during_read", [False, True])
+async def test_public_snapshot_reference_requires_live_review_only_approval(
+    client, db, past_review, monkeypatch, revoke_during_read
+):
+    case = past_review
+    version = (await _preview(client, case))["version"]
+    assert (await _approve(client, case, version)).status_code == 200
+    dispatched = await _action(client, case, version, "dispatch")
+    assert dispatched.status_code == 200, dispatched.text
+    binding = case.worker.await_args.kwargs["subscription_run"].permit
+    raw = _authority(binding, dispatched.json()["replacement_dispatch_id"])
+    monkeypatch.setattr(epic_plan_cursor, "_PUBLIC_SNAPSHOT_TASKS", {case.flow.task_id})
+
+    task = await repo.get_task(db, case.flow.task_id)
+    assert task is not None
+    await repo.update_project(
+        db, task["project_id"], repo=epic_plan_cursor.PUBLIC_SNAPSHOT_REPOSITORY
+    )
+    await db.commit()
+    assert await epic_plan_cursor.public_snapshot_commit(db, raw) == case.flow.tip
+    [receipt] = await fetchall(
+        db, "SELECT started_at FROM epic_plan_review_only_approvals"
+    )
+    assert receipt["started_at"] is None
+
+    async def revoke():
+        assert (await _action(client, case, version, "revoke")).status_code == 200
+
+    if revoke_during_read:
+        read_source = source.read_source
+
+        async def revoke_after_read(*args, **kwargs):
+            context = await read_source(*args, **kwargs)
+            await revoke()
+            return context
+
+        monkeypatch.setattr(source, "read_source", revoke_after_read)
+    else:
+        await revoke()
+    with pytest.raises(epic_plan_cursor.PublicSnapshotRefused):
+        await epic_plan_cursor.public_snapshot_commit(db, raw)
     case.flow.grok.assert_not_called()
 
 

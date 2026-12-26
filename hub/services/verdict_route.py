@@ -355,6 +355,36 @@ async def _cap_handoff_ended(
     return handoff is None
 
 
+async def _fresh_pilot_route(
+    db: aiosqlite.Connection, task: dict[str, Any], project: Any, route: VerdictRoute
+) -> VerdictRoute:
+    """Recheck the signed pilot gate after a potentially slow route prediction."""
+    from hub import repository as repo
+    from hub.services import epic_plan, epic_plan_gates
+
+    if route.final not in {DECIDER_POLICY, DECIDER_STEWARD}:
+        return route
+    if project is None or project["slug"] != epic_plan.PROJECT:
+        return route
+    task_id = int(task["id"])
+    fresh = await repo.get_task(db, task_id)
+    if fresh is None or any(
+        fresh[field] != task[field]
+        for field in ("status", "submission_generation", "submission_sha")
+    ):
+        return _human("pilot_submission_moved", "pilot_submission_moved")
+    current_project = await repo.resolve_project_for_task(db, task_id)
+    if current_project is None or current_project["slug"] != project["slug"]:
+        return _human("pilot_submission_moved", "pilot_submission_moved")
+    if refusal := await epic_plan_gates.verdict_scope_refusal(
+        db, task_id, current_project
+    ):
+        return _human(*refusal)
+    if blocked := await epic_plan_gates.approval_refusal(db, fresh, automatic=True):
+        return _human(blocked, blocked)
+    return route
+
+
 async def _decide_route(
     db: aiosqlite.Connection, task_id: int, *, observe: bool = False
 ) -> VerdictRoute:
@@ -413,7 +443,7 @@ async def _decide_route(
         return _human(*refusal)
     stance = await auto_verdict.autopilot_stance(db, task_id, observe=observe)
     if stance.outcome == auto_verdict.OUTCOME_APPROVE:
-        return VerdictRoute(
+        route = VerdictRoute(
             DECIDER_POLICY,
             DECIDER_POLICY,
             "",
@@ -422,6 +452,7 @@ async def _decide_route(
             _condition_of(stance.pending),
             stance.pending,
         )
+        return await _fresh_pilot_route(db, task, project, route)
     if project is not None and steward_dispatch._policy_wants_steward(project):
         # #1587: отчёт, переписанный хабом из текста прогона, стюарду не
         # передаётся — автопилот до него не доходит (проект не auto), поэтому
@@ -432,7 +463,8 @@ async def _decide_route(
         integrity = await _ci_integrity_refusal(db, task)
         if integrity is not None:
             return _human(*integrity)
-        return await _steward_route(db, task, project, stance)
+        route = await _steward_route(db, task, project, stance)
+        return await _fresh_pilot_route(db, task, project, route)
     if stance.code == auto_verdict.CODE_NOT_DELEGATED and (
         project is not None and project_policy.gate_lock_applies(project["slug"])
     ):

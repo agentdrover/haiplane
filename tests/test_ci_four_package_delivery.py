@@ -137,6 +137,90 @@ async def test_proves_split_four_package_pr():
     assert evidence.archive_reads == [15526068609, 15527567692]
 
 
+WORKFLOW_C_BLOB = "9f12d9d4b2dfca555649a4500f484e03caaeb169"  # pragma: allowlist secret
+WORKFLOW_C_SUITE_BLOB = (
+    "825037740a2ff0dce646c9f3c8edb62ce786f8bb"  # pragma: allowlist secret
+)
+
+
+def current_workflow_evidence():
+    evidence = Evidence()
+    for ref in ("head", "base", "merge"):
+        evidence.data[f"{ref}_workflow"] = {"sha": WORKFLOW_C_BLOB}
+        evidence.data[f"{ref}_suite"] = {"sha": WORKFLOW_C_SUITE_BLOB}
+    return evidence
+
+
+@pytest.mark.asyncio
+async def test_proves_current_four_package_workflow():
+    evidence = current_workflow_evidence()
+    result = await evidence.probe()
+    assert result.outcome == CIProbeOutcome.passed, result
+    assert result.reason == "ci_ordinary_pr_proved"
+    assert len(evidence.archive_reads) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changed_ref", "evidence_type", "unexpected_sha", "detail"),
+    [
+        (
+            "head",
+            "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_A,
+            "outside the audited CI profile",
+        ),
+        (
+            "base",
+            "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_A,
+            "outside the audited CI profile",
+        ),
+        (
+            "head",
+            "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_B,
+            "outside the audited CI profile",
+        ),
+        (
+            "base",
+            "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_B,
+            "outside the audited CI profile",
+        ),
+        (
+            "head",
+            "workflow",
+            WORKFLOW_C_BLOB[:-1] + "0",
+            "outside the audited CI profile",
+        ),
+        (
+            "merge",
+            "workflow",
+            selection.FOUR_PACKAGE_WORKFLOW_B,
+            "not the audited pairs",
+        ),
+        (
+            "head",
+            "suite",
+            selection.FOUR_PACKAGE_SUITE_BLOBS[selection.FOUR_PACKAGE_WORKFLOW_A],
+            "not the audited pairs",
+        ),
+        ("base", "suite", "0" * 40, "not the audited pairs"),
+        ("merge", "suite", "0" * 40, "not the audited pairs"),
+    ],
+)
+async def test_refuses_unapproved_current_workflow_pair_or_suite(
+    changed_ref, evidence_type, unexpected_sha, detail
+):
+    evidence = current_workflow_evidence()
+    evidence.data[f"{changed_ref}_{evidence_type}"] = {"sha": unexpected_sha}
+    result = await evidence.probe()
+    assert result.outcome == CIProbeOutcome.unavailable, result
+    assert result.reason == "ci_equivalence_unproved"
+    assert detail in result.details
+
+
 PACKAGE = "k8 full suite (slot 0/4)"
 
 
@@ -217,6 +301,32 @@ async def test_first_four_package_attempt_never_uses_legacy_fallback(event_prese
     else:
         assert result.outcome == CIProbeOutcome.unavailable
         assert "exactly one GitHub PR event artifact" in result.details
+
+
+@pytest.mark.asyncio
+async def test_first_workflow_c_attempt_rejects_missing_event_without_legacy(
+    monkeypatch,
+):
+    evidence = current_workflow_evidence()
+    evidence.first_attempt_only()
+    evidence.data["artifacts"] = {"artifacts": [], "total_count": 0}
+    forge = GitHubForge()
+
+    async def api_json(endpoint, **kwargs):
+        return await evidence.get(endpoint)
+
+    async def legacy(*args, **kwargs):
+        pytest.fail("The pinned workflow must require the PR event artifact")
+
+    monkeypatch.setattr(forge, "_api_json", api_json)
+    monkeypatch.setattr(forge, "_legacy_pr_ci", legacy)
+    result = await forge.check_pr_ci(
+        evidence.pr["number"],
+        gh_repo=selection.PILOT_REPO,
+        contract_fingerprint=selection.PILOT_CONTRACT,
+    )
+    assert result.outcome == CIProbeOutcome.unavailable, result
+    assert "exactly one GitHub PR event artifact" in result.details
 
 
 @pytest.mark.asyncio
@@ -546,3 +656,134 @@ async def test_forge_downloads_only_exact_archives_with_bounded_size(monkeypatch
     )
     assert result.outcome == CIProbeOutcome.passed, result
     assert downloaded == ["15526068609", "15527567692"]
+
+
+WORKFLOW_D_BLOB = "e08c97d751fba3a76080d08970b3ee0786e75294"  # pragma: allowlist secret
+LEGACY_STEP = "Collect AC test and validation results for the Hub"
+PR_STEP = "Collect AC test and validation results for the Hub (K8 PR)"
+
+
+def haiplane_evidence(base=WORKFLOW_C_BLOB, attempt=1):
+    evidence = current_workflow_evidence()
+    if attempt == 1:
+        evidence.first_attempt_only()
+    evidence.data["base_workflow"]["sha"] = base
+    for ref in ("head", "merge"):
+        evidence.data[f"{ref}_workflow"]["sha"] = WORKFLOW_D_BLOB
+    steps = evidence.job(attempt, selection.K8_COLLECTOR)["steps"]
+    old = next(step for step in steps if step["name"] == LEGACY_STEP)
+    steps.insert(steps.index(old), old | {"name": PR_STEP})
+    old["conclusion"] = "skipped"
+    return evidence
+
+
+@pytest.mark.asyncio
+async def test_proves_haiplane_pr_workflow():
+    for base in (WORKFLOW_C_BLOB, WORKFLOW_D_BLOB):
+        for attempt in (1, 2):
+            evidence = haiplane_evidence(base, attempt)
+            result = await evidence.probe()
+            assert result.outcome == CIProbeOutcome.passed, (base, attempt, result)
+            assert result.reason == "ci_ordinary_pr_proved"
+            assert len(evidence.archive_reads) == attempt
+
+
+@pytest.mark.asyncio
+async def test_rejects_haiplane_collector_mismatch():
+    for name in (LEGACY_STEP, PR_STEP):
+        for change in ("missing", "duplicate", "wrong", "unfinished", "moved"):
+            evidence = haiplane_evidence()
+            steps = evidence.job(1, selection.K8_COLLECTOR)["steps"]
+            step = next(s for s in steps if s["name"] == name)
+            if change == "duplicate":
+                steps.append(step.copy())
+            elif change == "unfinished":
+                step["status"] = "in_progress"
+            elif change == "wrong":
+                step["conclusion"] = "success" if name == LEGACY_STEP else "skipped"
+            else:
+                steps.remove(step)
+                if change == "moved":
+                    evidence.job(1, PACKAGE)["steps"].append(step)
+            result = await evidence.probe()
+            assert result.outcome == CIProbeOutcome.unavailable, (name, change, result)
+    # A D collector must never satisfy the existing C/C profile.
+    evidence = haiplane_evidence()
+    for ref in ("head", "merge"):
+        evidence.data[f"{ref}_workflow"]["sha"] = WORKFLOW_C_BLOB
+    assert (await evidence.probe()).outcome == CIProbeOutcome.unavailable
+
+
+@pytest.mark.asyncio
+async def test_rejects_unverified_haiplane_pr():
+    for base in (
+        selection.FOUR_PACKAGE_WORKFLOW_A,
+        selection.FOUR_PACKAGE_WORKFLOW_B,
+        "0" * 40,
+    ):
+        evidence = haiplane_evidence(base)
+        if base == selection.FOUR_PACKAGE_WORKFLOW_A:
+            evidence.data["base_suite"]["sha"] = selection.FOUR_PACKAGE_SUITE_BLOBS[
+                base
+            ]
+        result = await evidence.probe()
+        assert result.outcome == CIProbeOutcome.unavailable, result
+        assert "outside the audited CI profile" in result.details
+    for ref in ("head", "base", "merge"):
+        evidence = haiplane_evidence()
+        evidence.data[f"{ref}_suite"]["sha"] = "0" * 40
+        assert (await evidence.probe()).outcome == CIProbeOutcome.unavailable, ref
+    unknown = haiplane_evidence()
+    for ref in ("head", "merge"):
+        unknown.data[f"{ref}_workflow"]["sha"] = "0" * 40
+    reverse = current_workflow_evidence()
+    reverse.data["base_workflow"]["sha"] = WORKFLOW_D_BLOB
+    merged = haiplane_evidence()
+    merged.data["merge_workflow"]["sha"] = WORKFLOW_C_BLOB
+    forged = haiplane_evidence(WORKFLOW_D_BLOB, attempt=2)
+    forged.replace_archive(1, {"attempt": 2})
+    absent = haiplane_evidence(WORKFLOW_D_BLOB)
+    absent.data["artifacts"] = {"artifacts": [], "total_count": 0}
+    skipped = haiplane_evidence()
+    package = skipped.job(1, PACKAGE)
+    package["conclusion"] = skipped.check(package)["conclusion"] = "skipped"
+    result = await skipped.probe()
+    assert result.outcome == CIProbeOutcome.unavailable, result
+    assert f"physical execution of {PACKAGE} did not succeed" in result.details
+    for evidence in (unknown, reverse, merged, forged, absent):
+        result = await evidence.probe()
+        assert result.outcome == CIProbeOutcome.unavailable, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ref", ["head", "base", "merge"])
+async def test_rejects_changed_initial_workflow_pin(ref):
+    evidence = haiplane_evidence()
+    key = f"{ref}_workflow"
+    evidence.fresh_evidence[key] = evidence.data[key].copy()
+    # D/D and D/C are both audited, but a change between them is not.
+    evidence.data[key]["sha"] = (
+        WORKFLOW_D_BLOB if ref == "base" else selection.FOUR_PACKAGE_WORKFLOW_B
+    )
+    result = await evidence.probe()
+    assert result.outcome == CIProbeOutcome.unavailable, result
+    assert "initial PR workflow pins" in result.details
+    assert not evidence.archive_reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_read", [2, 3])
+async def test_rejects_transient_change_of_pr_merge(changed_read):
+    evidence = haiplane_evidence()
+    original = evidence.get
+
+    async def transient(endpoint):
+        row, more = await original(endpoint)
+        if endpoint.endswith("/pulls/268") and evidence.pr_reads == changed_read:
+            row["merge_commit_sha"] = "0" * 40
+        return row, more
+
+    evidence.get = transient
+    result = await evidence.probe()
+    assert result.outcome == CIProbeOutcome.unavailable, result
+    assert "PR merge identity changed" in result.details

@@ -6,7 +6,13 @@ from fastapi import HTTPException
 from hub import config, repository as repo
 from hub.epic_plan_view import CanaryTarget
 from hub.models import TaskReviewVerdict
-from hub.services import epic_plan, epic_plan_gates, lifecycle, verdict_route
+from hub.services import (
+    auto_verdict,
+    epic_plan,
+    epic_plan_gates,
+    lifecycle,
+    verdict_route,
+)
 from tests.test_auto_verdict import _events, _post_review, _submitted_task
 from tests.test_epic_plan_approval import PLAN, pilot as pilot
 from tests.test_epic_plan_dispatch import HEAD, _put_submission
@@ -138,3 +144,96 @@ async def test_scope_preserves_human_and_other_project_verdicts(
     assert (await repo.get_task(db, task_id))["review_verdict"] == "approved"
     [verdict] = await _events(db, "review_verdict_recorded", task_id)
     assert verdict["actor"] == "policy"
+
+
+async def _revoke_pilot(client, db, owner):
+    version = (await epic_plan.active_decision(db)).version
+    response = await client.post(
+        PLAN + "/terminate",
+        headers=owner,
+        json={"state": "revoked", "reason": "fixture", "version": version},
+    )
+    assert response.status_code == 200, response.text
+
+
+async def test_revoked_plan_is_refused_in_scope_stage(
+    client, db, prepared, monkeypatch
+):
+    _, owner, _, _ = prepared
+    await _put_submission(db, 2377, 1, HEAD)
+    monkeypatch.setattr(config, "AUTO_APPROVE_MAX_CLASS", "r1")
+    await _revoke_pilot(client, db, owner)
+    scope = await auto_verdict._scope_stage(db, 2377, False)
+    assert isinstance(scope, auto_verdict.AutoStance)
+    assert scope.code == "plan_revoked"
+
+
+@pytest.mark.parametrize("decider", ["policy", "steward"])
+@pytest.mark.parametrize("change", ["revoked", "generation", "sha", "status"])
+async def test_pilot_route_rechecks_authority_and_submission(
+    client, db, prepared, monkeypatch, decider, change
+):
+    _, owner, _, _ = prepared
+    await _put_submission(db, 2377, 1, HEAD)
+    monkeypatch.setattr(
+        epic_plan_gates, "_check_review_scope", AsyncMock(return_value=(None, None, ""))
+    )
+    monkeypatch.setattr(epic_plan_gates, "_trusted_ci", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        epic_plan_gates, "_clean_independent_review", AsyncMock(return_value=True)
+    )
+    crossed = []
+
+    async def change_after_checks():
+        crossed.append(True)
+        if change == "revoked":
+            await _revoke_pilot(client, db, owner)
+        elif change == "generation":
+            await repo.update_task(db, 2377, submission_generation=2)
+        elif change == "sha":
+            await repo.update_task(db, 2377, submission_sha="f" * 40)
+        else:
+            await repo.update_task(db, 2377, status="running")
+        await db.commit()
+
+    if decider == "policy":
+
+        async def stance(*args, **kwargs):
+            await change_after_checks()
+            return auto_verdict.AutoStance(
+                auto_verdict.OUTCOME_APPROVE, auto_verdict.CODE_APPROVE, "fixture"
+            )
+
+        monkeypatch.setattr(auto_verdict, "autopilot_stance", stance)
+    else:
+        from hub.services import steward_dispatch
+
+        monkeypatch.setattr(steward_dispatch, "_policy_wants_steward", lambda _: True)
+        monkeypatch.setattr(
+            verdict_route, "_text_origin_refusal", AsyncMock(return_value=None)
+        )
+        monkeypatch.setattr(
+            verdict_route, "_ci_integrity_refusal", AsyncMock(return_value=None)
+        )
+        monkeypatch.setattr(
+            auto_verdict,
+            "autopilot_stance",
+            AsyncMock(
+                return_value=auto_verdict.AutoStance("human", "fixture", "fixture")
+            ),
+        )
+
+        async def steward(*args, **kwargs):
+            await change_after_checks()
+            return verdict_route.VerdictRoute(
+                "steward", "steward", "act", "fixture", "fixture"
+            )
+
+        monkeypatch.setattr(verdict_route, "_steward_route", steward)
+
+    route = await verdict_route._decide_route(db, 2377)
+    assert crossed == [True]
+    assert route.final in {verdict_route.DECIDER_HUMAN, verdict_route.DECIDER_NONE}
+    assert route.code == (
+        "plan_revoked" if change == "revoked" else "pilot_submission_moved"
+    )

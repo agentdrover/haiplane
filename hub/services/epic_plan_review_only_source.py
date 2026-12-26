@@ -121,13 +121,18 @@ async def _dispatch(db) -> aiosqlite.Row | None:
     )
 
 
-async def _has_conflicting_review(db, replacement_dispatch_id: int | None) -> bool:
+async def _has_conflicting_review(
+    db,
+    replacement_dispatch_id: int | None,
+    successor_dispatch_id: int | None,
+    recovery_predecessor_id: int | None = None,
+) -> bool:
     target = TARGET
     return bool(
         await one(
             db,
             """SELECT 1 FROM review_dispatches r
-            WHERE r.task_id=? AND r.submission_generation=? AND r.id NOT IN (?, ?)
+            WHERE r.task_id=? AND r.submission_generation=? AND r.id NOT IN (?, ?, ?, ?)
             UNION ALL
            SELECT 1 FROM machine_reviews m
             WHERE m.task_id=? AND m.submission_generation=? LIMIT 1""",
@@ -136,6 +141,8 @@ async def _has_conflicting_review(db, replacement_dispatch_id: int | None) -> bo
                 target.generation,
                 target.dispatch_id,
                 replacement_dispatch_id or 0,
+                successor_dispatch_id or 0,
+                recovery_predecessor_id or 0,
                 target.task_id,
                 target.generation,
             ),
@@ -217,6 +224,8 @@ async def read_source(
     expires_at: datetime,
     *,
     replacement_dispatch_id: int | None = None,
+    successor_dispatch_id: int | None = None,
+    recovery_predecessor_id: int | None = None,
 ) -> Source:
     task = await _task(db, task_id)
     target = TARGET
@@ -232,7 +241,9 @@ async def read_source(
     if (
         executor is None
         or dispatch is None
-        or await _has_conflicting_review(db, replacement_dispatch_id)
+        or await _has_conflicting_review(
+            db, replacement_dispatch_id, successor_dispatch_id, recovery_predecessor_id
+        )
     ):
         raise epic_plan.PlanRefusal("review_only_pre_send_unproven")
     if not _trusted_route(plan, executor, dispatch):

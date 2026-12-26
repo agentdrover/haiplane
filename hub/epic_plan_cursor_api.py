@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import time
 from pathlib import Path
@@ -22,6 +24,7 @@ from pydantic import (
 )
 
 from hub import config
+from hub.integrations import cursor_window_hold as hold
 from hub.integrations import local_reviewer
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_cursor_remote as spool
@@ -127,6 +130,16 @@ def _checked(success: bool) -> Response:
     return JSONResponse({"ok": True}, headers=_NO_STORE)
 
 
+def _input_reply(
+    raw: bytes, digest: str, media_type: str = "application/octet-stream"
+) -> Response:
+    return Response(
+        raw,
+        media_type=media_type,
+        headers={**_NO_STORE, "X-Content-SHA256": digest},
+    )
+
+
 def _handle(path: Path, profile, op: _Operation) -> Response:
     evidence = profile.evidence()
     terms = evidence.terms_fingerprint
@@ -141,19 +154,20 @@ def _handle(path: Path, profile, op: _Operation) -> Response:
             {"job": spool.next_job(path, terms, now, only_remote=True)},
             headers=_NO_STORE,
         )
-    if isinstance(op, _Start) or not spool.authority_binding(path, op.job):
+    if isinstance(op, _Start):
+        raise _failure(409, "cursor_worker_operation_refused")
+    authority = spool.authority_binding(path, op.job)
+    if not authority:
         raise _failure(409, "cursor_worker_operation_refused")
     if isinstance(op, _Claim):
         return _checked(spool.claim(path, op.job, op.nonce, terms, now))
     if isinstance(op, _Input):
+        if op.part == "snapshot" and cursor.needs_public_snapshot(authority):
+            raise _failure(409, "cursor_worker_public_snapshot_refused")
         raw = spool.read_input(path, op.job, op.nonce, op.part, terms, now)
         if raw is None:
             raise _failure(409, "cursor_worker_input_refused")
-        return Response(
-            raw,
-            media_type="application/octet-stream",
-            headers={**_NO_STORE, "X-Content-SHA256": hashlib.sha256(raw).hexdigest()},
-        )
+        return _input_reply(raw, hashlib.sha256(raw).hexdigest())
     if isinstance(op, _State):
         return _checked(spool.is_running(path, op.job, op.nonce))
     if isinstance(op, _Finish):
@@ -181,6 +195,78 @@ async def _start(request: Request, path: Path, terms: str, op: _Start) -> Respon
     return _checked(await cursor.confirm_published_remote_send(db, authority))
 
 
+def _read_snapshot(
+    path: Path, op: _Input, terms: str
+) -> tuple[bytes, str, bytes | None]:
+    raw = spool.read_input(path, op.job, op.nonce, "snapshot", terms, time.time())
+    if raw is None:
+        raise _failure(409, "cursor_worker_input_refused")
+    return raw, hashlib.sha256(raw).hexdigest(), spool.authority_binding(path, op.job)
+
+
+async def _snapshot_offer(
+    request: Request, path: Path, profile, op: _Input
+) -> Response:
+    raw, digest, authority = await run_in_threadpool(
+        _read_snapshot, path, op, profile.evidence().terms_fingerprint
+    )
+    db = getattr(request.state, "db", None) or request.app.state.db
+    # Validate authority after reading and hashing the spool file. Revocation
+    # during that I/O must prevent the descriptor from being offered.
+    try:
+        commit = await cursor.public_snapshot_commit(db, authority)
+    except cursor.PublicSnapshotDeferred:
+        raise _failure(503, "cursor_worker_public_snapshot_waiting_evidence") from None
+    except cursor.PublicSnapshotRefused:
+        raise _failure(409, "cursor_worker_public_snapshot_refused") from None
+    if commit is None:
+        return _input_reply(raw, digest)
+    reference = json.dumps(
+        {
+            "repository": cursor.PUBLIC_SNAPSHOT_REPOSITORY,
+            "commit": commit,
+            "size": len(raw),
+            "sha256": digest,
+        },
+        separators=(",", ":"),
+    ).encode()
+    return _input_reply(
+        reference,
+        hashlib.sha256(reference).hexdigest(),
+        cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE,
+    )
+
+
+async def _admit_operation(
+    request: Request, path: Path, profile, op: _Operation
+) -> Response:
+    if isinstance(op, _Start):
+        return await _start(request, path, profile.evidence().terms_fingerprint, op)
+    return await run_in_threadpool(_handle, path, profile, op)
+
+
+async def _serialized_operation(
+    request: Request, path: Path, profile, op: _Operation
+) -> Response:
+    # The task owning the descriptor must outlive all thread pool effects.
+    with hold.exclusive(path) as fd:
+        await run_in_threadpool(hold.admit, path, fd, op.action)
+        return await _admit_operation(request, path, profile, op)
+
+
+async def _wait_for_commit(request, path, profile, op):
+    task = asyncio.create_task(_serialized_operation(request, path, profile, op))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # HTTP disconnect cannot cancel an authorization already being written.
+        try:
+            await asyncio.shield(task)
+        except Exception:
+            log.warning("Cursor request disconnected before confirmation")
+        raise
+
+
 @router.post(config.CURSOR_REVIEW_WORKER_PATH, include_in_schema=False)
 async def cursor_worker(request: Request) -> Response:
     _require_worker(request)
@@ -189,8 +275,18 @@ async def cursor_worker(request: Request) -> Response:
     if configured is None:
         raise _failure(404, "cursor_worker_unconfigured")
     path = Path(configured.spool)
-    if isinstance(op, _Start):
-        return await _start(
-            request, path, configured.profile.evidence().terms_fingerprint, op
-        )
+    if isinstance(op, (_Start, _Claim, _Next)):
+        try:
+            if hold.protected(path):
+                return await _wait_for_commit(request, path, configured.profile, op)
+        except hold.Closed as exc:
+            raise _failure(409, "cursor_worker_spool_draining") from exc
+        return await _admit_operation(request, path, configured.profile, op)
+    if (
+        isinstance(op, _Input)
+        and op.part == "snapshot"
+        and request.headers.get("Accept") == cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
+        and config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT", "") == "1"
+    ):
+        return await _snapshot_offer(request, path, configured.profile, op)
     return await run_in_threadpool(_handle, path, configured.profile, op)

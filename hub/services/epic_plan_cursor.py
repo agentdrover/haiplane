@@ -12,13 +12,14 @@ import aiosqlite
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hub import config, db as hub_db
-from hub.integrations import local_reviewer, review_snapshot
+from hub import repository as repo
+from hub.integrations import git_ops, local_reviewer, review_snapshot
 from hub.services import (
     epic_plan_cursor_remote as remote,
     epic_plan_gates as gates,
     epic_plan_subscription as subscription,
 )
-from hub.services.epic_plan_authority import WorkBinding
+from hub.services.epic_plan_authority import ReviewOnlySuccessorBinding, WorkBinding
 
 
 class RemoteAuthority(BaseModel):
@@ -26,15 +27,149 @@ class RemoteAuthority(BaseModel):
 
     work_id: int = Field(gt=0)
     dispatch_id: int = Field(gt=0)
-    binding: WorkBinding
+    binding: WorkBinding | ReviewOnlySuccessorBinding
+
+
+PUBLIC_SNAPSHOT_REPOSITORY = "agentdrover/receipt-split-calculator"
+PUBLIC_SNAPSHOT_MEDIA_TYPE = "application/vnd.haiplane.public-review-snapshot.v1+json"
+_PUBLIC_SNAPSHOT_TASKS = {2377, 2378, 2379, 2380, 2518}
+
+
+class PublicSnapshotRefused(Exception):
+    """The public snapshot is outside the current bound review."""
+
+
+class PublicSnapshotDeferred(Exception):
+    """The existing recovery awaits its pinned source evidence before start."""
+
+
+def needs_public_snapshot(authority: bytes | None) -> bool:
+    try:
+        request = RemoteAuthority.model_validate_json(authority or b"")
+    except ValidationError:
+        return False
+    return isinstance(request.binding, ReviewOnlySuccessorBinding)
+
+
+async def _successor_snapshot_commit(
+    db: aiosqlite.Connection,
+    request: RemoteAuthority,
+    binding: ReviewOnlySuccessorBinding,
+) -> str:
+    from hub.services import epic_plan, epic_plan_review_only_successor
+
+    try:
+        allowed = await epic_plan_review_only_successor.allows_public_snapshot(
+            db, request.work_id, request.dispatch_id, binding
+        )
+    except epic_plan.PlanRefusal as exc:
+        if binding.attempt == 4 and exc.reason in {
+            "review_only_public_project_changed",
+            "review_only_ci_unverified",
+        }:
+            raise PublicSnapshotDeferred from None
+        raise PublicSnapshotRefused from None
+    except ValidationError:
+        raise PublicSnapshotRefused from None
+    if not allowed:
+        raise PublicSnapshotRefused
+    return binding.sha
+
+
+async def public_snapshot_commit(
+    db: aiosqlite.Connection, authority: bytes | None
+) -> str | None:
+    """Negotiate an alternate transport only for an active, immutable pilot source."""
+    from hub.services import (
+        epic_plan,
+        epic_plan_review_only,
+    )
+
+    try:
+        request = RemoteAuthority.model_validate_json(authority or b"")
+    except ValidationError:
+        raise PublicSnapshotRefused from None
+    binding = request.binding
+    recovery = isinstance(binding, ReviewOnlySuccessorBinding) and binding.attempt == 4
+    if binding.task_id not in _PUBLIC_SNAPSHOT_TASKS:
+        return None
+    task = await repo.get_task(db, binding.task_id)
+    if (
+        binding.phase != "review"
+        or binding.host != "local"
+        or task is None
+        or (task["status"], task["submission_generation"], task["submission_sha"])
+        != ("review", binding.generation, binding.sha)
+    ):
+        raise PublicSnapshotRefused
+    if not recovery:
+        project = await repo.resolve_project_for_task(db, binding.task_id)
+        if project is None or not _is_public_project(project, binding.project):
+            if isinstance(binding, ReviewOnlySuccessorBinding):
+                raise PublicSnapshotRefused
+            return None
+    if isinstance(binding, ReviewOnlySuccessorBinding):
+        return await _successor_snapshot_commit(db, request, binding)
+    try:
+        if await epic_plan_review_only.is_replacement(
+            db, binding.task_id, request.work_id
+        ):
+            candidate = await epic_plan_review_only.live_replacement(
+                db, request.work_id, request.dispatch_id, binding
+            )
+            if candidate is None:
+                raise PublicSnapshotRefused
+            if candidate[2] <= epic_plan._now():
+                raise PublicSnapshotRefused
+            return binding.sha
+        decision = await epic_plan.active_decision(db, task_id=binding.task_id)
+    except (epic_plan.PlanRefusal, ValidationError):
+        raise PublicSnapshotRefused from None
+    grant = subscription.grant(decision, binding)
+    work = await gates._one(
+        db,
+        """SELECT w.* FROM epic_plan_work w
+            JOIN review_dispatches r ON r.id=w.review_dispatch_id
+            WHERE w.id=? AND r.id=? AND r.status='active' AND r.channel='local'
+              AND r.task_id=w.task_id AND r.submission_generation=w.generation
+              AND r.reviewer_principal_id=w.principal_id""",
+        (request.work_id, request.dispatch_id),
+    )
+    if (
+        grant is None
+        or work is None
+        or not gates._matches_unsent_review(work, grant, request.dispatch_id)
+    ):
+        raise PublicSnapshotRefused
+    return binding.sha
+
+
+def _is_public_project(project, slug: str) -> bool:
+    return bool(
+        project["slug"] == slug
+        and project["repo"]
+        and git_ops.origin_matches_project(
+            "https://github.com/" + PUBLIC_SNAPSHOT_REPOSITORY,
+            project["repo"],
+            project["forge"],
+        )
+    )
 
 
 async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> bool:
-    from hub.services import epic_plan, epic_plan_review_only
+    from hub.services import (
+        epic_plan,
+        epic_plan_review_only,
+        epic_plan_review_only_successor,
+    )
 
     try:
         request = RemoteAuthority.model_validate_json(authority)
         binding = request.binding
+        if isinstance(binding, ReviewOnlySuccessorBinding):
+            return await epic_plan_review_only_successor.begin_send(
+                db, request.work_id, request.dispatch_id, binding
+            )
         if binding.phase != "review" or binding.host != "local":
             return False
         if await epic_plan_review_only.is_replacement(
@@ -59,12 +194,16 @@ async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> b
 async def confirm_published_remote_send(
     db: aiosqlite.Connection, authority: bytes
 ) -> bool:
-    from hub.services import epic_plan_review_only
+    from hub.services import epic_plan_review_only, epic_plan_review_only_successor
 
     try:
         request = RemoteAuthority.model_validate_json(authority)
     except ValidationError:
         return False
+    if isinstance(request.binding, ReviewOnlySuccessorBinding):
+        return await epic_plan_review_only_successor.confirm_published(
+            db, request.work_id, request.dispatch_id, request.binding
+        )
     if not await epic_plan_review_only.is_replacement(
         db, request.binding.task_id, request.work_id
     ):
@@ -325,10 +464,13 @@ async def run_review(
                 "маршрут подписочного ревью изменился или недоступен"
             )
             return None
-        fresh_prompt = await prompt_at_slot(prompt)
-        if fresh_prompt == prompt:
-            local_reviewer._REFUSAL.set("не удалось обновить код доставки отчёта")
-            return None
+        # A successor publishes the exact report code bound to its reservation.
+        fresh_prompt = prompt
+        if not isinstance(run.permit.grant.binding, ReviewOnlySuccessorBinding):
+            fresh_prompt = await prompt_at_slot(prompt)
+            if fresh_prompt == prompt:
+                local_reviewer._REFUSAL.set("не удалось обновить код доставки отчёта")
+                return None
         if configured_route() != run.route:
             local_reviewer._REFUSAL.set(
                 "маршрут подписочного ревью изменился или недоступен"

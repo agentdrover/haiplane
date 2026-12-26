@@ -29,7 +29,6 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.base import BaseHTTPMiddleware
 
 from hub import brand, config, models, services, skill_publish
 from hub.services import project_catalog
@@ -37,6 +36,7 @@ from hub.services.spec_context import linked_requirements, requirement_lines
 from hub import db as db_module
 from hub import repository as repo
 from hub.db import get_db, log_activity, write_transaction
+from hub.request_connection import RequestConnectionMiddleware
 from hub.version import get_app_version
 from hub.integrations.registry import plugins
 from hub.workflow_reference import lifecycle_map_lines
@@ -208,6 +208,7 @@ from hub.agent_passport_api import check_project_reader, router as agent_passpor
 from hub.decisions_api import router as decisions_router
 from hub.epic_plan_api import router as epic_plan_router
 from hub.epic_plan_cursor_api import router as cursor_worker_router
+from hub.merged_pr_api import router as merged_pr_router
 from hub.owner_minutes_api import router as owner_minutes_router
 from hub.verdict_evidence_api import router as verdict_evidence_router
 from hub.web_executor_slot import router as executor_slot_web_router
@@ -526,40 +527,6 @@ async def _provision_project_detached(app: FastAPI, pid: int, *, actor: str) -> 
         await conn.close()
 
 
-class RequestConnectionMiddleware(BaseHTTPMiddleware):
-    """Своё соединение с базой на каждый запрос (#1065).
-
-    Что это чинит. Общее соединение на процесс делили поллер, веб-роуты, REST
-    и MCP-телеметрия. Неявная транзакция на нём означает, что commit() одной
-    корутины фиксирует незакоммиченное другой — включая открытый SAVEPOINT.
-    Симптом наблюдался и записан в хабе: «sporadic HTTP 500s where the write
-    sometimes still landed». Пока соединение общее, это лечится только
-    дисциплиной: 165 вызовов .commit() против 13 взятий write-lock.
-
-    Соединение на запрос убирает саму возможность: чужого незакоммиченного на
-    этом соединении нет. Ручной лок после этого не нужен — очередь держит
-    сама база (WAL + busy_timeout), а не память исполнителя.
-
-    Транзакция не открывается здесь заранее: обработчики коммитят сами, и
-    каждый коммит теперь фиксирует ТОЛЬКО свою работу.
-    """
-
-    async def dispatch(self, request: Request, call_next):
-        dsn = getattr(request.app.state, "dsn", None)
-        if not dsn:
-            # Приложение подняли без DSN — соединения на запрос нет, и
-            # обработчики уедут на app.state.db через _db(). Так работают
-            # прямые вызовы из web.py и часть тестов.
-            return await call_next(request)
-        conn = await db_module.connect(dsn)
-        request.state.db = conn
-        try:
-            return await call_next(request)
-        finally:
-            request.state.db = None
-            await conn.close()
-
-
 app = FastAPI(title=brand.PRODUCT_TITLE, version=get_app_version(), lifespan=lifespan)
 # Добавлен первым — значит выполняется последним, уже после аутентификации:
 # соединение открывается только для запроса, который дошёл до обработчика, а
@@ -581,6 +548,7 @@ app.include_router(decisions_router)
 app.include_router(agent_passport_router)
 app.include_router(epic_plan_router)
 app.include_router(cursor_worker_router)
+app.include_router(merged_pr_router)
 app.include_router(owner_minutes_router)
 app.include_router(executor_host_router)
 app.include_router(role_host_router)

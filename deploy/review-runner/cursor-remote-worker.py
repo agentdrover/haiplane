@@ -7,23 +7,30 @@ import argparse
 import asyncio
 import contextlib
 import fcntl
+import gzip
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import logging
 import os
 import re
 import secrets
 import signal
+import ssl
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
+import zlib
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ENDPOINT = "https://agenthai.ru/api/subscription-review-runner/v1"
 JOB = re.compile(r"job-[0-9a-f]{16}")
@@ -40,6 +47,12 @@ SCRATCH = "/var/lib/haiplane-cursor-scratch"
 REMOTE_TIMEOUT = 12
 HEARTBEAT_INTERVAL = 5
 LOG = logging.getLogger("cursor-remote-worker")
+PUBLIC_SNAPSHOT_MEDIA_TYPE = "application/vnd.haiplane.public-review-snapshot.v1+json"
+PUBLIC_SNAPSHOT_REPOSITORY = "agentdrover/receipt-split-calculator"
+PUBLIC_SNAPSHOT_HOST = "codeload.github.com"
+PUBLIC_SNAPSHOT_LIMIT = PARTS["snapshot"][1]
+PUBLIC_SNAPSHOT_START_RESERVE = 30
+PUBLIC_SNAPSHOT_FETCH_ARG = "--fetch-public-snapshot"
 
 
 class HubUnavailable(Exception):
@@ -50,35 +63,217 @@ class JobRefused(Exception):
     """Hub positively refused the requested operation."""
 
 
+class PublicSnapshotReference(NamedTuple):
+    commit: str
+    size: int
+    sha256: str
+
+
+def _read_public_reference(raw: bytes) -> PublicSnapshotReference:
+    value = json.loads(raw)
+    if not isinstance(value, dict) or set(value) != {
+        "repository",
+        "commit",
+        "size",
+        "sha256",
+    }:
+        raise ValueError("invalid public snapshot descriptor")
+    commit, size, digest = value["commit"], value["size"], value["sha256"]
+    if (
+        value["repository"] != PUBLIC_SNAPSHOT_REPOSITORY
+        or not isinstance(commit, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", commit)
+        or type(size) is not int
+        or not 0 < size <= PUBLIC_SNAPSHOT_LIMIT
+        or not isinstance(digest, str)
+        or not IDENTITY.fullmatch(digest)
+    ):
+        raise ValueError("out of scope public snapshot descriptor")
+    return PublicSnapshotReference(commit, size, digest)
+
+
+def _public_budget(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("public snapshot deadline")
+    return remaining
+
+
+def _public_remaining(deadline: float) -> float:
+    return min(_public_budget(deadline), REMOTE_TIMEOUT)
+
+
+def _download_public_archive(commit: str, deadline: float) -> bytes:
+    # DNS resolution can outlive a socket timeout. Bound the whole transfer
+    # from a separate process so timeout also terminates a blocked resolver.
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(Path(__file__).resolve()),
+                PUBLIC_SNAPSHOT_FETCH_ARG,
+                commit,
+            ],
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_public_budget(deadline),
+            check=True,
+        )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        raise OSError("public snapshot transfer failed") from exc
+    return result.stdout
+
+
+def _read_public_archive(commit: str) -> bytes:
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("invalid public snapshot commit")
+    connection = http.client.HTTPSConnection(
+        PUBLIC_SNAPSHOT_HOST,
+        timeout=REMOTE_TIMEOUT,
+        context=ssl.create_default_context(),
+    )
+    with contextlib.closing(connection):
+        connection.request(
+            "GET",
+            f"/{PUBLIC_SNAPSHOT_REPOSITORY}/tar.gz/{commit}",
+            headers={"Accept-Encoding": "identity"},
+        )
+        with contextlib.closing(connection.getresponse()) as response:
+            if response.status != 200:
+                raise ValueError("public snapshot HTTP status")
+            packed = io.BytesIO()
+            while block := response.read1(
+                min(65536, PUBLIC_SNAPSHOT_LIMIT + 1 - packed.tell())
+            ):
+                packed.write(block)
+                if packed.tell() > PUBLIC_SNAPSHOT_LIMIT:
+                    raise ValueError("compressed public snapshot exceeds limit")
+            return packed.getvalue()
+
+
+def _repack_public_archive(
+    packed: bytes, reference: PublicSnapshotReference, deadline: float
+) -> bytes:
+    with gzip.GzipFile(fileobj=io.BytesIO(packed)) as compressed:
+        archive = compressed.read(PUBLIC_SNAPSHOT_LIMIT + 1)
+    if len(archive) > PUBLIC_SNAPSHOT_LIMIT:
+        raise ValueError("uncompressed public snapshot exceeds limit")
+    root = f"{PUBLIC_SNAPSHOT_REPOSITORY.split('/')[-1]}-{reference.commit}"
+    out = io.BytesIO()
+    with (
+        tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as source,
+        tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as target,
+    ):
+        for member in source:
+            _public_remaining(deadline)
+            if member.isdir() and member.name.rstrip("/") == root:
+                continue
+            prefix = root + "/"
+            if not member.name.startswith(prefix):
+                raise ValueError("public snapshot archive root")
+            name = member.name[len(prefix) :]
+            if not name or any(part in {"", ".", ".."} for part in name.split("/")):
+                raise ValueError("public snapshot archive path")
+            if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+                continue
+            entry = tarfile.TarInfo(name)
+            entry.type = tarfile.DIRTYPE if member.isdir() else tarfile.REGTYPE
+            entry.mode = 0o755 if member.isdir() else 0o644
+            entry.size = 0 if member.isdir() else member.size
+            try:
+                # The Hub's canonical USTAR repack also omits overlong names.
+                entry.tobuf(format=tarfile.USTAR_FORMAT)
+            except ValueError:
+                continue
+            if target.offset + 512 + entry.size > reference.size:
+                raise ValueError("canonical public snapshot exceeds expected size")
+            target.addfile(
+                entry, source.extractfile(member) if member.isfile() else None
+            )
+    return out.getvalue()
+
+
+def _public_snapshot(raw: bytes, start_before: int) -> bytes:
+    deadline = time.monotonic() + (
+        start_before - time.time() - PUBLIC_SNAPSHOT_START_RESERVE
+    )
+    try:
+        ref = _read_public_reference(raw)
+        packed = _download_public_archive(ref.commit, deadline)
+        result = _repack_public_archive(packed, ref, deadline)
+        if len(result) != ref.size or hashlib.sha256(result).hexdigest() != ref.sha256:
+            raise ValueError("public snapshot digest or size mismatch")
+        _public_remaining(deadline)
+        return result
+    except (
+        OSError,
+        EOFError,
+        RecursionError,
+        ValueError,
+        tarfile.TarError,
+        http.client.HTTPException,
+        zlib.error,
+    ) as exc:
+        LOG.warning("cursor public snapshot unavailable: %s", type(exc).__name__)
+        raise HubUnavailable from None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: Any) -> None:
         return None
 
 
 class Hub:
-    def __init__(self, credential: str):
+    def __init__(
+        self, credential: str, *, public_snapshot: Callable[[bytes], None] | None = None
+    ):
         self._credential = credential
+        self.public_snapshot = public_snapshot
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect()
         )
 
     def _request(
-        self, action: str, payload: dict[str, Any], limit: int
-    ) -> tuple[bytes, str]:
+        self,
+        action: str,
+        payload: dict[str, Any],
+        limit: int,
+        *,
+        accept_public: bool = False,
+    ) -> tuple[bytes, str, str]:
+        headers = {
+            "Authorization": f"Bearer {self._credential}",
+            "Content-Type": "application/json",
+        }
+        if accept_public:
+            headers["Accept"] = PUBLIC_SNAPSHOT_MEDIA_TYPE
         request = urllib.request.Request(
             ENDPOINT,
             data=json.dumps({"action": action, **payload}, ensure_ascii=False).encode(),
-            headers={
-                "Authorization": f"Bearer {self._credential}",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             method="POST",
         )
         try:
             with self._opener.open(request, timeout=REMOTE_TIMEOUT) as response:
                 if response.status != 200:
                     raise HubUnavailable
-                result = response.read(limit + 1)
+                media = response.headers.get("Content-Type", "").partition(";")[0]
+                if media == PUBLIC_SNAPSHOT_MEDIA_TYPE:
+                    if not accept_public:
+                        raise HubUnavailable
+                    limit = min(limit, 4096)
+                    try:
+                        result = response.read(limit + 1)
+                    except (OSError, http.client.HTTPException):
+                        raise JobRefused from None
+                    if len(result) > limit:
+                        raise JobRefused
+                else:
+                    result = response.read(limit + 1)
                 digest = response.headers.get("X-Content-SHA256", "")
         except urllib.error.HTTPError as exc:
             with exc:
@@ -89,10 +284,10 @@ class Hub:
             raise HubUnavailable from None
         if len(result) > limit:
             raise HubUnavailable
-        return result, digest
+        return result, digest, media
 
     def call(self, action: str, **payload: Any) -> dict[str, Any]:
-        raw, _ = self._request(action, payload, 4096)
+        raw, _, _ = self._request(action, payload, 4096)
         try:
             result = json.loads(raw)
         except (ValueError, UnicodeError):
@@ -103,9 +298,26 @@ class Hub:
             raise HubUnavailable
         return result
 
-    def input(self, *, part: str, **identity: str) -> bytes:
-        raw, digest = self._request("input", {"part": part, **identity}, PARTS[part][1])
-        if hashlib.sha256(raw).hexdigest() != digest:
+    def input(
+        self, *, part: str, start_before: int | None = None, **identity: str
+    ) -> bytes:
+        raw, digest, media = self._request(
+            "input",
+            {"part": part, **identity},
+            PARTS[part][1],
+            accept_public=part == "snapshot" and self.public_snapshot is not None,
+        )
+        valid_digest = hashlib.sha256(raw).hexdigest() == digest
+        if media == PUBLIC_SNAPSHOT_MEDIA_TYPE:
+            if not valid_digest or start_before is None or self.public_snapshot is None:
+                raise JobRefused
+            try:
+                snapshot = _public_snapshot(raw, start_before)
+            except HubUnavailable:
+                raise JobRefused from None
+            self.public_snapshot(snapshot)
+            return snapshot
+        if not valid_digest:
             raise HubUnavailable
         return raw
 
@@ -179,9 +391,20 @@ class Worker:
 
     def _prepare(self, job: Path, identity: dict[str, str]) -> None:
         self.hub.call("claim", **identity)
-        for part, (name, _limit) in PARTS.items():
-            _durable_write(job / name, self.hub.input(part=part, **identity))
         try:
+            for part, (name, _limit) in PARTS.items():
+                if part == "snapshot" and getattr(self.hub, "public_snapshot", False):
+                    raw = self.hub.input(
+                        part=part,
+                        job=identity["job"],
+                        nonce=identity["nonce"],
+                        start_before=self._deadline(job),
+                    )
+                else:
+                    raw = self.hub.input(
+                        part=part, job=identity["job"], nonce=identity["nonce"]
+                    )
+                _durable_write(job / name, raw)
             self._deadline(job)
         except self.runner.JobRejected:
             raise JobRefused from None
@@ -324,6 +547,30 @@ def _assert_de() -> None:
         raise ValueError("Cursor worker must run inside the Amnezia DE namespace")
 
 
+def _snapshot_validator(runner: Any, cfg: Any) -> Callable[[bytes], None]:
+    unpacker = runner.load_unpacker(
+        cfg.snapshot_unpacker or runner.default_unpacker_path(),
+        cfg.unpacker_trusted_uid,
+    )
+    limits = unpacker.Limits(
+        max_bytes=cfg.snapshot_max_bytes,
+        max_entries=cfg.snapshot_max_entries,
+        max_depth=cfg.snapshot_max_depth,
+    )
+
+    def validate(snapshot: bytes) -> None:
+        if len(snapshot) > limits.max_bytes:
+            LOG.warning("cursor public snapshot exceeds the unpacker size limit")
+            raise JobRefused
+        try:
+            unpacker.scan_archive(io.BytesIO(snapshot), len(snapshot), limits)
+        except unpacker.SnapshotRefused as exc:
+            LOG.warning("cursor public snapshot refused: %s", exc.reason)
+            raise JobRefused from None
+
+    return validate
+
+
 async def _serve(worker: Worker) -> None:
     task = asyncio.current_task()
     if task is not None:
@@ -341,6 +588,7 @@ def main() -> int:
     parser.add_argument("--credential", type=Path, required=True)
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--account-fingerprint", required=True)
+    parser.add_argument("--public-snapshot", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     _assert_de()
@@ -358,7 +606,8 @@ def main() -> int:
     cfg = runner.load_config(os.environ)
     if not cfg.subscription_terms_fingerprint or cfg.scratch != SCRATCH:
         raise ValueError("dedicated Cursor terms and scratch directory are required")
-    hub = Hub(_credential(args.credential))
+    validator = _snapshot_validator(runner, cfg) if args.public_snapshot else None
+    hub = Hub(_credential(args.credential), public_snapshot=validator)
     worker = Worker(args.state, hub, runner, cfg, args.account_fingerprint)
     fd = os.open(
         args.state / "worker.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
@@ -372,4 +621,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == PUBLIC_SNAPSHOT_FETCH_ARG:
+        sys.stdout.buffer.write(_read_public_archive(sys.argv[2]))
+        raise SystemExit(0)
     raise SystemExit(main())

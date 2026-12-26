@@ -360,6 +360,79 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
     ).status_code == 409
 
 
+async def test_snapshot_reference_is_opt_in_bound_and_compatible(
+    client, tmp_path, monkeypatch
+):
+    secret = "e" * 64
+    headers = {"Authorization": f"Bearer {secret}"}
+    path = config.CURSOR_REVIEW_WORKER_PATH
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_WORKER_KEY", secret)
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", str(tmp_path))
+    profile = SimpleNamespace(evidence=lambda: SimpleNamespace(terms_fingerprint=TERMS))
+    monkeypatch.setattr(
+        cursor.subscription,
+        "configured_profiles",
+        lambda: SimpleNamespace(review=profile),
+    )
+    eligibility = AsyncMock(side_effect=["a" * 40, None, cursor.PublicSnapshotRefused])
+    monkeypatch.setattr(cursor, "public_snapshot_commit", eligibility)
+    job = submit(tmp_path, authority=b"fixture authority")
+    assert remote.claim(tmp_path, job, FIRST, TERMS, NOW)
+    payload = {"action": "input", "part": "snapshot", "job": job, "nonce": FIRST}
+    offered = {**headers, "Accept": cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE}
+
+    monkeypatch.delenv("HAIPLANE_EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT", raising=False)
+    disabled = await client.post(path, json=payload, headers=offered)
+    assert disabled.status_code == 200 and disabled.content == b"fixture archive"
+    monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT", "1")
+    legacy = await client.post(path, json=payload, headers=headers)
+    assert legacy.status_code == 200 and legacy.content == b"fixture archive"
+    eligibility.assert_not_awaited()
+    wrong = await client.post(path, json={**payload, "nonce": SECOND}, headers=offered)
+    assert wrong.status_code == 409
+    assert wrong.json() == {"detail": {"reason": "cursor_worker_input_refused"}}
+    eligibility.assert_not_awaited()
+
+    public = await client.post(path, json=payload, headers=offered)
+    assert public.headers["Content-Type"] == cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
+    assert public.headers["X-Content-SHA256"] == sha256(public.content).hexdigest()
+    assert public.json() == {
+        "repository": "agentdrover/receipt-split-calculator",
+        "commit": "a" * 40,
+        "size": len(legacy.content),
+        "sha256": sha256(legacy.content).hexdigest(),
+    }
+    fallback = await client.post(path, json=payload, headers=offered)
+    assert fallback.content == legacy.content
+    revoked = await client.post(path, json=payload, headers=offered)
+    assert revoked.status_code == 409
+    assert not (tmp_path / job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+    revoked_during_read = False
+    read_input = remote.read_input
+
+    def read_and_revoke(path, job, nonce, part, terms, now):
+        nonlocal revoked_during_read
+        data = read_input(path, job, nonce, part, terms, now)
+        if part == "snapshot":
+            revoked_during_read = True
+        return data
+
+    async def current_eligibility(_db, _authority):
+        if revoked_during_read:
+            raise cursor.PublicSnapshotRefused
+        return "a" * 40
+
+    monkeypatch.setattr(remote, "read_input", read_and_revoke)
+    monkeypatch.setattr(cursor, "public_snapshot_commit", current_eligibility)
+    raced = await client.post(path, json=payload, headers=offered)
+    assert revoked_during_read
+    assert raced.status_code == 409
+    assert raced.json() == {
+        "detail": {"reason": "cursor_worker_public_snapshot_refused"}
+    }
+
+
 @pytest.mark.asyncio
 async def test_same_hub_review_waits_for_de_and_then_accepts_receipt(
     monkeypatch, tmp_path

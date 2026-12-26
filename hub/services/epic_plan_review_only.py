@@ -186,6 +186,9 @@ async def _live_source(db, approval: aiosqlite.Row) -> source.Source:
     )
     if context.snapshot.version != view.version:
         raise epic_plan.PlanRefusal("review_only_signature_mismatch")
+    current = await _require_approval(db, view.snapshot.task_id, view.version)
+    if current["revoked_at"] or current["started_at"]:
+        raise epic_plan.PlanRefusal("review_only_closed")
     _check_expiry(view.snapshot.expires_at)
     return context
 
@@ -278,19 +281,29 @@ async def dispatch(
     _check_owner(row, owner)
     if row["replacement_dispatch_id"] is not None:
         return await _view_with_dispatch(db, row)
-    context = await _live_source(db, row)
-    snapshot = context.snapshot
-    order = await cursor.prepare_bound_order(
-        db,
-        context.task,
-        context.task["branch"],
-        snapshot.generation,
-        context.dispatch["profile"],
-        snapshot.reviewer_principal_id,
-        snapshot.model,
-    )
-    if order is None or db.in_transaction:
-        raise epic_plan.PlanRefusal("review_only_snapshot_unavailable")
+    try:
+        context = await _live_source(db, row)
+        snapshot = context.snapshot
+        order = await cursor.prepare_bound_order(
+            db,
+            context.task,
+            context.task["branch"],
+            snapshot.generation,
+            context.dispatch["profile"],
+            snapshot.reviewer_principal_id,
+            snapshot.model,
+        )
+        if order is None or db.in_transaction:
+            raise epic_plan.PlanRefusal("review_only_snapshot_unavailable")
+    except epic_plan.PlanRefusal as exc:
+        if exc.reason != "review_only_pre_send_unproven" or db.in_transaction:
+            raise
+        # Another request may have linked its order during the preflight.
+        current = await _require_approval(db, task_id, version)
+        _check_owner(current, owner)
+        if current["replacement_dispatch_id"] is None:
+            raise
+        return await _view_with_dispatch(db, current)
     async with write_transaction(db):
         owner = await epic_plan._authorize(db, identity)
         row = await _require_approval(db, task_id, version)
@@ -366,6 +379,24 @@ async def _matching_replacement(
     return work if work and spend.binding_of(work) == binding else None
 
 
+async def live_replacement(
+    db, work_id: int, dispatch_id: int, binding: authority.WorkBinding
+) -> tuple[aiosqlite.Row, aiosqlite.Row, datetime] | None:
+    """Read the exact still-eligible replacement without reserving a model send."""
+    approval = await source.one(
+        db, "SELECT * FROM epic_plan_review_only_approvals WHERE work_id=?", (work_id,)
+    )
+    if approval is None:
+        return None
+    work = await _matching_replacement(db, approval, binding, dispatch_id)
+    if work is None:
+        return None
+    context = await _live_source(db, approval)
+    if _grant(context.snapshot).binding != binding:
+        return None
+    return approval, work, context.snapshot.expires_at
+
+
 async def begin_send(
     db, work_id: int, dispatch_id: int, binding: authority.WorkBinding
 ) -> bool:
@@ -373,21 +404,12 @@ async def begin_send(
         return False
     try:
         async with write_transaction(db):
-            approval = await source.one(
-                db,
-                "SELECT * FROM epic_plan_review_only_approvals WHERE work_id=?",
-                (work_id,),
-            )
-            if approval is None:
+            candidate = await live_replacement(db, work_id, dispatch_id, binding)
+            if candidate is None:
                 return False
-            work = await _matching_replacement(db, approval, binding, dispatch_id)
-            if work is None:
-                return False
-            context = await _live_source(db, approval)
-            if _grant(context.snapshot).binding != binding:
-                return False
+            approval, work, expires_at = candidate
             started_at = epic_plan._now()
-            if context.snapshot.expires_at <= started_at:
+            if expires_at <= started_at:
                 return False
             await db.execute(
                 "UPDATE epic_plan_review_only_approvals SET started_at=? WHERE version=?",

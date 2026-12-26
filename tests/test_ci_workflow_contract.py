@@ -194,8 +194,7 @@ def test_mutations_and_baseline_skip_branch_sync_and_non_task_prs(tmp_path) -> N
     assert "mutations-outcome" not in sent and "baseline-outcome" not in sent
     assert sent["event-action"] == "${{ github.event.action }}"
 
-    # What must NOT change: the deploy dependency and the tree-dedup scope.
-    assert _doc()["jobs"]["deploy"]["needs"] == "test"
+    assert "test" in _doc()["jobs"]["deploy"]["needs"]
     assert _steps("treedup")["treedup"]["if"] == "${{ github.event_name == 'push' }}"
 
 
@@ -254,11 +253,11 @@ def _uv_versions() -> dict[str, str]:
 
 def test_the_deploy_ships_hashed_lock_exports() -> None:
     """AC-3 (#1620): deploy ставит закреплённый uv и Python 3.11, проверяет lock и
-    экспортирует два хешированных набора ДО rsync; needs и условие main не тронуты;
+    экспортирует два хешированных набора до rsync и ждёт тесты;
     test-задание ставит ровно закоммиченный lock; версия uv одна во всех местах."""
     doc = _doc()
     deploy = doc["jobs"]["deploy"]
-    assert deploy["needs"] == "test"
+    assert "test" in deploy["needs"]
     # #1796: the condition carries its own status check (see the AC-1 test).
     assert "github.event_name == 'push'" in deploy["if"]
     assert "github.ref == 'refs/heads/main'" in deploy["if"]
@@ -525,7 +524,7 @@ def test_the_suite_runs_in_three_shards_and_one_job_reports() -> None:
     # would skip it, and a skipped required check can count as passed.
     assert test["if"] == "${{ always() }}"
     assert "!cancelled()" not in test["if"] and "always()" in test["if"]
-    assert jobs["deploy"]["needs"] == "test"
+    assert "test" in jobs["deploy"]["needs"]
 
     # The report artifact and the AC collection live in job test and nowhere
     # else; job evidence uploads its own intermediate artifact (#1785).
@@ -993,7 +992,7 @@ def test_static_failure_turns_test_job_red() -> None:
     ), "only a cancelled run ends in the last step"
     # A static job in the needs of the one required check; deploy reads test.
     assert "static" in test["needs"]
-    assert _doc()["jobs"]["deploy"]["needs"] == "test"
+    assert "test" in _doc()["jobs"]["deploy"]["needs"]
 
 
 def test_ran_commands_and_checks_come_from_static() -> None:
@@ -1341,16 +1340,12 @@ def _job_condition_holds(
     event: str,
     ref: str,
     cancelled: bool = False,
+    delivery_mode: str = "",
+    selected_target: str = "a12",
+    run_attempt: str = "1",
+    selected_attempt: str = "1",
 ) -> bool:
-    """Evaluate a job-level ``if`` the way GitHub does, over the real job graph.
-
-    Supported subset (#1800): single-quoted literals; github.event_name,
-    github.ref, needs.<job>.result; success()/failure()/cancelled()/always();
-    ``!``, ``==``, ``!=``, ``&&``, ``||`` and parentheses, with GitHub's
-    precedence and case-insensitive string comparison. Anything else raises.
-    A condition with no status function gets an implicit success(): every
-    transitive ancestor in ``needs`` must have the result "success".
-    """
+    """Evaluate the deploy condition over the real job graph and routing context."""
     jobs = _doc()["jobs"]
 
     def ancestors(name: str) -> set[str]:
@@ -1366,8 +1361,12 @@ def _job_condition_holds(
     parents = ancestors(job)
     success = all(results[a] == "success" for a in parents)
     env: dict[str, object] = {"github.event_name": event, "github.ref": ref}
-    # GitHub puts only the DIRECT dependencies into the needs context
     env.update({f"needs.{name}.result": results[name] for name in direct})
+    env["vars.HUB_DELIVERY_MODE"] = delivery_mode
+    env["github.run_attempt"] = run_attempt
+    if "delivery-route" in direct:
+        env["needs.delivery-route.outputs.target"] = selected_target
+        env["needs.delivery-route.outputs.attempt"] = selected_attempt
     calls = {
         "success()": success,
         "failure()": any(results[a] == "failure" for a in parents),
@@ -1385,6 +1384,7 @@ def _job_condition_holds(
 
 def _deploy_cases(condition: str) -> dict[str, bool]:
     ok = {
+        "delivery-route": "success",
         "treedup": "success",
         "pytest": "success",
         "evidence": "skipped",
@@ -1443,6 +1443,7 @@ def test_the_pre_1796_condition_skipped_the_deploy() -> None:
 # ---- #1800: the evaluator refuses what GitHub would not mean ------------------
 
 _OK = {
+    "delivery-route": "success",
     "treedup": "success",
     "pytest": "success",
     "evidence": "success",

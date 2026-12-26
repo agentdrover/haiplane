@@ -28,31 +28,28 @@ import time
 from contextlib import contextmanager
 from typing import Any, Awaitable, Iterator
 
-from hub import commit_scope, config
-from hub.db import fetchall
+from hub import commit_scope, config, repository_pr_intake
 from hub import repository as repo
-from hub.services.behavior_snapshot import for_brief as behavior_snapshot_for_brief
-from hub.services.outcome_ownership import ownership_for_task
-from hub.services.outcomes import outcome_status_for_task
-from hub.integrations.registry import plugins
 from hub.cause_task_view import CauseTaskView
+from hub.db import fetchall
+from hub.integrations.registry import plugins
 from hub.models import (
     ACLocatorResolution,
     ACTestResultView,
     BaseMergeState,
-    CallSiteEntry,
-    CatalogueRuleView,
-    CallSiteSection,
-    OnlyTestsOutcomeView,
-    ProfileDowngradeView,
     BriefTimings,
+    CallSiteEntry,
+    CallSiteSection,
+    CatalogueRuleView,
     CIRunReportState,
     DiffBaseState,
     EvidenceCoverage,
     LiveCheckState,
+    OnlyTestsOutcomeView,
+    ProfileDowngradeView,
     ReviewBrief,
-    ReviewerHarnessSkill,
     ReviewCircleView,
+    ReviewerHarnessSkill,
     SelfReviewWarning,
     TaskProjectRef,
     TaskStatus,
@@ -66,16 +63,19 @@ from hub.services import (
     review_evidence,
 )
 from hub.services.ac_tests import current_ac_test_results
-from hub.services.evidence_states import downgrade_rules
+from hub.services.behavior_snapshot import for_brief as behavior_snapshot_for_brief
 from hub.services.brief_failure import BriefFailure, failure_from, scrub_strings
 from hub.services.ci_report import PROVENANCE_NOTE, ci_report_state, stored_provenance
+from hub.services.evidence_states import downgrade_rules
+from hub.services.outcome_ownership import ownership_for_task
+from hub.services.outcomes import outcome_status_for_task
 from hub.services.result_kind import automation_not_applicable
 from hub.services.review_availability import generation_review
 from hub.services.rule_catalogue import rules_for_areas
 from hub.services.statement_freshness import statement_freshness
-from hub.services.validation_standing import validation_standing
 from hub.services.task_diff import _is_missing
 from hub.services.test_existence import resolve_locators_at_ref
+from hub.services.validation_standing import validation_standing
 
 log = logging.getLogger("hub")
 
@@ -719,6 +719,28 @@ async def _locator_resolution(
     return [ACLocatorResolution(**r) for r in resolved]
 
 
+def _registered_pr_diff(intake, task_view, diff_base):
+    """Use the registered PR and immutable refs for all parts of its diff."""
+    snapshot = json.loads(intake["snapshot"])
+    repository, number = snapshot["target"]["repository"], snapshot["number"]
+    review_head = snapshot["head"]
+    base_sha = snapshot["merge"].get("pr_base_sha") or ""
+    exact = (
+        intake["generation"] == task_view.submission_generation
+        and review_head == task_view.submission_sha
+    )
+    diff_command = f"gh pr diff {number} --repo {repository}" if exact else ""
+    if exact and base_sha:
+        diff_base = {
+            "base": base_sha,
+            "sha": base_sha,
+            "state": review_evidence.BASE_RESOLVED,
+            "source": "registered external pull request",
+            "reason": "",
+        }
+    return diff_command, diff_base
+
+
 async def build_review_brief(
     db,
     task_id: int,
@@ -790,6 +812,9 @@ async def build_review_brief(
         ),
     )
     diff_command = review_evidence.diff_command_for(diff_base, task_view.branch or "")
+    intake = await repository_pr_intake.registered(db, task_id)
+    if intake:
+        diff_command, diff_base = _registered_pr_diff(intake, task_view, diff_base)
 
     # #1266 (round 2 fix, c0babbdf6d557c91): the report is built ONCE, by
     # review_evidence.review_report() below — it already fills is_current,
@@ -830,8 +855,12 @@ async def build_review_brief(
     # itself, not as "nothing moved". Costs one fetch, and only when there is
     # a pinned submission to compare against.
     submission_sha = (task_view.submission_sha or "").strip()
-    current_tip, tip_reason = await _brief_branch_tip(
-        db, task_id, task_view.branch or "", submission_sha, observe_only, timer
+    current_tip, tip_reason = (
+        ("", "Объект ревью — закреплённый head внешнего PR.")
+        if intake
+        else await _brief_branch_tip(
+            db, task_id, task_view.branch or "", submission_sha, observe_only, timer
+        )
     )
     # #1334: the classification is one function, shared with the review
     # queue — which feeds it the tip the hub last observed instead of a fetch.
@@ -858,12 +887,18 @@ async def build_review_brief(
     # answers `unknown` with a reason when that is not available. Silence here
     # would read as "no other call sites", which is the very mistake the
     # section exists to catch.
-    call_sites_section = await timer.run(
-        "call_sites",
-        build_call_sites_section(
-            db, task_id, task_view, diff_base, observe_only=observe_only
-        ),
-    )
+    if intake:
+        call_sites_section = CallSiteSection(
+            status=call_sites.UNKNOWN,
+            reason="Для анализа вызовов нужен снимок закреплённого коммита внешнего PR.",
+        )
+    else:
+        call_sites_section = await timer.run(
+            "call_sites",
+            build_call_sites_section(
+                db, task_id, task_view, diff_base, observe_only=observe_only
+            ),
+        )
 
     # #507: recorded pass/fail of each test-AC for the current generation.
     ac_result_rows = await ci_contract.drop_stale_results(

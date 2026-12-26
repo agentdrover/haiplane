@@ -29,12 +29,11 @@ from hub import repository as repo
 from hub.db import write_transaction
 from hub.hub_instance import mutation_activity_detail
 from hub.models import TaskUpdateCreate, TaskUpdateView
-from hub.services import critic_orders
+from hub.services import critic_orders, prevention_gate
 from hub.services import lifecycle as lc
 from hub.services.done_hold import hold_done_report
 from hub.services.orchestration import defer_completions
 from hub.services.resubmission_guard import stop_empty_done
-from hub.services import prevention_gate
 
 log = logging.getLogger("hub")
 
@@ -145,6 +144,11 @@ async def _route_pending_report(
     db: aiosqlite.Connection, task: dict[str, Any], body: TaskUpdateCreate
 ) -> None:
     """done на pending_report: в review (Universal Review Gate) или сразу completed."""
+    from hub.services.merged_pr_intake import require_registered_done_approval
+
+    if await require_registered_done_approval(db, task):
+        await lc.transition_after_agent_done(db, task, has_done=True)
+        return
     task_id = int(task["id"])
     # #1783: и этот вход — сдача; пустую пересдачу после «на доработку» не пускаем.
     if await stop_empty_done(db, task):
