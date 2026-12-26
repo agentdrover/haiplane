@@ -638,3 +638,38 @@ async def test_cancel_pending_begin_leaves_no_transaction(stand, monkeypatch):
         assert not await database.fetchall(other, "SELECT 1 FROM k8_window_requests")
         assert not other.in_transaction
         assert (await s.shadow().submit(other, s.a, BODY)).state == "queued"
+
+
+@pytest.mark.parametrize("step", ["sampling", "first_decision", "retry"])
+async def test_timeout_audit_retains_observation_context(stand, monkeypatch, step):
+    s = stand
+    arb = s.shadow()
+    await arb.submit(s.db, s.a, BODY)
+    s.now += 119_999
+    await s.facts(inventory={"complete": 0})
+    original = windows._evidence
+
+    async def delayed_sample(*args, **kwargs):
+        s.now += 1
+        return await original(*args, **kwargs)
+
+    if step == "sampling":
+        monkeypatch.setattr(windows, "_evidence", delayed_sample)
+        await arb.decide(s.db, s.a)
+    elif step == "retry":
+        await arb.decide(s.db, s.a)
+        s.now += 1
+        await arb.submit(s.db, s.a, BODY)
+    else:
+        s.now += 1
+        await arb.decide(s.db, s.a)
+    record = (await s.audit())[-1]
+    assert (record["state"], record["reason"]) == ("timeout", "owner_required")
+    if step == "sampling":
+        assert record["observation"] == "unknown_inventory"
+        assert record["versions"]["inventory"] == 1
+    else:
+        assert record["observation"] == "not_sampled"
+        assert record["previous_reason"] == (
+            "unknown_inventory" if step == "retry" else "submitted"
+        )

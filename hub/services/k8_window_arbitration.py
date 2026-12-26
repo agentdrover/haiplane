@@ -133,6 +133,8 @@ async def _record(
     reason: str,
     now: int,
     versions: dict[str, int] | None = None,
+    *,
+    observation: str | None = None,
 ) -> Prediction:
     actor.require_live(now)
     number = row["id"]
@@ -157,6 +159,11 @@ async def _record(
         "session_id": row["session_id"],
         "versions": versions or {},
     }
+    if state == "timeout":
+        # If time ran out before sampling, do not promote an earlier
+        # observation to a current fact or silently lose the waiting reason.
+        detail["previous_reason"] = row["reason"]
+        detail["observation"] = observation or "not_sampled"
     await admin.write_audit(
         db,
         actor_id=actor.principal_id,
@@ -445,7 +452,16 @@ class K8WindowArbitration:
             now = facts.now
             # The write lock freezes membership and revocation, not the clock.
             if expired := _expired(row, now):
-                return await _record(db, actor, row, expired.state, expired.reason, now)
+                return await _record(
+                    db,
+                    actor,
+                    row,
+                    expired.state,
+                    expired.reason,
+                    now,
+                    facts.versions,
+                    observation=facts.reason,
+                )
             if not _unexpired(author.expires_at, now):
                 return await _record(db, actor, row, "revoked", "access_denied", now)
             if facts.reason != "clear":
