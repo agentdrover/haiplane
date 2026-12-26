@@ -124,26 +124,32 @@ async def _authorize(
     return Access(await target_for_task(db, task_id), claim)
 
 
-async def exchange(
-    db: aiosqlite.Connection,
-    task_id: int,
-    identity: TokenIdentity,
-    body: HandoffWrite | None = None,
-) -> Handoff:
+async def _snapshot(
+    db: aiosqlite.Connection, task_id: int, identity: TokenIdentity, write: bool
+) -> Access:
     # Bind the claim, ancestry and policy to one read snapshot. End it
     # before HTTP so concurrent writers never wait for the notes service.
     own_snapshot = not db.in_transaction
     if own_snapshot:
         await db.execute("BEGIN")
     try:
-        access = await _authorize(db, task_id, identity, body is not None)
+        return await _authorize(db, task_id, identity, write)
     finally:
         if own_snapshot:
             await db.rollback()
+
+
+async def exchange(
+    db: aiosqlite.Connection,
+    task_id: int,
+    identity: TokenIdentity,
+    body: HandoffWrite | None = None,
+) -> Handoff:
+    access = await _snapshot(db, task_id, identity, body is not None)
     target = access.target
     if body is None:
         note = await notesforllm.exchange(target.space, task_id)
-        if await target_for_task(db, task_id) != target:
+        if await _snapshot(db, task_id, identity, False) != access:
             raise HandoffError(
                 409, "handoff_target_changed", "привязка проекта изменилась"
             )

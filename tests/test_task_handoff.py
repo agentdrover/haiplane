@@ -332,3 +332,49 @@ async def test_claim_and_space_use_one_snapshot(h, monkeypatch):
     assert result.status_code in (403, 409)
     assert seen and not await events(h)
     assert all("/moved/" not in req.url.path for req in h.notes.calls)
+
+
+async def test_size_after_adding_the_author(h):
+    note = dict(NOTE, provenance={"extra": ""})
+    empty = json.dumps(note, separators=(",", ":"))
+    note["provenance"]["extra"] = "x" * (256 * 1024 - len(empty))
+    resp = await h.client.post(
+        h.path,
+        headers={**h.human_auth, "Content-Type": "application/json"},
+        content=json.dumps(note, separators=(",", ":")),
+    )
+    assert resp.status_code == 413
+    assert not h.notes.calls and not await events(h)
+
+
+async def test_streamed_response_limit(h):
+    class Oversized(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(17):
+                yield b" " * 65536
+            pytest.fail("must stop before exhausting the upstream")
+
+    h.notes.failure = lambda request: httpx.Response(
+        200, headers={"Content-Type": "application/json"}, stream=Oversized()
+    )
+    response = await h.client.get(h.path, headers=h.human_auth)
+    assert response.status_code == 502
+    assert response.json()["detail"]["reason"] == "handoff_invalid_response"
+
+
+async def test_get_rechecks_binding_in_a_second_read_snapshot(h, monkeypatch):
+    from hub import repository
+
+    assert (
+        await h.client.post(h.path, headers=h.human_auth, json=NOTE)
+    ).status_code == 200
+    seen = []
+    original = repository.list_task_ancestry
+
+    async def observe(conn, ids):
+        seen.append(conn.in_transaction)
+        return await original(conn, ids)
+
+    monkeypatch.setattr(repository, "list_task_ancestry", observe)
+    assert (await h.client.get(h.path, headers=h.agent_auth)).status_code == 200
+    assert seen == [True, True]
