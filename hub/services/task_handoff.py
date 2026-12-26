@@ -9,7 +9,7 @@ import aiosqlite
 
 from hub import repository as repo
 from hub.config import TokenIdentity
-from hub.db import write_transaction
+from hub.db import fetchall, write_transaction
 from hub.integrations import notesforllm
 from hub.integrations.notesforllm import Handoff, HandoffError, HandoffWrite
 from hub.services import project_policy
@@ -57,7 +57,8 @@ async def _session_holds(
     # The issuer is shared by sibling sessions. Only this session's claim
     # marker proves that the current acquisition belongs to it.
     return bool(
-        await db.execute_fetchall(
+        await fetchall(
+            db,
             """SELECT 1 FROM chat_pair_sessions s
            JOIN tasks t ON t.id=s.bound_task_id AND t.claim_nonce=s.claimed_session
            LEFT JOIN executor_runs r ON r.id=s.executor_run_id AND r.task_id=t.id
@@ -177,7 +178,8 @@ async def _record_page(
     # identifies that revision without copying untrusted page data into events.
     revision = hashlib.sha256(page_id.encode()).hexdigest()
     payload = {"link": f"/api/tasks/{task_id}/handoff#{revision}"}
-    seen = await db.execute_fetchall(
+    seen = await fetchall(
+        db,
         "SELECT 1 FROM events WHERE task_id=? AND project_id=? AND kind='handoff_written' AND payload=? LIMIT 1",
         (task_id, target.project_id, json.dumps(payload)),
     )
