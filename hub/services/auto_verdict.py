@@ -376,7 +376,7 @@ async def _scope_stage(
         return _refuse_with(CODE_NOT_DELEGATED, "вердикт проекта не делегирован")
     if refusal := await epic_plan_gates.verdict_scope_refusal(db, task_id, project):
         return _refuse_with(*refusal)
-    if blocked := await epic_plan_gates.approval_refusal(db, task, automatic=True):
+    if blocked := await epic_plan_gates.active_signature_refusal(db, task_id):
         return _refuse_with(blocked, blocked)
     # #1602: замок #743 пропускает на default verdict=steward, а steward стоит
     # в том же перечне делегатов, что и auto. Без этой проверки автопилот
@@ -784,6 +784,10 @@ async def autopilot_stance(
         stopped = await stage(db, task_id, ctx)
         if stopped is not None:
             return stopped
+    from hub.services import epic_plan_gates
+
+    if blocked := await epic_plan_gates.approval_refusal(db, ctx.task, automatic=True):
+        return _refuse_with(blocked, blocked, ctx)
     return AutoStance(
         OUTCOME_APPROVE,
         CODE_APPROVE,

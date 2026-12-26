@@ -1,3 +1,4 @@
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -231,9 +232,95 @@ async def test_pilot_route_rechecks_authority_and_submission(
 
         monkeypatch.setattr(verdict_route, "_steward_route", steward)
 
-    route = await verdict_route._decide_route(db, 2377)
+    route = await verdict_route.verdict_route(db, 2377)
     assert crossed == [True]
     assert route.final in {verdict_route.DECIDER_HUMAN, verdict_route.DECIDER_NONE}
     assert route.code == (
         "plan_revoked" if change == "revoked" else "pilot_submission_moved"
     )
+
+
+@pytest.mark.parametrize("change", ["revoked", "sha", "none"])
+@pytest.mark.parametrize("stage", ["standing", "approval"])
+async def test_public_verdict_route_checks_after_final_reads(
+    client, db, prepared, monkeypatch, change, stage
+):
+    from hub.services import ci_integrity
+
+    _, owner, _, _ = prepared
+    await _put_submission(db, 2377, 1, HEAD)
+    monkeypatch.setattr(
+        epic_plan_gates, "_check_review_scope", AsyncMock(return_value=(None, None, ""))
+    )
+    monkeypatch.setattr(epic_plan_gates, "_trusted_ci", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        epic_plan_gates, "_clean_independent_review", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        auto_verdict,
+        "autopilot_stance",
+        AsyncMock(
+            return_value=auto_verdict.AutoStance(
+                auto_verdict.OUTCOME_APPROVE, auto_verdict.CODE_APPROVE, "fixture"
+            )
+        ),
+    )
+
+    async def mutate():
+        if change == "revoked":
+            await _revoke_pilot(client, db, owner)
+        elif change == "sha":
+            await repo.update_task(db, 2377, submission_sha="f" * 40)
+            await db.commit()
+
+    if stage == "standing":
+        original_standing = ci_integrity.standing_of
+
+        async def standing(*args, **kwargs):
+            result = await original_standing(*args, **kwargs)
+            await mutate()
+            return result
+
+        monkeypatch.setattr(ci_integrity, "standing_of", standing)
+    else:
+        original_approval = epic_plan_gates.approval_refusal
+
+        async def approval(*args, **kwargs):
+            result = await original_approval(*args, **kwargs)
+            if kwargs["automatic"]:
+                await mutate()
+            return result
+
+        monkeypatch.setattr(epic_plan_gates, "approval_refusal", approval)
+    route = await verdict_route.verdict_route(db, 2377)
+    if change == "none":
+        assert route.final == verdict_route.DECIDER_POLICY
+    else:
+        assert route.final == verdict_route.DECIDER_HUMAN
+        assert route.code == (
+            "plan_revoked" if change == "revoked" else "pilot_submission_moved"
+        )
+
+
+async def test_pilot_security_finding_preserves_loud_escalation(
+    db, prepared, monkeypatch
+):
+    await _put_submission(db, 2377, 1, HEAD)
+    monkeypatch.setattr(config, "AUTO_APPROVE_MAX_CLASS", "r1")
+    await repo.insert_machine_review(
+        db,
+        task_id=2377,
+        submission_generation=1,
+        raw_count=1,
+        incomplete=False,
+        findings_confirmed=json.dumps(
+            [{"title": "authentication bypass", "category": "security"}]
+        ),
+    )
+    await db.commit()
+    assert not await auto_verdict.maybe_auto_verdict(db, 2377)
+    events = await _events(db, "verdict_escalated", 2377)
+    assert events and "security" in json.loads(events[0]["payload"])["reason"]
+    task = await repo.get_task(db, 2377)
+    assert task["status"] == "review"
+    assert task["review_verdict"] is None
