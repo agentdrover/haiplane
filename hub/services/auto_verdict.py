@@ -369,10 +369,15 @@ async def _scope_stage(
     # грязный путь. Автовердикт по-прежнему закрывает чистые сдачи, иначе
     # перевод проекта на стюарда тихо вернул бы человеку всё, что раньше
     # проходило само, и заметно это стало бы по очереди, а не по отказу.
+    from hub.services import epic_plan_gates
     from hub.services.project_policy import gate_lock_applies, verdict_is_delegated
 
     if not verdict_is_delegated(policy):
         return _refuse_with(CODE_NOT_DELEGATED, "вердикт проекта не делегирован")
+    if refusal := await epic_plan_gates.verdict_scope_refusal(db, task_id, project):
+        return _refuse_with(*refusal)
+    if blocked := await epic_plan_gates.active_signature_refusal(db, task_id):
+        return _refuse_with(blocked, blocked)
     # #1602: замок #743 пропускает на default verdict=steward, а steward стоит
     # в том же перечне делегатов, что и auto. Без этой проверки автопилот
     # одобрял бы чистые сдачи хаба без судьи и советника. Вердикт на default
@@ -779,6 +784,10 @@ async def autopilot_stance(
         stopped = await stage(db, task_id, ctx)
         if stopped is not None:
             return stopped
+    from hub.services import epic_plan_gates
+
+    if blocked := await epic_plan_gates.approval_refusal(db, ctx.task, automatic=True):
+        return _refuse_with(blocked, blocked, ctx)
     return AutoStance(
         OUTCOME_APPROVE,
         CODE_APPROVE,
