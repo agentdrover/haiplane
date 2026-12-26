@@ -105,6 +105,7 @@ async def test_all_cloud_orders_keep_instructions_first(
         "moved",
         "repo",
         "forge",
+        "archived",
     ],
 )
 async def test_untrusted_or_unavailable_note_is_discarded(
@@ -137,6 +138,9 @@ async def test_untrusted_or_unavailable_note_is_discarded(
         if failure in ("repo", "forge"):
             project = await repo.get_project_by_slug(db, "exec-door-launch")
             await repo.update_project(db, project["id"], **{failure: "other"})
+        if failure == "archived":
+            project = await repo.get_project_by_slug(db, "exec-door-launch")
+            await repo.update_project(db, project["id"], archived=1)
         if failure == "moved":
             pid = await repo.create_project(db, slug="other", name="other")
             await repo.update_task(db, task, project_id=pid)
@@ -468,3 +472,27 @@ async def test_only_recent_verified_receipts_allow_automatic_disclosure(
     assert (await launch()).launched
     assert "old-private" not in orders[0]["prompt_text"]
     assert "передача недоступна" in orders[0]["prompt_text"]
+
+
+async def test_no_provider_echo_during_reconciliation(db, monkeypatch, caplog):
+    task, launch = await d._door_launch(db, await d._human(db))
+    await record(db, task)
+    calls = []
+
+    def handle(req):
+        if req.url.host == "notes.invalid":
+            return httpx.Response(200, json=page(req, "private-state", "step"))
+        calls.append(req.method)
+        if req.method == "POST":
+            raise httpx.ReadTimeout("private-state")
+        if len(calls) == 2:
+            return httpx.Response(
+                200, json={"items": [{"name": "other"}], "nextCursor": "private-cursor"}
+            )
+        return httpx.Response(503, text="private-state")
+
+    notes(monkeypatch, handle)
+    result = await launch()
+    assert not result.launched and calls == ["POST", "GET", "GET"]
+    assert result.reason.startswith(d.el.REASON_ANSWER_BLIND)
+    assert "private-state" not in caplog.text and "private-cursor" not in caplog.text

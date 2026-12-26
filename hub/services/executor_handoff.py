@@ -88,6 +88,8 @@ async def _target(
         current = await repo.get_project(db, target.project_id)
         if (
             current is None
+            or current["archived"]
+            or project["archived"]
             or target.project_id != project["id"]
             or current["repo"] != project["repo"]
             or current["forge"] != project["forge"]
