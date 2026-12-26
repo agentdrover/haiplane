@@ -74,7 +74,10 @@ async def _shared(db: aiosqlite.Connection, target: task_handoff.Target) -> bool
 
 
 async def _target(
-    db: aiosqlite.Connection, task_id: int, project: Any
+    db: aiosqlite.Connection,
+    task_id: int,
+    project: Any,
+    note: notesforllm.Handoff | None = None,
 ) -> task_handoff.Target:
     # Предки и политика должны принадлежать одному снимку. Закрываем его до HTTP.
     await db.execute("BEGIN")
@@ -94,6 +97,12 @@ async def _target(
             raise notesforllm.HandoffError(
                 409, "handoff_target_changed", "получатель изменился"
             )
+        if note is not None and not await task_handoff.recorded_for_project(
+            db, task_id, target, note
+        ):
+            raise notesforllm.HandoffError(
+                409, "handoff_unconfirmed", "нет подтверждения записи"
+            )
         return target
     finally:
         await db.rollback()
@@ -104,6 +113,7 @@ async def prepare(
 ) -> Callable[[], Awaitable[str]]:
     """Один GET на заказ. Перед каждой отправкой сверяем привязку заново."""
     target = None
+    note = None
     block = _UNAVAILABLE
     if not config.NOTESFORLLM_URL.strip() or not config.NOTESFORLLM_TOKEN.strip():
         block = _DISABLED
@@ -112,7 +122,7 @@ async def prepare(
             target = await _target(db, task_id, project)
             note = await notesforllm.exchange(target.space, task_id)
             if note.current_state.strip() and note.first_next_step.strip():
-                block = render(note.current_state, note.first_next_step)
+                block = render(note.current_state.strip(), note.first_next_step.strip())
         except notesforllm.HandoffError as exc:
             if exc.reason == "handoff_missing":
                 block = _HEADER + "передачи нет\n"
@@ -124,7 +134,10 @@ async def prepare(
     async def current() -> str:
         if target is not None:
             try:
-                if db.in_transaction or await _target(db, task_id, project) != target:
+                if (
+                    db.in_transaction
+                    or await _target(db, task_id, project, note) != target
+                ):
                     return _UNAVAILABLE
             except (
                 aiosqlite.Error,

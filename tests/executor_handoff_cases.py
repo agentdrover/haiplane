@@ -40,6 +40,14 @@ def notes(monkeypatch, handle):
     )
 
 
+async def record(db, task, revision="sample"):
+    from hub.services import task_handoff
+
+    target = await task_handoff.target_for_task(db, task)
+    await task_handoff._record_page(db, task, target, "previous", revision)
+    await db.commit()
+
+
 async def check_order_includes_last_handoff(db, monkeypatch):
     from tests import test_executor_dispatch as d
 
@@ -54,6 +62,7 @@ async def check_order_includes_last_handoff(db, monkeypatch):
     d._launch_config(monkeypatch)
     orders = d._creator(monkeypatch, [d._CREATED])
     task, launch = await d._door_launch(db, await d._human(db))
+    await record(db, task)
     notes(monkeypatch, read)
     assert (await launch()).launched
     prompt = orders[0]["prompt_text"]

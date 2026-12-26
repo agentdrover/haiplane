@@ -195,13 +195,36 @@ async def exchange(
     return note
 
 
+def _page_payload(task_id: int, page_id: str) -> dict[str, str]:
+    # Only a local link and the fingerprint of this revision go into events.
+    revision = hashlib.sha256(page_id.encode()).hexdigest()
+    return {"link": f"/api/tasks/{task_id}/handoff#{revision}"}
+
+
+async def recorded_for_project(
+    db: aiosqlite.Connection, task_id: int, target: Target, note: Handoff
+) -> bool:
+    """An outbound transfer needs a receipt for this exact page and project.
+
+    A space may have changed owners. A missing or expired receipt is not
+    evidence of ownership. It does not affect direct authenticated reads.
+    """
+    rows = await fetchall(
+        db,
+        "SELECT project_id, actor FROM events "
+        "WHERE task_id=? AND kind='handoff_written' AND payload=?",
+        (task_id, json.dumps(_page_payload(task_id, note.page_id))),
+    )
+    return bool(rows) and all(
+        row["project_id"] == target.project_id and row["actor"] == note.author
+        for row in rows
+    )
+
+
 async def _record_page(
     db: aiosqlite.Connection, task_id: int, target: Target, actor: str, page_id: str
 ) -> None:
-    # On a repeated key the service returns the current page. The fragment
-    # identifies that revision without copying untrusted page data into events.
-    revision = hashlib.sha256(page_id.encode()).hexdigest()
-    payload = {"link": f"/api/tasks/{task_id}/handoff#{revision}"}
+    payload = _page_payload(task_id, page_id)
     seen = await fetchall(
         db,
         "SELECT 1 FROM events WHERE task_id=? AND project_id=? AND kind='handoff_written' AND payload=? LIMIT 1",
