@@ -7,6 +7,7 @@ interface, operational credentials or runtime option for issuing a lease.
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from typing import Literal
 import aiosqlite
 from pydantic import BaseModel, ConfigDict, Field
 
-from hub import config, repository
+from hub import brand, config
 from hub.db import fetchall, inserted_id, write_transaction
 from hub.services import admin, project_access
 
@@ -42,6 +43,18 @@ class Actor:
     project_id: int
     principal_id: int
     session_id: int
+    expires_at: str
+
+    def owns(self, row: aiosqlite.Row) -> bool:
+        return (self.project_id, self.principal_id, self.session_id) == (
+            row["project_id"],
+            row["principal_id"],
+            row["session_id"],
+        )
+
+    def require_live(self, now: int) -> None:
+        if not _unexpired(self.expires_at, now):
+            raise PermissionError("window access denied")
 
 
 @dataclass(frozen=True)
@@ -96,11 +109,15 @@ async def _access(
     )
     if not access.allowed:
         return None
-    return Actor(row["project_id"], pid, session_id)
+    return Actor(row["project_id"], pid, session_id, row["expires_at"])
 
 
-def _author(row: aiosqlite.Row) -> Actor:
-    return Actor(row["project_id"], row["principal_id"], row["session_id"])
+def _expired(row: aiosqlite.Row, now: int) -> Prediction | None:
+    if row["state"] == "selected" and now >= _deadline(row):
+        return Prediction(row["id"], "owner_required", "unknown_outcome")
+    if row["state"] == "queued" and now >= row["created_ms"] + WAIT_MS:
+        return Prediction(row["id"], "timeout", "owner_required")
+    return None
 
 
 def _prediction(row: aiosqlite.Row) -> Prediction:
@@ -116,6 +133,7 @@ async def _record(
     now: int,
     versions: dict[str, int] | None = None,
 ) -> Prediction:
+    actor.require_live(now)
     number = row["id"]
     if state == "selected":
         if not versions:
@@ -148,12 +166,8 @@ async def _record(
         detail=json.dumps(detail),
         commit=False,
     )
-    await repository.insert_event(
-        db,
-        kind="k8_window_shadow",
-        project_id=row["project_id"],
-        payload={"number": number, "state": state, "reason": reason},
-    )
+    # The general event stream does not apply project membership checks.
+    # Keep even the decision reason in the restricted audit only.
     return Prediction(number, state, reason)
 
 
@@ -194,6 +208,8 @@ def _assess(
     if max(times) - min(times) > 10_000:
         return "unknown_skew"
     if closing:
+        if facts["cleanup"]["observed_ms"] < facts["lease"]["observed_ms"]:
+            return "unknown_outcome"
         for kind in ("lease", "cleanup"):
             row = facts[kind]
             if (
@@ -309,23 +325,14 @@ class K8WindowArbitration:
             )
             if found:
                 old = found[0]
-                if _author(old) != actor or old["duration_s"] != request.duration_s:
+                if not actor.owns(old) or old["duration_s"] != request.duration_s:
                     raise ValueError("idempotency conflict")
-                if old["state"] == "selected" and self._clock() >= _deadline(old):
+                now = self._clock()
+                actor.require_live(now)
+                expired = _expired(old, now)
+                if expired:
                     return await _record(
-                        db,
-                        actor,
-                        old,
-                        "owner_required",
-                        "unknown_outcome",
-                        self._clock(),
-                    )
-                if (
-                    old["state"] == "queued"
-                    and self._clock() >= old["created_ms"] + WAIT_MS
-                ):
-                    return await _record(
-                        db, actor, old, "timeout", "owner_required", self._clock()
+                        db, actor, old, expired.state, expired.reason, now
                     )
                 return _prediction(old)
             now = self._clock()
@@ -360,13 +367,15 @@ class K8WindowArbitration:
             rows = await fetchall(
                 db, "SELECT * FROM k8_window_requests WHERE id=?", (number,)
             )
-            if not rows or _author(rows[0]) != actor:
+            if not rows or not actor.owns(rows[0]):
                 raise PermissionError("window access denied")
-            return _prediction(rows[0])
+            now = self._clock()
+            actor.require_live(now)
+            return _expired(rows[0], now) or _prediction(rows[0])
 
     async def _head(
         self, db: aiosqlite.Connection, actor: Actor
-    ) -> aiosqlite.Row | None:
+    ) -> tuple[aiosqlite.Row, Actor] | None:
         while True:
             rows = await fetchall(
                 db,
@@ -376,42 +385,46 @@ class K8WindowArbitration:
                 return None
             row = rows[0]
             now = self._clock()
-            if now >= row["created_ms"] + WAIT_MS:
-                await _record(db, actor, row, "timeout", "owner_required", now)
-            elif await _access(db, row["session_id"], WRITE, now) != _author(row):
-                await _record(db, actor, row, "revoked", "access_denied", now)
-            else:
-                return row
+            if expired := _expired(row, now):
+                await _record(db, actor, row, expired.state, expired.reason, now)
+                continue
+            author = await _access(db, row["session_id"], WRITE, now)
+            if author is not None and author.owns(row):
+                return row, author
+            await _record(db, actor, row, "revoked", "access_denied", now)
+
+    async def _holding(self, db: aiosqlite.Connection, actor: Actor) -> str | None:
+        current = await _current(db)
+        if current is None:
+            return None
+        if current["state"] == "owner_required":
+            return "owner_required"
+        now = self._clock()
+        holder = await _access(db, current["session_id"], WRITE, now)
+        if _expired(current, now) or holder is None or not holder.owns(current):
+            await _record(db, actor, current, "owner_required", "unknown_outcome", now)
+            return "owner_required"
+        return "earlier_request"
 
     async def decide(self, db: aiosqlite.Connection, cookie: str) -> Prediction | None:
         """Evaluate FIFO, never a caller-nominated winner."""
         self._check(db)
         async with write_transaction(db):
             actor = await self._authenticate(db, cookie, WRITE)
-            current = await _current(db)
-            if current is not None and current["state"] == "selected":
-                now = self._clock()
-                if now >= _deadline(current) or await _access(
-                    db, current["session_id"], WRITE, now
-                ) != _author(current):
-                    await _record(
-                        db, actor, current, "owner_required", "unknown_outcome", now
-                    )
-                    current = await _current(db)
-            row = await self._head(db, actor)
-            if row is None:
+            holding = await self._holding(db, actor)
+            head = await self._head(db, actor)
+            if head is None:
                 return None
-            if current is not None:
-                reason = (
-                    "owner_required"
-                    if current["state"] == "owner_required"
-                    else "earlier_request"
-                )
-                return await _record(db, actor, row, "queued", reason, self._clock())
+            row, author = head
+            if holding:
+                return await _record(db, actor, row, "queued", holding, self._clock())
             facts = await _evidence(db, self._pins, row, self._clock)
             now = facts.now
-            if now >= row["created_ms"] + WAIT_MS:
-                return await _record(db, actor, row, "timeout", "owner_required", now)
+            # The write lock freezes membership and revocation, not the clock.
+            if expired := _expired(row, now):
+                return await _record(db, actor, row, expired.state, expired.reason, now)
+            if not _unexpired(author.expires_at, now):
+                return await _record(db, actor, row, "revoked", "access_denied", now)
             if facts.reason != "clear":
                 return await _record(
                     db, actor, row, "queued", facts.reason, now, facts.versions
@@ -446,4 +459,6 @@ class K8WindowArbitration:
 
 
 def from_environment() -> K8WindowArbitration:
-    return K8WindowArbitration(config.env_get("K8_WINDOW_MODE", "off"))
+    return K8WindowArbitration(
+        os.environ.get(brand.ENV_PREFIX + "K8_WINDOW_MODE", "off")
+    )

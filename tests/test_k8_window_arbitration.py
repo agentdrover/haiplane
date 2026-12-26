@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -24,7 +25,7 @@ class Stand:
     def __init__(self, db, dsn):
         self.db = db
         self.dsn = dsn
-        self.now = 1_800_000_000_000
+        self.now = time.time_ns() // 1_000_000
         self.sources = {}
         self.version = 0
 
@@ -192,6 +193,8 @@ async def test_restart_timeout_and_duplicate_preserve_ownership(stand):
 
 async def test_shadow_audits_without_operational_side_effects(stand, monkeypatch):
     from hub.app import app, lifespan
+    from hub.executor_host_api import ExecutorOrderRedeem
+    from hub.models import ChatPairRedeem
     from hub.integrations import cursor_cloud
     from hub.services import chat_pair, executor_launch, executor_orders
 
@@ -210,6 +213,7 @@ async def test_shadow_audits_without_operational_side_effects(stand, monkeypatch
         (admin, "create_api_key"),
     ]:
         monkeypatch.setattr(service, method, forbidden)
+    monkeypatch.setattr("hub.app._register_plugins", forbidden)
     monkeypatch.delenv("HAIPLANE_K8_WINDOW_MODE", raising=False)
     with pytest.raises(PermissionError, match="off"):
         await windows.from_environment().submit(s.db, s.a, BODY)
@@ -230,6 +234,10 @@ async def test_shadow_audits_without_operational_side_effects(stand, monkeypatch
     assert {r.reason for r in replies} == {"would_grant", "earlier_request"}
     assert all(type(r) is windows.Prediction for r in replies)
     assert set(vars(replies[0])) == {"number", "state", "reason"}
+    for contract in (ExecutorOrderRedeem, ChatPairRedeem):
+        for payload in (vars(SimulatedReceipt(a.number)), vars(replies[0])):
+            with pytest.raises(ValueError):
+                contract.model_validate(payload)
     s.now += 60_000
     assert (await s.shadow().decide(s.db, s.b)).reason == "owner_required"
     await s.facts(number=a.number)
@@ -436,3 +444,83 @@ async def test_revocation_after_selection_never_opens_next_window(stand):
     assert (await s.shadow().decide(s.db, s.b)).reason == "owner_required"
     assert (await s.shadow().read(s.db, s.b, b.number)).state == "queued"
     assert await s.issue(s.db, s.b) is None
+
+
+async def test_no_window_details_reach_shared_event_feed(stand):
+    s = stand
+    a, _ = await s.pair()
+    await s.facts()
+    receipt = await s.issue(s.db, s.a)
+    await s.facts(number=a.number)
+    await s.close(s.db, s.b, receipt)
+    assert (await s.audit())[-1]["state"] == "finished"
+    assert not await repository.list_events(s.db, kinds=["k8_window_shadow"])
+
+
+async def test_cleanup_before_completion_is_not_proof(stand):
+    s = stand
+    a, _ = await s.pair()
+    await s.facts()
+    receipt = await s.issue(s.db, s.a)
+    s.now += 8000
+    await s.facts(ages=(0, 0, 1000, 6000), number=a.number)
+    assert (await s.close(s.db, s.a, receipt)).reason == "unknown_outcome"
+    assert await race(s) == []
+    await s.facts(ages=(0, 0, 1000, 0), number=a.number)
+    assert (await s.close(s.db, s.a, receipt)).state == "finished"
+
+
+@pytest.mark.parametrize("step", ["author", "caller", "reconcile"])
+async def test_session_expiry_at_observation_time(stand, monkeypatch, step):
+    from datetime import datetime, timezone
+
+    s = stand
+    a, _ = await s.pair()
+    await s.facts()
+    if step == "reconcile":
+        await s.issue(s.db, s.a)
+        await s.facts(number=a.number)
+    expiry = datetime.fromtimestamp((s.now + 10) / 1000, timezone.utc)
+    await s.db.execute(
+        "UPDATE browser_sessions SET expires_at=? WHERE principal_id=?",
+        (expiry.isoformat(), s.alice if step == "author" else s.bob),
+    )
+    await s.db.commit()
+    original = windows._evidence
+
+    async def after_expiry(*args, **kwargs):
+        s.now += 10
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(windows, "_evidence", after_expiry)
+    if step == "author":
+        assert (await s.shadow().decide(s.db, s.b)).state == "revoked"
+    else:
+        with pytest.raises(PermissionError):
+            if step == "caller":
+                await s.shadow().decide(s.db, s.b)
+            else:
+                await s.shadow().reconcile(s.db, s.b, a.number)
+    assert (await s.audit())[-1]["state"] == {
+        "author": "revoked",
+        "caller": "queued",
+        "reconcile": "selected",
+    }[step]
+
+
+async def test_expired_read_is_a_projection(stand):
+    s = stand
+    a, b = await s.pair()
+    await s.facts()
+    await s.issue(s.db, s.a)
+    s.now += 120_000
+    previous = await s.audit()
+    assert (await s.shadow().read(s.db, s.a, a.number)).state == "owner_required"
+    assert (await s.shadow().read(s.db, s.b, b.number)).state == "timeout"
+    assert await s.audit() == previous
+
+
+def test_empty_mode_is_not_an_implicit_default(monkeypatch):
+    monkeypatch.setenv("HAIPLANE_K8_WINDOW_MODE", "")
+    with pytest.raises(ValueError, match="K8_WINDOW_MODE"):
+        windows.from_environment()
