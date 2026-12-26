@@ -29,6 +29,39 @@ from hub.services import (
     verdict_owner,
 )
 
+VERDICT_NOT_DELEGATED = "pilot_verdict_not_delegated"
+
+
+async def verdict_scope_refusal(
+    db: aiosqlite.Connection, task_id: int, project: Any
+) -> tuple[str, str] | None:
+    if project is None or project["slug"] != epic_plan.PROJECT:
+        return None
+    if task_id in epic_plan.LEAVES and await managed(db, task_id):
+        return None
+    if await epic_plan_canary.managed(db, task_id):
+        return (
+            VERDICT_NOT_DELEGATED,
+            "Вердикт контрольного плана остаётся за владельцем.",
+        )
+    return (
+        "pilot_verdict_outside_scope",
+        "Задача вне четырёх листов пилота #2373. Вердикт остаётся за человеком.",
+    )
+
+
+async def require_unmanaged_verdict_scope(
+    db: aiosqlite.Connection, task_id: int, *, human_caller: bool
+) -> None:
+    if human_caller:
+        return
+    project = await repo.resolve_project_for_task(db, task_id)
+    if refusal := await verdict_scope_refusal(db, task_id, project):
+        reason, _ = refusal
+        raise epic_plan.PlanRefusal(
+            reason, details={"reason": reason, "task_id": task_id}
+        )
+
 
 async def _one(db: aiosqlite.Connection, query: str, values: tuple) -> Any:
     rows = await fetchall(db, query, values)
@@ -664,6 +697,49 @@ async def _steward_stop(db: aiosqlite.Connection, task: Any) -> bool:
     return advisor is not None and advisor["verdict"] == "object"
 
 
+async def active_signature_refusal(db: aiosqlite.Connection, task_id: int) -> str:
+    """Early authority check, leaving report escalation to the verdict reader."""
+    if not await managed(db, task_id):
+        return ""
+    try:
+        await epic_plan.active_decision(db, task_id=task_id)
+    except epic_plan.PlanRefusal as exc:
+        return exc.reason
+    return ""
+
+
+async def require_steward_return_scope(db: aiosqlite.Connection, task_id: int) -> None:
+    await require_unmanaged_verdict_scope(db, task_id, human_caller=False)
+    if reason := await active_signature_refusal(db, task_id):
+        raise epic_plan.PlanRefusal(
+            reason, details={"reason": reason, "task_id": task_id}
+        )
+
+
+async def verdict_preview_pins_refusal(
+    db: aiosqlite.Connection, task: dict[str, Any], plan_version: str
+) -> str:
+    """Observe the submission and latest signature together after the gates."""
+    row = await _one(
+        db,
+        """SELECT t.status, t.submission_generation, t.submission_sha,
+                  d.version, d.terminal_state, d.expires_at
+           FROM tasks t LEFT JOIN epic_plan_decisions d ON d.id = (
+               SELECT id FROM epic_plan_decisions WHERE epic_id=? ORDER BY id DESC LIMIT 1
+           ) WHERE t.id=?""",
+        (epic_plan.EPIC_ID, task["id"]),
+    )
+    if row is None or any(
+        row[field] != task[field]
+        for field in ("status", "submission_generation", "submission_sha")
+    ):
+        return "pilot_submission_moved"
+    if not row["version"]:
+        return "plan_not_approved"
+    state, reason = epic_plan._decision_state(row, plan_version, datetime.now(UTC))
+    return "" if state == "active" else reason
+
+
 async def approval_refusal(
     db: aiosqlite.Connection, task: Any, *, automatic: bool
 ) -> str:
@@ -688,7 +764,7 @@ async def approval_refusal(
             not project_policy.verdict_is_delegated(policy)
             or "delegate_clean_r0_r2_verdict" not in decision.snapshot.allowed_actions
         ):
-            return "pilot_verdict_not_delegated"
+            return VERDICT_NOT_DELEGATED
     return ""
 
 

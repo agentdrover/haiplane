@@ -578,7 +578,15 @@ async def test_order_47_control_full_fixture(
 ):
     owner, previous_order, _, target = spent_android
     flow = await build_approved_flow(
-        client, db, keys, target, owner, prepared[2], tmp_path, monkeypatch
+        client,
+        db,
+        keys,
+        target,
+        owner,
+        prepared[2],
+        tmp_path,
+        monkeypatch,
+        db_dsn=db_dsn,
     )
     lease = await android_lease(db, flow.decision.version, target)
     flow.order_id, refusal = await dispatch.start_next(db, mapping_lease=lease)
