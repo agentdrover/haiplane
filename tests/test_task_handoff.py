@@ -472,7 +472,7 @@ async def test_scheduled_handoff_space_inherits_project(client, db, slug, inheri
 async def test_assignment_alone_is_not_a_direct_start(h, status, session, claimed_at):
     await h.db.execute(
         "UPDATE tasks SET status=?, assigned_agent='other', claim_session_id=?, "
-        "claimed_at=?, claimed_by=NULL, handoff_env_actor='other' WHERE id=?",
+        "claimed_at=?, claimed_by=NULL, handoff_capture='fresh', handoff_env_actor='other' WHERE id=?",
         (status, session, claimed_at, h.tid),
     )
     await h.db.commit()
@@ -685,3 +685,49 @@ async def test_reacquire_same_session_same_second_after_http(h):
     response = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
     assert response.status_code == 409
     assert not await events(h)
+
+
+async def test_unproven_legacy_db_id_cannot_write_after_migration(h):
+    from hub.services import admin
+
+    old = await admin.create_principal(
+        h.db, kind="agent", username="legacy", role_slug="agent"
+    )
+    key = await admin.create_api_key(h.db, old["id"], name="legacy")
+    auth = {"Authorization": f"Bearer {key['plaintext_key']}"}
+    # A pre-migration env acquisition can retain a previous DB principal ID.
+    await h.db.execute(
+        "UPDATE tasks SET status='running', assigned_agent='other', "
+        "claim_session_id='reused', implementer_principal_id=?, "
+        "handoff_env_actor=NULL, handoff_capture=NULL WHERE id=?",
+        (old["id"], h.tid),
+    )
+    await h.db.commit()
+    denied = await h.client.post(h.path, headers=auth, json=NOTE)
+    assert denied.status_code == 403 and not h.notes.calls
+
+
+async def test_new_db_pair_start_can_write_with_an_alias(h):
+    from hub.services import admin
+
+    actor = await admin.create_principal(
+        h.db, kind="agent", username="current", role_slug="agent"
+    )
+    key = await admin.create_api_key(h.db, actor["id"], name="current")
+    auth = {"Authorization": f"Bearer {key['plaintext_key']}"}
+    started = await h.client.post(
+        f"/api/tasks/{h.tid}/pair-start",
+        headers=auth,
+        json={
+            "plan": "handoff",
+            "assigned_agent": "other",
+            "git_mode": "remote",
+            "session_id": "current",
+        },
+    )
+    assert started.status_code == 200
+    assert (
+        await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    ).status_code == 403
+    response = await h.client.post(h.path, headers=auth, json=NOTE)
+    assert response.status_code == 200 and response.json()["author"] == "current"

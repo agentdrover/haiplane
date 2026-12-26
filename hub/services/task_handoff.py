@@ -89,7 +89,9 @@ async def _writer(
 
 
 def _manual_holder(task: dict[str, Any], identity: TokenIdentity) -> bool:
-    if not task["claim_session_id"]:
+    # An old row cannot prove whether its principal belongs to this
+    # acquisition. Only fresh manual captures have the marker.
+    if not task["claim_session_id"] or not task["handoff_capture"]:
         return False
     # An expired DB claim can leave its principal on the task. The new
     # acquisition's attribution takes precedence over that historical ID.
