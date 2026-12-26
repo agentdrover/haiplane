@@ -452,7 +452,10 @@ async def _cancel_local_advisors() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from hub.services import k8_window_arbitration
+
     config.validate_network_auth()
+    app.state.k8_window_arbitration = k8_window_arbitration.from_environment()
     owner_minutes.validate_timezone()  # #1874: unknown IANA zone stops the start
     _register_plugins()
     # DSN, а не только соединение (#1065): по нему обработчик запроса открывает

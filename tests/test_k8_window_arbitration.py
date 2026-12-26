@@ -1,0 +1,438 @@
+"""Synthetic data only. The receipt and the issuer exist exclusively here."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+import pytest
+
+from hub import db as database, repository
+from hub.services import admin, k8_window_arbitration as windows
+
+BODY = dict(
+    project="home-infra", operation="ci_maintenance", duration_s=60, request_key="r-one"
+)
+
+
+@dataclass(frozen=True)
+class SimulatedReceipt:
+    epoch: int
+
+
+class Stand:
+    def __init__(self, db, dsn):
+        self.db = db
+        self.dsn = dsn
+        self.now = 1_800_000_000_000
+        self.sources = {}
+        self.version = 0
+
+    def shadow(self):
+        return windows.K8WindowArbitration(
+            "shadow", sources=self.sources, clock=lambda: self.now
+        )
+
+    async def issue(self, db, session):
+        decision = await self.shadow().decide(db, session)
+        if decision and decision.reason == "would_grant":
+            return SimulatedReceipt(decision.number)
+        return None
+
+    async def close(self, db, session, receipt):
+        assert type(receipt) is SimulatedReceipt
+        return await self.shadow().reconcile(db, session, receipt.epoch)
+
+    async def facts(self, *, ages=(0, 0, 0, 0), number=None, skip=None, **overrides):
+        self.version += 1
+        for kind, age in zip(windows.KINDS, ages, strict=True):
+            if kind == skip:
+                continue
+            fact = dict(
+                kind=kind,
+                version=self.version,
+                host="k8",
+                source_id=self.sources[kind],
+                observed_ms=self.now - age,
+                complete=1,
+                clear=1,
+                for_request=number,
+            )
+            fact.update(overrides.get(kind, {}))
+            await self.db.execute(
+                """INSERT INTO k8_window_observations
+                   (kind,version,host,source_id,observed_ms,complete,clear,for_request)
+                   VALUES (:kind,:version,:host,:source_id,:observed_ms,:complete,:clear,:for_request)""",
+                fact,
+            )
+        await self.db.commit()
+
+    async def pair(self):
+        a = await self.shadow().submit(self.db, self.a, BODY)
+        b = await self.shadow().submit(self.db, self.b, BODY)
+        return a, b
+
+    async def audit(self):
+        rows = await database.fetchall(
+            self.db,
+            "SELECT detail FROM admin_audit_log WHERE action='k8_window_shadow' ORDER BY id",
+        )
+        return [json.loads(r[0]) for r in rows]
+
+    @asynccontextmanager
+    async def fresh(self):
+        conn = await database.connect(self.dsn)
+        try:
+            yield conn
+        finally:
+            await conn.close()
+
+
+@pytest.fixture
+async def stand(db, db_dsn):
+    s = Stand(db, db_dsn)
+    s.project = await repository.create_project(db, slug="home-infra", name="synthetic")
+    s.alice = (
+        await admin.create_principal(
+            db, kind="human", username="alice", role_slug="operator"
+        )
+    )["id"]
+    s.bob = (
+        await admin.create_principal(
+            db, kind="human", username="bob", role_slug="operator"
+        )
+    )["id"]
+    await db.execute(
+        "INSERT INTO private_project_security(project_id,owner_id) VALUES (?,?)",
+        (s.project, s.bob),
+    )
+    await db.executemany(
+        "INSERT INTO project_memberships(project_id,principal_id,role) VALUES (?,?,?)",
+        [(s.project, s.bob, "owner"), (s.project, s.alice, "member")],
+    )
+    await db.commit()
+    s.a = await admin.create_browser_session(db, s.alice)
+    s.b = await admin.create_browser_session(db, s.bob)
+    for kind in windows.KINDS:
+        p = await admin.create_principal(
+            db, kind="service", username="observer-" + kind
+        )
+        s.sources[kind] = p["id"]
+    return s
+
+
+async def race(s):
+    gate = asyncio.Barrier(2)
+
+    async def compete(db, session):
+        await gate.wait()
+        return await s.issue(db, session)
+
+    async with s.fresh() as left, s.fresh() as right:
+        results = await asyncio.gather(compete(left, s.a), compete(right, s.b))
+    return [r for r in results if r is not None]
+
+
+async def test_concurrent_requests_use_one_current_epoch(stand):
+    s = stand
+    a, b = await s.pair()
+    await s.facts()
+    assert await race(s) == [SimulatedReceipt(a.number)]
+    assert (await s.shadow().read(s.db, s.a, a.number)).state == "selected"
+    assert (await s.shadow().read(s.db, s.b, b.number)).reason == "earlier_request"
+    await s.facts(number=a.number)
+    old = SimulatedReceipt(a.number)
+    assert (await s.close(s.db, s.a, old)).state == "finished"
+    assert await race(s) == [SimulatedReceipt(b.number)]
+    assert b.number > a.number
+    await s.facts(number=b.number)
+    with pytest.raises(ValueError, match="stale_epoch"):
+        await s.close(s.db, s.a, old)
+    assert (await s.shadow().read(s.db, s.b, b.number)).state == "selected"
+    assert [r["number"] for r in await s.audit() if r["reason"] == "would_grant"] == [
+        a.number,
+        b.number,
+    ]
+
+
+async def test_restart_timeout_and_duplicate_preserve_ownership(stand):
+    s = stand
+    a, b = await s.pair()
+    await s.facts()
+    async with s.fresh() as before:
+        await s.issue(before, s.a)  # Drop the response after commit.
+    async with s.fresh() as after:
+        retry = await s.shadow().submit(after, s.a, BODY)
+        assert retry == windows.Prediction(a.number, "selected", "would_grant")
+        with pytest.raises(ValueError, match="conflict"):
+            await s.shadow().submit(after, s.a, dict(BODY, duration_s=61))
+        s.now += 59999
+        assert (await s.shadow().decide(after, s.b)).reason == "earlier_request"
+        s.now += 1
+        await s.facts()
+        assert (await s.shadow().decide(after, s.b)).reason == "owner_required"
+        assert (await s.shadow().submit(after, s.a, BODY)).state == "owner_required"
+    receipt = SimulatedReceipt(a.number)
+    for facts in (
+        {"lease": {"for_request": None}},
+        {"cleanup": {"for_request": 0}},
+        {"cleanup": {"clear": 0}},
+        {"lease": {"clear": 0}},
+    ):
+        await s.facts(number=a.number, **facts)
+        assert (await s.close(s.db, s.b, receipt)).state == "owner_required"
+        assert await race(s) == []
+    await s.facts(number=a.number)
+    assert (await s.close(s.db, s.b, receipt)).state == "finished"
+    assert await race(s) == [SimulatedReceipt(b.number)]
+    assert await race(s) == []
+    assert len([r for r in await s.audit() if r["state"] == "selected"]) == 2
+    assert (await s.shadow().submit(s.db, s.a, BODY)).state == "finished"
+
+
+async def test_shadow_audits_without_operational_side_effects(stand, monkeypatch):
+    from hub.app import app, lifespan
+    from hub.integrations import cursor_cloud
+    from hub.services import chat_pair, executor_launch, executor_orders
+
+    s = stand
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append("operational")
+        pytest.fail("operational action")
+
+    for service, method in [
+        (chat_pair, "issue_run_code"),
+        (executor_launch, "launch_executor"),
+        (executor_orders, "_issue"),
+        (cursor_cloud, "cancel_run"),
+        (admin, "create_api_key"),
+    ]:
+        monkeypatch.setattr(service, method, forbidden)
+    monkeypatch.delenv("HAIPLANE_K8_WINDOW_MODE", raising=False)
+    with pytest.raises(PermissionError, match="off"):
+        await windows.from_environment().submit(s.db, s.a, BODY)
+    assert not await s.audit()
+    monkeypatch.setenv("HAIPLANE_K8_WINDOW_MODE", "issue")
+    with pytest.raises(ValueError, match="K8_WINDOW_MODE"):
+        async with lifespan(app):
+            pytest.fail("invalid mode started")
+    monkeypatch.setenv("HAIPLANE_K8_WINDOW_MODE", "shadow")
+    a, b = await s.pair()
+    await s.facts(queue={"clear": 0})
+    assert (await s.shadow().decide(s.db, s.a)).reason == "busy"
+    await s.facts()
+    async with s.fresh() as second:
+        replies = await asyncio.gather(
+            s.shadow().decide(s.db, s.a), s.shadow().decide(second, s.b)
+        )
+    assert {r.reason for r in replies} == {"would_grant", "earlier_request"}
+    assert all(type(r) is windows.Prediction for r in replies)
+    assert set(vars(replies[0])) == {"number", "state", "reason"}
+    s.now += 60_000
+    assert (await s.shadow().decide(s.db, s.b)).reason == "owner_required"
+    await s.facts(number=a.number)
+    await s.shadow().reconcile(s.db, s.b, a.number)
+    s.now += 30_001
+    assert (await s.shadow().decide(s.db, s.b)).reason == "unknown_age"
+    assert (
+        await windows.from_environment().decide(s.db, s.b)
+    ).reason == "unknown_source"
+    rows = await s.audit()
+    assert [r["number"] for r in rows if r["reason"] == "would_grant"] == [a.number]
+    assert {
+        "busy",
+        "would_grant",
+        "earlier_request",
+        "unknown_outcome",
+        "unknown_age",
+    } <= {r["reason"] for r in rows}
+    assert s.a not in str(rows) and BODY["request_key"] not in str(rows)
+    assert not calls
+    assert not await database.fetchall(s.db, "SELECT 1 FROM executor_orders")
+    assert not await database.fetchall(s.db, "SELECT 1 FROM chat_pair_codes")
+    assert b.number != a.number
+
+
+async def test_missing_or_stale_cleanup_evidence_never_grants(stand):
+    s = stand
+    arb = s.shadow()
+    a = await arb.submit(s.db, s.a, BODY)
+    await s.facts(skip="cleanup")
+    assert (await arb.decide(s.db, s.a)).reason == "unknown_missing"
+    for kwargs, reason in [
+        ({"inventory": {"complete": 0}}, "unknown_inventory"),
+        ({"lease": {"host": "other"}}, "unknown_inventory"),
+        ({"lease": {"clear": 0}}, "busy"),
+        ({"cleanup": {"source_id": s.alice}}, "unknown_source"),
+        ({"queue": {"source_id": s.sources["inventory"]}}, "unknown_source"),
+        ({"inventory": {"clear": 0}}, "busy"),
+        ({"ages": (21_000, 22_000, 25_000, 30_001)}, "unknown_age"),
+        ({"ages": (0, 2, 6, 10_001)}, "unknown_skew"),
+        ({"ages": (-1, 0, 0, 0)}, "unknown_age"),
+        ({"cleanup": {"clear": 0}}, "unknown_cleanup"),
+    ]:
+        await s.facts(**kwargs)
+        prediction = await arb.decide(s.db, s.a)
+        assert prediction == windows.Prediction(a.number, "queued", reason)
+    s.now += 119_999
+    assert (await arb.decide(s.db, s.a)).reason == "unknown_age"
+    s.now += 1
+    await s.facts()
+    assert await arb.decide(s.db, s.a) is None
+    assert await arb.read(s.db, s.a, a.number) == windows.Prediction(
+        a.number, "timeout", "owner_required"
+    )
+    assert not any(r["state"] == "selected" for r in await s.audit())
+
+
+async def test_only_project_authorized_sessions_can_use_requests(stand):
+    s = stand
+    arb = s.shadow()
+    for extra in [
+        {"session_id": 1},
+        {"principal_id": s.bob},
+        {"project": "other"},
+        {"operation": "exec"},
+        {"cmd": "run"},
+        {"duration_s": True},
+        {"duration_s": 0},
+    ]:
+        with pytest.raises(ValueError):
+            await arb.submit(s.db, s.a, dict(BODY, **extra))
+    with pytest.raises(PermissionError):
+        await arb.submit(s.db, "not-a-session", BODY)
+    a, b = await s.pair()
+    other = await admin.create_browser_session(s.db, s.alice)
+    for session in (s.b, other):
+        with pytest.raises(PermissionError):
+            await arb.read(s.db, session, a.number)
+    await s.facts()
+    await s.db.execute(
+        "UPDATE project_memberships SET role='viewer' WHERE project_id=? AND principal_id=?",
+        (s.project, s.alice),
+    )
+    await s.db.commit()
+    assert (await arb.read(s.db, s.a, a.number)).state == "queued"
+    with pytest.raises(PermissionError):
+        await arb.submit(s.db, s.a, BODY)
+    with pytest.raises(PermissionError):
+        await arb.decide(s.db, s.a)
+    assert (await arb.decide(s.db, s.b)).number == b.number
+    assert (await arb.read(s.db, s.a, a.number)).state == "revoked"
+    await s.db.execute(
+        "DELETE FROM project_memberships WHERE principal_id=?", (s.alice,)
+    )
+    await s.db.commit()
+    with pytest.raises(PermissionError):
+        await arb.read(s.db, s.a, a.number)
+    await admin.revoke_browser_session(s.db, s.b)
+    with pytest.raises(PermissionError):
+        await arb.read(s.db, s.b, b.number)
+    with pytest.raises(PermissionError):
+        await arb.reconcile(s.db, s.b, b.number)
+
+
+async def test_age_and_skew_boundaries_and_failed_audit(stand, monkeypatch):
+    s = stand
+    a, _ = await s.pair()
+    await s.facts(ages=(20_000, 20_000, 25_000, 30_000))
+    previous = await s.audit()
+
+    async def fail(*args, **kwargs):
+        raise OSError("audit unavailable")
+
+    with monkeypatch.context() as m:
+        m.setattr(admin, "write_audit", fail)
+        with pytest.raises(OSError):
+            await s.issue(s.db, s.a)
+    async with s.fresh() as other:
+        assert (await s.shadow().read(other, s.a, a.number)).state == "queued"
+    assert await s.audit() == previous
+    assert await s.issue(s.db, s.a) == SimulatedReceipt(a.number)
+
+
+async def test_newer_negative_snapshot_wins(stand):
+    s = stand
+    await s.pair()
+    await s.facts()
+    async with s.fresh() as contender:
+        await s.facts(inventory={"clear": 0})
+        assert (await s.shadow().decide(contender, s.a)).reason == "busy"
+        assert (await s.audit())[-1]["versions"]["inventory"] == 2
+    await s.db.execute(
+        "UPDATE principals SET status='disabled' WHERE id=?", (s.sources["queue"],)
+    )
+    await s.db.commit()
+    assert (await s.shadow().decide(s.db, s.a)).reason == "unknown_source"
+    with pytest.raises(ValueError):
+        windows.K8WindowArbitration(
+            "shadow", sources=dict(s.sources, lease=s.sources["queue"])
+        )
+
+
+async def test_window_migration_upgrade_is_replayable(tmp_path, monkeypatch):
+    db = await database.connect(str(tmp_path / "upgrade.db"))
+    try:
+        await db.executescript(database._SCHEMA)
+        with monkeypatch.context() as m:
+            m.setattr(
+                database,
+                "_MIGRATIONS",
+                [
+                    item
+                    for item in database._MIGRATIONS
+                    if not item[0].endswith("_2467")
+                ],
+            )
+            await database._migrate(db)
+        await database._migrate(db)
+        await database._migrate(db)
+        assert not await database.fetchall(db, "SELECT * FROM k8_window_requests")
+        assert not await database.fetchall(db, "SELECT * FROM k8_window_observations")
+        assert not await database.fetchall(db, "PRAGMA foreign_key_check")
+    finally:
+        await db.close()
+
+
+async def test_old_matching_evidence_cannot_end_selection(stand):
+    s = stand
+    a, _ = await s.pair()
+    await s.facts(number=a.number)
+    receipt = await s.issue(s.db, s.a)
+    assert (await s.close(s.db, s.a, receipt)).state == "owner_required"
+    await s.facts(number=a.number, skip="lease")
+    assert (await s.close(s.db, s.a, receipt)).state == "owner_required"
+    await s.facts(number=a.number)
+    assert (await s.close(s.db, s.a, receipt)).state == "finished"
+
+
+async def test_parallel_idempotency_and_expiry_before_retry(stand):
+    s = stand
+    async with s.fresh() as second:
+        a, same = await asyncio.gather(
+            s.shadow().submit(s.db, s.a, BODY),
+            s.shadow().submit(second, s.a, BODY),
+        )
+    assert a == same
+    assert len(await s.audit()) == 1
+    await s.facts()
+    assert await s.issue(s.db, s.a) == SimulatedReceipt(a.number)
+    s.now += 60_000
+    assert (await s.shadow().submit(s.db, s.a, BODY)).state == "owner_required"
+    assert len(await s.audit()) == 3
+
+
+async def test_revocation_after_selection_never_opens_next_window(stand):
+    s = stand
+    a, b = await s.pair()
+    await s.facts()
+    assert await s.issue(s.db, s.a) == SimulatedReceipt(a.number)
+    async with s.fresh() as second:
+        await admin.revoke_browser_session(second, s.a)
+    with pytest.raises(PermissionError):
+        await s.shadow().submit(s.db, s.a, BODY)
+    assert (await s.shadow().decide(s.db, s.b)).reason == "owner_required"
+    assert (await s.shadow().read(s.db, s.b, b.number)).state == "queued"
+    assert await s.issue(s.db, s.b) is None
