@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -214,7 +215,7 @@ def _assess(
             row = facts[kind]
             if (
                 row["for_request"] != request["id"]
-                or row["observed_ms"] < request["selected_ms"]
+                or row["observed_ms"] <= request["selected_ms"]
                 or row["version"] <= request[kind + "_version"]
             ):
                 return "unknown_outcome"
@@ -270,6 +271,21 @@ def _deadline(row: aiosqlite.Row) -> int:
     return row["selected_ms"] + min(row["duration_s"] * 1000, MAX_HOLD_MS)
 
 
+@asynccontextmanager
+async def _transaction(db: aiosqlite.Connection) -> AsyncIterator[None]:
+    # write_transaction rolls back body errors. A failing COMMIT can also
+    # leave a transaction open. Never infer success or retry an uncertain write.
+    if db.in_transaction:
+        raise RuntimeError("a dedicated connection is required")
+    try:
+        async with write_transaction(db):
+            yield
+    except BaseException:
+        if db.in_transaction:
+            await db.rollback()
+        raise
+
+
 class K8WindowArbitration:
     def __init__(
         self,
@@ -291,11 +307,9 @@ class K8WindowArbitration:
         self._pins = MappingProxyType(pins)
         self._clock = clock
 
-    def _check(self, db: aiosqlite.Connection) -> None:
+    def _check(self) -> None:
         if not self._shadow:
             raise PermissionError("off")
-        if db.in_transaction:
-            raise RuntimeError("a dedicated connection is required")
 
     async def _authenticate(
         self, db: aiosqlite.Connection, cookie: str, permission: str
@@ -314,9 +328,9 @@ class K8WindowArbitration:
     async def submit(
         self, db: aiosqlite.Connection, cookie: str, body: dict[str, object]
     ) -> Prediction:
-        self._check(db)
+        self._check()
         request = WindowRequest.model_validate(body)
-        async with write_transaction(db):
+        async with _transaction(db):
             actor = await self._authenticate(db, cookie, WRITE)
             found = await fetchall(
                 db,
@@ -361,8 +375,8 @@ class K8WindowArbitration:
     async def read(
         self, db: aiosqlite.Connection, cookie: str, number: int
     ) -> Prediction:
-        self._check(db)
-        async with write_transaction(db):
+        self._check()
+        async with _transaction(db):
             actor = await self._authenticate(db, cookie, READ)
             rows = await fetchall(
                 db, "SELECT * FROM k8_window_requests WHERE id=?", (number,)
@@ -401,24 +415,32 @@ class K8WindowArbitration:
             return "owner_required"
         now = self._clock()
         holder = await _access(db, current["session_id"], WRITE, now)
-        if _expired(current, now) or holder is None or not holder.owns(current):
+        now = self._clock()
+        if (
+            _expired(current, now)
+            or holder is None
+            or not holder.owns(current)
+            or not _unexpired(holder.expires_at, now)
+        ):
             await _record(db, actor, current, "owner_required", "unknown_outcome", now)
             return "owner_required"
         return "earlier_request"
 
     async def decide(self, db: aiosqlite.Connection, cookie: str) -> Prediction | None:
         """Evaluate FIFO, never a caller-nominated winner."""
-        self._check(db)
-        async with write_transaction(db):
+        self._check()
+        async with _transaction(db):
             actor = await self._authenticate(db, cookie, WRITE)
-            holding = await self._holding(db, actor)
             head = await self._head(db, actor)
+            holding = await self._holding(db, actor)
             if head is None:
                 return None
             row, author = head
-            if holding:
-                return await _record(db, actor, row, "queued", holding, self._clock())
-            facts = await _evidence(db, self._pins, row, self._clock)
+            facts = (
+                Evidence(holding, {}, self._clock())
+                if holding
+                else await _evidence(db, self._pins, row, self._clock)
+            )
             now = facts.now
             # The write lock freezes membership and revocation, not the clock.
             if expired := _expired(row, now):
@@ -437,8 +459,8 @@ class K8WindowArbitration:
         self, db: aiosqlite.Connection, cookie: str, number: int
     ) -> Prediction:
         """Only matching independent completion and cleanup can close a prediction."""
-        self._check(db)
-        async with write_transaction(db):
+        self._check()
+        async with _transaction(db):
             actor = await self._authenticate(db, cookie, WRITE)
             row = await _current(db)
             if (

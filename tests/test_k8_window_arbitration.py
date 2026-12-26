@@ -141,6 +141,7 @@ async def test_concurrent_requests_use_one_current_epoch(stand):
     assert await race(s) == [SimulatedReceipt(a.number)]
     assert (await s.shadow().read(s.db, s.a, a.number)).state == "selected"
     assert (await s.shadow().read(s.db, s.b, b.number)).reason == "earlier_request"
+    s.now += 1
     await s.facts(number=a.number)
     old = SimulatedReceipt(a.number)
     assert (await s.close(s.db, s.a, old)).state == "finished"
@@ -410,6 +411,10 @@ async def test_old_matching_evidence_cannot_end_selection(stand):
     await s.facts(number=a.number)
     receipt = await s.issue(s.db, s.a)
     assert (await s.close(s.db, s.a, receipt)).state == "owner_required"
+    await s.facts(number=a.number)
+    assert (await s.close(s.db, s.a, receipt)).state == "owner_required"
+    assert await race(s) == []
+    s.now += 1
     await s.facts(number=a.number, skip="lease")
     assert (await s.close(s.db, s.a, receipt)).state == "owner_required"
     await s.facts(number=a.number)
@@ -451,6 +456,7 @@ async def test_no_window_details_reach_shared_event_feed(stand):
     a, _ = await s.pair()
     await s.facts()
     receipt = await s.issue(s.db, s.a)
+    s.now += 1
     await s.facts(number=a.number)
     await s.close(s.db, s.b, receipt)
     assert (await s.audit())[-1]["state"] == "finished"
@@ -524,3 +530,54 @@ def test_empty_mode_is_not_an_implicit_default(monkeypatch):
     monkeypatch.setenv("HAIPLANE_K8_WINDOW_MODE", "")
     with pytest.raises(ValueError, match="K8_WINDOW_MODE"):
         windows.from_environment()
+
+
+@pytest.mark.parametrize("persisted", [False, True])
+async def test_failed_commit_does_not_hold_connection_or_repeat_decision(
+    stand, monkeypatch, persisted
+):
+    s = stand
+    a, b = await s.pair()
+    await s.facts()
+    commit = s.db.commit
+
+    async def uncertain_commit():
+        if persisted:
+            await commit()
+        raise OSError("failed commit acknowledgement")
+
+    with monkeypatch.context() as m:
+        m.setattr(s.db, "commit", uncertain_commit)
+        with pytest.raises(OSError):
+            await s.issue(s.db, s.a)
+    assert not s.db.in_transaction
+    async with s.fresh() as other:
+        state = await s.shadow().read(other, s.a, a.number)
+        assert state.state == ("selected" if persisted else "queued")
+    result = await s.issue(s.db, s.a)
+    assert result == (None if persisted else SimulatedReceipt(a.number))
+    assert (await s.shadow().read(s.db, s.b, b.number)).state == "queued"
+    assert len([r for r in await s.audit() if r["state"] == "selected"]) == 1
+
+
+@pytest.mark.parametrize("advance", [60000, 120000])
+async def test_deadline_during_busy_check(stand, monkeypatch, advance):
+    s = stand
+    a, b = await s.pair()
+    await s.facts()
+    await s.issue(s.db, s.a)
+    original = windows._access
+
+    async def delayed_access(*args):
+        actor = await original(*args)
+        if actor.principal_id == s.alice:
+            s.now += advance
+        return actor
+
+    monkeypatch.setattr(windows, "_access", delayed_access)
+    decision = await s.shadow().decide(s.db, s.b)
+    assert decision.number == b.number
+    assert decision.state == ("timeout" if advance == 120000 else "queued")
+    assert decision.reason == "owner_required"
+    assert (await s.audit())[-2]["number"] == a.number
+    assert (await s.audit())[-2]["state"] == "owner_required"
