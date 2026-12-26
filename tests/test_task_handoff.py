@@ -297,3 +297,38 @@ async def test_mcp_bearer_is_forwarded_to_rest(h, monkeypatch):
         )
     finally:
         bearer_context_reset(handle)
+
+
+@pytest.mark.parametrize("unsafe", ['bad"token', "bad\\token"])
+async def test_unsafe_bearer_is_rejected_before_io(h, monkeypatch, unsafe):
+    monkeypatch.setattr(config, "NOTESFORLLM_TOKEN", unsafe)
+    result = await h.client.get(h.path, headers=h.human_auth)
+    assert result.status_code == 503 and not h.notes.calls
+
+
+async def test_claim_and_space_use_one_snapshot(h, monkeypatch):
+    from hub import repository
+    from hub.services import task_handoff
+
+    session = await _implementer_session(h, h.tid)
+    await _pair_start_implementer(h, h.tid, session)
+    pid = await _project(h.db, "moved")
+    original = repository.list_task_ancestry
+    seen = []
+
+    async def move_between_reads(conn, ids):
+        if not seen:
+            seen.append(conn)
+            assert conn.in_transaction
+            await h.db.execute(
+                "UPDATE tasks SET project_id=?, claim_nonce=NULL WHERE id=?",
+                (pid, h.tid),
+            )
+            await h.db.commit()
+        return await original(conn, ids)
+
+    monkeypatch.setattr(task_handoff.repo, "list_task_ancestry", move_between_reads)
+    result = await h.client.post(h.path, headers=session, json=NOTE)
+    assert result.status_code in (403, 409)
+    assert seen and not await events(h)
+    assert all("/moved/" not in req.url.path for req in h.notes.calls)

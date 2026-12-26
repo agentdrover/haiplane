@@ -1,14 +1,37 @@
 """Read and write the task's latest handoff without copying it to Hub storage."""
 
-from typing import Annotated
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Path, Request, Response
+
+from fastapi.routing import APIRoute
 
 from hub.auth import current_identity
 from hub.integrations.notesforllm import Handoff, HandoffError, HandoffWrite
 from hub.services import task_handoff
 
-router = APIRouter()
+
+class _HandoffRoute(APIRoute):
+    """Bound incoming bytes before FastAPI materializes nested JSON."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            if request.method == "POST":
+                data = bytearray()
+                async for chunk in request.stream():
+                    if len(data) + len(chunk) > 256 * 1024:
+                        raise HTTPException(413, detail={"reason": "handoff_too_large"})
+                    data.extend(chunk)
+                request._body = bytes(data)
+            return await handler(request)
+
+        return handle
+
+
+router = APIRouter(route_class=_HandoffRoute)
 TaskID = Annotated[int, Path(gt=0, le=2**63 - 1)]
 
 

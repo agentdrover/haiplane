@@ -65,7 +65,7 @@ def _settings() -> tuple[str, str]:
             and not url.userinfo
             and not url.query
             and not url.fragment
-            and re.fullmatch(r"[!-~]+", token)
+            and re.fullmatch(r"[a-zA-Z0-9._~+/-]+=*", token)
         ):
             return base, token
     except httpx.InvalidURL:
@@ -108,8 +108,13 @@ async def _request(url: str, token: str, body: dict[str, Any] | None) -> Handoff
                 != "application/json"
             ):
                 raise ValueError
+            if (
+                response.headers.get("content-encoding", "identity").lower()
+                != "identity"
+            ):
+                raise ValueError
             data = bytearray()
-            async for part in response.aiter_bytes():
+            async for part in response.aiter_bytes(chunk_size=65536):
                 data.extend(part)
                 if len(data) > 1024 * 1024:
                     raise ValueError
