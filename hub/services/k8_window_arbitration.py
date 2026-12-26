@@ -281,8 +281,9 @@ async def _transaction(db: aiosqlite.Connection) -> AsyncIterator[None]:
         async with write_transaction(db):
             yield
     except BaseException:
-        if db.in_transaction:
-            await db.rollback()
+        # Queue rollback even if a cancelled BEGIN is still pending on the
+        # SQLite worker. It is a no-op when the operation already committed.
+        await db.rollback()
         raise
 
 
@@ -405,7 +406,7 @@ class K8WindowArbitration:
             author = await _access(db, row["session_id"], WRITE, now)
             if author is not None and author.owns(row):
                 return row, author
-            await _record(db, actor, row, "revoked", "access_denied", now)
+            await _record(db, actor, row, "revoked", "access_denied", self._clock())
 
     async def _holding(self, db: aiosqlite.Connection, actor: Actor) -> str | None:
         current = await _current(db)

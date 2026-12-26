@@ -293,7 +293,9 @@ async def test_missing_or_stale_cleanup_evidence_never_grants(stand):
     assert await arb.read(s.db, s.a, a.number) == windows.Prediction(
         a.number, "timeout", "owner_required"
     )
-    assert not any(r["state"] == "selected" for r in await s.audit())
+    audit = await s.audit()
+    assert not any(r["state"] == "selected" for r in audit)
+    assert (audit[-1]["state"], audit[-1]["reason"]) == ("timeout", "owner_required")
 
 
 async def test_only_project_authorized_sessions_can_use_requests(stand):
@@ -581,3 +583,58 @@ async def test_deadline_during_busy_check(stand, monkeypatch, advance):
     assert decision.reason == "owner_required"
     assert (await s.audit())[-2]["number"] == a.number
     assert (await s.audit())[-2]["state"] == "owner_required"
+
+
+async def test_caller_expiry_while_rejecting_revoked_head(stand, monkeypatch):
+    from datetime import datetime, timezone
+
+    s = stand
+    a = await s.shadow().submit(s.db, s.a, BODY)
+    await admin.revoke_browser_session(s.db, s.a)
+    expiry = datetime.fromtimestamp((s.now + 10) / 1000, timezone.utc)
+    await s.db.execute(
+        "UPDATE browser_sessions SET expires_at=? WHERE principal_id=?",
+        (expiry.isoformat(), s.bob),
+    )
+    await s.db.commit()
+    original = windows._access
+
+    async def slow_denial(*args):
+        actor = await original(*args)
+        if actor is None:
+            s.now += 10
+        return actor
+
+    monkeypatch.setattr(windows, "_access", slow_denial)
+    with pytest.raises(PermissionError):
+        await s.shadow().decide(s.db, s.b)
+    assert [r["reason"] for r in await s.audit() if r["number"] == a.number] == [
+        "submitted"
+    ]
+
+
+async def test_cancel_pending_begin_leaves_no_transaction(stand, monkeypatch):
+    s = stand
+    entered = asyncio.Event()
+    async with s.fresh() as other:
+        execute = other.execute
+
+        def observed_execute(sql, *args):
+            if sql == "BEGIN IMMEDIATE":
+                entered.set()
+            return execute(sql, *args)
+
+        monkeypatch.setattr(other, "execute", observed_execute)
+        await s.db.execute("BEGIN IMMEDIATE")
+        try:
+            pending = asyncio.create_task(s.shadow().submit(other, s.a, BODY))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            pending.cancel()
+            await asyncio.sleep(0)
+        finally:
+            await s.db.rollback()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert not await database.fetchall(other, "SELECT 1 FROM k8_window_requests")
+        assert not other.in_transaction
+        assert (await s.shadow().submit(other, s.a, BODY)).state == "queued"
