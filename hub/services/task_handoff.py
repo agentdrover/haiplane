@@ -94,9 +94,15 @@ async def _writer(
     return identity.principal_id is not None or task["claimed_by"] == identity.username
 
 
+@dataclass(frozen=True)
+class Access:
+    target: Target
+    claim: tuple[Any, ...] = ()
+
+
 async def _authorize(
     db: aiosqlite.Connection, task_id: int, identity: TokenIdentity, write: bool
-) -> Target:
+) -> Access:
     if identity.auth_source == "open_mode" or not identity.has_permission("tasks.read"):
         raise HandoffError(403, "handoff_forbidden", "нет права чтения")
     row = await repo.get_task(db, task_id)
@@ -104,7 +110,18 @@ async def _authorize(
         raise HandoffError(404, "task_missing", "задача не найдена")
     if write and not await _writer(db, dict(row), identity):
         raise HandoffError(403, "handoff_forbidden", "нет права записи")
-    return await target_for_task(db, task_id)
+    claim = ()
+    if write and not identity.is_human:
+        claim = tuple(
+            row[k]
+            for k in (
+                "claim_session_id",
+                "claimed_at",
+                "claim_nonce",
+                "executor_run_id",
+            )
+        )
+    return Access(await target_for_task(db, task_id), claim)
 
 
 async def exchange(
@@ -113,7 +130,8 @@ async def exchange(
     identity: TokenIdentity,
     body: HandoffWrite | None = None,
 ) -> Handoff:
-    target = await _authorize(db, task_id, identity, body is not None)
+    access = await _authorize(db, task_id, identity, body is not None)
+    target = access.target
     if body is None:
         note = await notesforllm.exchange(target.space, task_id)
         if await target_for_task(db, task_id) != target:
@@ -127,11 +145,13 @@ async def exchange(
     # Never keep SQLite's write lock across HTTP. If ownership has changed,
     # do not attribute the returned page to a different project or holder.
     async with write_transaction(db):
-        if await _authorize(db, task_id, identity, True) != target:
+        if await _authorize(db, task_id, identity, True) != access:
             raise HandoffError(
-                409, "handoff_target_changed", "привязка проекта изменилась"
+                409, "handoff_target_changed", "проект или держатель изменился"
             )
-        await _record_page(db, task_id, target, identity.username, note.page_id)
+        # A repeated idempotency key can return another writer's newer page.
+        if note.author == identity.username:
+            await _record_page(db, task_id, target, identity.username, note.page_id)
     return note
 
 

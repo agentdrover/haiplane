@@ -1,6 +1,7 @@
 """Local ASGI calls and a synthetic notes HTTP transport. No external service."""
 
 import json
+import secrets
 from types import SimpleNamespace
 
 import httpx
@@ -15,13 +16,14 @@ NOTE = dict(
     first_next_step="next",
     idempotency_key="request-1",
 )
-SECRET = "synthetic-service-credential"
+SECRET = secrets.token_urlsafe(24)
 
 
 class Notes:
     def __init__(self):
         self.calls = []
         self.pages = {}
+        self.seen = set()
         self.failure = None
 
     def reply(self, request):
@@ -35,11 +37,15 @@ class Notes:
         assert version == "v1"
         if request.method == "POST":
             body = json.loads(request.content)
+            key = (path, body["idempotency_key"])
+            if key in self.seen:
+                return httpx.Response(200, json=self.pages[path])
+            self.seen.add(key)
             self.pages[path] = dict(
                 space=space,
                 task=task,
                 task_id=task,
-                page_id="page",
+                page_id=f"page-{len(self.seen)}",
                 title="Handoff",
                 goal=body["goal"],
                 current_state=body["current_state"],

@@ -1,6 +1,7 @@
 """Bounded notesforllm handoff calls. Never relay upstream diagnostics."""
 
 import asyncio
+import json
 import re
 from typing import Annotated, Any
 
@@ -87,11 +88,19 @@ def _check_status(response: httpx.Response, write: bool) -> None:
 
 async def _request(url: str, token: str, body: dict[str, Any] | None) -> Handoff:
     headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
+    content = None
+    if body is not None:
+        content = json.dumps(
+            body, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode()
+        if len(content) > 256 * 1024:
+            raise HandoffError(413, "handoff_too_large", "запись превышает 256 КиБ")
+        headers["Content-Type"] = "application/json"
     async with httpx.AsyncClient(
         timeout=4, trust_env=False, follow_redirects=False
     ) as client:
         async with client.stream(
-            "POST" if body is not None else "GET", url, headers=headers, json=body
+            "POST" if body is not None else "GET", url, headers=headers, content=content
         ) as response:
             _check_status(response, body is not None)
             if (

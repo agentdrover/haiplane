@@ -227,3 +227,73 @@ async def test_cross_project_change_during_read(h):
     h.notes.failure = move
     resp = await h.client.get(h.path, headers=h.human_auth)
     assert resp.status_code == 409 and NOTE["goal"] not in resp.text
+
+
+async def test_replaying_a_key_does_not_attribute_an_external_page_to_the_caller(h):
+    resp = await h.client.post(h.path, headers=h.human_auth, json=NOTE)
+    assert resp.status_code == 200
+    page = h.notes.pages[h.notes.calls[0].url.path]
+    page.update(author="another-writer", page_id="later", goal="newer")
+    replay = await h.client.post(h.path, headers=h.human_auth, json=NOTE)
+    assert replay.json()["author"] == "another-writer"
+    assert len(await events(h)) == 1
+
+
+async def test_size_includes_utf8_and_optional_fields(h):
+    resp = await h.client.post(
+        h.path,
+        headers=h.human_auth,
+        json={**NOTE, "provenance": {"extra": "я" * 131072}},
+    )
+    assert resp.status_code == 413
+    assert not h.notes.calls and not await events(h)
+
+
+async def test_reclaimed_by_same_agent_during_write(h):
+    claimed = await h.client.post(
+        f"/api/tasks/{h.tid}/claim",
+        headers=h.agent_auth,
+        json={"agent": "other", "session_id": "first"},
+    )
+    assert claimed.status_code == 200
+
+    async def change(request):
+        h.notes.failure = None
+        await h.db.execute(
+            "UPDATE tasks SET claim_session_id='second' WHERE id=?", (h.tid,)
+        )
+        await h.db.commit()
+        return h.notes.reply(request)
+
+    h.notes.failure = change
+    resp = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    assert resp.status_code == 409 and not await events(h)
+
+
+async def test_mcp_bearer_is_forwarded_to_rest(h, monkeypatch):
+    from hub import mcp_server
+    from hub.mcp_internal_auth import bearer_context_set, bearer_context_reset
+
+    monkeypatch.setattr(mcp_server, "_hub_url", lambda: "http://test")
+    monkeypatch.setattr(
+        mcp_server,
+        "_rest_client",
+        lambda timeout: httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=h.client._transport.app)
+        ),
+    )
+    monkeypatch.setenv("HAIPLANE_HUB_TOKEN", h.human_auth["Authorization"].split()[1])
+    handle = bearer_context_set("other")
+    try:
+        with pytest.raises(mcp_server.HubApiError) as denied:
+            await mcp_server.hub_task_handoff(h.tid, NOTE)
+        assert denied.value.payload["reason"] == "handoff_forbidden"
+        assert not h.notes.calls
+        assert (
+            await h.client.post(h.path, headers=h.human_auth, json=NOTE)
+        ).status_code == 200
+        assert (
+            json.loads(await mcp_server.hub_task_handoff(h.tid))["author"] == "writer"
+        )
+    finally:
+        bearer_context_reset(handle)
