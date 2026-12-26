@@ -201,9 +201,10 @@ async def exchange(
 
 
 def _page_payload(task_id: int, page_id: str) -> dict[str, str]:
-    # Only a local link and the fingerprint of this revision go into events.
+    # v2 receipts attest both fields against POST. Legacy receipts checked
+    # only the author and cannot authorize forwarding after a project move.
     revision = hashlib.sha256(page_id.encode()).hexdigest()
-    return {"link": f"/api/tasks/{task_id}/handoff#{revision}"}
+    return {"link": f"/api/tasks/{task_id}/handoff#v2-{revision}"}
 
 
 async def recorded_for_project(
@@ -217,8 +218,13 @@ async def recorded_for_project(
     rows = await fetchall(
         db,
         "SELECT project_id, actor FROM events "
-        "WHERE task_id=? AND kind='handoff_written' AND payload=?",
-        (task_id, json.dumps(_page_payload(task_id, note.page_id))),
+        "WHERE task_id=? AND kind='handoff_written' AND payload=? "
+        "AND created_at >= datetime('now', ?)",
+        (
+            task_id,
+            json.dumps(_page_payload(task_id, note.page_id)),
+            f"-{repo.EVENTS_RETENTION_DAYS} days",
+        ),
     )
     return bool(rows) and all(
         row["project_id"] == target.project_id and row["actor"] == note.author

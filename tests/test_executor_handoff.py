@@ -433,3 +433,38 @@ async def test_replayed_post_cannot_endorse_a_different_page_by_the_same_author(
     assert replay.page_id == "other-page"
     prompt = await handoff.prepare(db, task, project)
     assert "old-private" not in await prompt()
+
+
+@pytest.mark.parametrize("proof", ["legacy", "expired", "different_author"])
+async def test_only_recent_verified_receipts_allow_automatic_disclosure(
+    db, monkeypatch, proof
+):
+    import hashlib
+
+    task, launch = await d._door_launch(db, await d._human(db))
+    await record(db, task)
+    if proof == "legacy":
+        digest = hashlib.sha256(b"sample").hexdigest()
+        await db.execute(
+            "UPDATE events SET payload=? WHERE kind='handoff_written' AND task_id=?",
+            (json.dumps({"link": f"/api/tasks/{task}/handoff#{digest}"}), task),
+        )
+    elif proof == "expired":
+        await db.execute(
+            "UPDATE events SET created_at=datetime('now','-15 days') WHERE kind='handoff_written' AND task_id=?",
+            (task,),
+        )
+    else:
+        await db.execute(
+            "UPDATE events SET actor='different' WHERE kind='handoff_written' AND task_id=?",
+            (task,),
+        )
+    await db.commit()
+    orders = d._creator(monkeypatch, [d._CREATED])
+    notes(
+        monkeypatch,
+        lambda req: httpx.Response(200, json=page(req, "old-private", "next")),
+    )
+    assert (await launch()).launched
+    assert "old-private" not in orders[0]["prompt_text"]
+    assert "передача недоступна" in orders[0]["prompt_text"]
