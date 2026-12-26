@@ -89,16 +89,20 @@ async def _writer(
 
 
 def _manual_holder(task: dict[str, Any], identity: TokenIdentity) -> bool:
-    # The display name in a claim is caller-supplied. A DB claim needs
-    # its principal even when the name matches a different API key.
-    if (
-        not task["claim_session_id"]
-        or task["implementer_principal_id"] != identity.principal_id
-    ):
+    if not task["claim_session_id"]:
         return False
-    if identity.principal_id is not None:
-        return True
-    if identity.auth_source != "env" or task["handoff_env_actor"] != identity.username:
+    # An expired DB claim can leave its principal on the task. The new
+    # acquisition's attribution takes precedence over that historical ID.
+    actor = task["handoff_env_actor"]
+    if actor is None:
+        return identity.principal_id is not None and (
+            task["implementer_principal_id"] == identity.principal_id
+        )
+    if (
+        identity.auth_source != "env"
+        or identity.principal_id is not None
+        or actor != identity.username
+    ):
         return False
     holder = (task["claimed_by"] or "").strip()
     # Direct pair-start from open (#852) sets the session and assignment
@@ -129,6 +133,7 @@ async def _authorize(
         claim = tuple(
             row[k]
             for k in (
+                "handoff_capture",
                 "claim_session_id",
                 "claimed_at",
                 "claim_nonce",

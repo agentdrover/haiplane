@@ -3591,11 +3591,7 @@ async def api_pair_start_task(
         implementer_principal_id=(identity.principal_id if identity.is_agent else None),
         caller_is_agent=identity.is_agent,
         session_token=_implementer_token(request, identity),
-        handoff_env_actor=(
-            identity.username
-            if identity.is_agent and identity.auth_source == "env"
-            else None
-        ),
+        handoff_env_actor=_handoff_env_actor(identity),
         after=lambda: _record_slot_capture(request, identity, task_id),
     )
     return view
@@ -3618,14 +3614,20 @@ async def api_claim_task(
         implementer_principal_id=(identity.principal_id if identity.is_agent else None),
         caller_is_agent=identity.is_agent,
         session_token=_implementer_token(request, identity),
-        handoff_env_actor=(
-            identity.username
-            if identity.is_agent and identity.auth_source == "env"
-            else None
-        ),
+        handoff_env_actor=_handoff_env_actor(identity),
     )
     await _record_slot_capture(request, identity, task_id)
     return view
+
+
+def _handoff_env_actor(identity) -> str | None:
+    # NULL selects DB principal checks. An unowned capture (e.g. a human
+    # starting work) must not resurrect a previous holder's principal.
+    if identity.is_agent and identity.principal_id is not None:
+        return None
+    return (
+        identity.username if identity.is_agent and identity.auth_source == "env" else ""
+    )
 
 
 def _implementer_token(request: Request, identity) -> str:

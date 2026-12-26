@@ -2110,6 +2110,7 @@ async def _pair_start_write(
     # acquisition, even if the caller supplies a different display name.
     if starting_status == "open":
         update_fields["handoff_env_actor"] = handoff_env_actor
+        update_fields["handoff_capture"] = secrets.token_hex(16)
     await _stamp_claim(
         db, update_fields, starting_status, caller_run, session_token, task_id
     )
@@ -5346,6 +5347,7 @@ async def _claim_write(
     session_note = f" session={body.session_id}" if body.session_id else ""
     claim_fields: dict[str, Any] = {
         "handoff_env_actor": handoff_env_actor,
+        "handoff_capture": secrets.token_hex(16),
         "claimed_by": body.agent,
         "claim_session_id": body.session_id or None,
         "claimed_at": datetime.now(UTC).replace(microsecond=0).isoformat(),

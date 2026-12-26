@@ -620,7 +620,68 @@ async def test_new_claim_replaces_env_attribution(h, monkeypatch):
     )
     assert claimed.status_code == 200
     assert "handoff_env_actor" not in claimed.json()
+    assert "handoff_capture" not in claimed.json()
     assert (
         await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
     ).status_code == 403
     assert (await h.client.post(h.path, headers=peer, json=NOTE)).status_code == 200
+
+
+@pytest.mark.parametrize("route", ["claim", "pair-start"])
+async def test_env_acquisition_supersedes_expired_db_holder(h, route):
+    from hub.services import admin, run_claim
+    from hub import repository
+
+    former = await admin.create_principal(
+        h.db, kind="agent", username="former", role_slug="agent"
+    )
+    key = await admin.create_api_key(h.db, former["id"], name="former")
+    old = {"Authorization": f"Bearer {key['plaintext_key']}"}
+    path = f"/api/tasks/{h.tid}"
+    started = await h.client.post(
+        path + "/claim", headers=old, json={"agent": "former", "session_id": "initial"}
+    )
+    assert started.status_code == 200
+    task = dict(await repository.get_task(h.db, h.tid))
+    assert await run_claim.expire_claim(h.db, task)
+    await h.db.commit()
+    args = (
+        {"agent": "other"}
+        if route == "claim"
+        else {"plan": "handoff", "git_mode": "remote"}
+    )
+    taken = await h.client.post(
+        f"{path}/{route}", headers=h.agent_auth, json={**args, "session_id": "new"}
+    )
+    assert taken.status_code == 200
+    assert (await h.client.post(h.path, headers=old, json=NOTE)).status_code == 403
+    assert not h.notes.calls
+    assert (
+        await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    ).status_code == 200
+
+
+async def test_reacquire_same_session_same_second_after_http(h):
+    path = f"/api/tasks/{h.tid}"
+    body = {"agent": "other", "session_id": "unchanged"}
+    first = await h.client.post(path + "/claim", headers=h.agent_auth, json=body)
+    assert first.status_code == 200
+
+    async def reacquire(request):
+        h.notes.failure = None
+        for action in ("release", "claim"):
+            result = await h.client.post(
+                f"{path}/{action}", headers=h.agent_auth, json=body
+            )
+            assert result.status_code == 200
+        await h.db.execute(
+            "UPDATE tasks SET claimed_at=? WHERE id=?",
+            (first.json()["claimed_at"], h.tid),
+        )
+        await h.db.commit()
+        return h.notes.reply(request)
+
+    h.notes.failure = reacquire
+    response = await h.client.post(h.path, headers=h.agent_auth, json=NOTE)
+    assert response.status_code == 409
+    assert not await events(h)
