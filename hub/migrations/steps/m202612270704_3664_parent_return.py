@@ -3,7 +3,7 @@
 MIGRATIONS = [
     (
         "parent_return_attempts_3664",
-        """CREATE TABLE parent_return_attempts (
+        """CREATE TABLE IF NOT EXISTS parent_return_attempts (
             grant_id TEXT PRIMARY KEY NOT NULL,
             project_id INTEGER NOT NULL,
             task_id INTEGER NOT NULL,
