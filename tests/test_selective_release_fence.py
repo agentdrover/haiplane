@@ -55,15 +55,19 @@ def test_independent_processes(tmp_path, shared):
 def test_writers_and_refs(tmp_path):
     g, j, lab = setup_case(tmp_path)
 
+    observed = []
+
     def before_write():
-        assert j.read() == ("sealed", g.binding, "")
+        observed.append(j.read())
         for kind in ("return", "normal-release", "other"):
-            assert not Lab(tmp_path, g).ordinary_writer(kind)
-        lab.live = replace(lab.live, pin=replace(g.pin, main=oid("changed")))
+            observed.append(Lab(tmp_path, g).ordinary_writer(kind))
+        lab.live = replace(lab.live, revoked=True)
+        observed.append(lab.live.revoked)
 
     lab.attach_counter(before_write)
     assert engine.submit(j, lab.port, g) == engine.Outcome.RECONCILE
     assert lab.calls() == 1
+    assert observed == [("sealed", g.binding, ""), False, False, False, True]
     assert lab.port.observe(policy.SLOT, j.epoch) is None
     assert not lab.ordinary_writer("return")
 
@@ -164,6 +168,8 @@ def revoke(root, g):
 def test_cross_process_revocation(tmp_path, before_send):
     g, j, lab = setup_case(tmp_path)
 
+    exits = []
+
     def barrier():
         child = multiprocessing.get_context("spawn").Process(
             target=revoke, args=(tmp_path, g)
@@ -173,7 +179,7 @@ def test_cross_process_revocation(tmp_path, before_send):
         if child.is_alive():
             child.terminate()
             child.join()
-        assert child.exitcode == 0
+        exits.append(child.exitcode)
 
     if before_send:
         pending = lab.port.pending
@@ -187,7 +193,73 @@ def test_cross_process_revocation(tmp_path, before_send):
     else:
         lab.attach_counter(barrier)
     assert engine.submit(j, lab.port, g) == engine.Outcome.RECONCILE
+    assert exits == [0]
     assert lab.live.revoked
     assert lab.calls() == int(not before_send)
     with lab.transaction() as tx:
         assert tx.merged() is None and tx.actual() is None
+
+
+@pytest.mark.parametrize("branch", ["main", "develop", "selective/3669"])
+@pytest.mark.parametrize("fault", ["missing", "moved"])
+@pytest.mark.parametrize("sent", [False, True])
+def test_actual_refs(tmp_path, branch, fault, sent):
+    g, j, lab = setup_case(tmp_path)
+
+    def change():
+        with lab.transaction() as tx:
+            if fault == "missing":
+                tx.db.execute("DELETE FROM tip WHERE branch=?", (branch,))
+            else:
+                tx.db.execute(
+                    "UPDATE tip SET sha=? WHERE branch=?", (oid("other"), branch)
+                )
+
+    if sent:
+        lab.attach_counter(change)
+    else:
+        pending = lab.port.pending
+
+        def race(*args):
+            view = pending(*args)
+            change()
+            return view
+
+        lab.port.pending = race
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECONCILE
+    with lab.transaction() as tx:
+        assert tx.merged() is None and tx.actual() is None
+        assert tx.db.execute(
+            "SELECT sha FROM tip WHERE branch=?", (branch,)
+        ).fetchone() == (None if fault == "missing" else (oid("other"),))
+    assert lab.calls() == int(sent)
+
+
+@pytest.mark.parametrize("fault", ["missing", "damaged", "replaced"])
+@pytest.mark.parametrize("sent", [False, True])
+def test_last_journal_barrier(tmp_path, fault, sent):
+    g, j, lab = setup_case(tmp_path)
+    saved = j.path.read_bytes()
+
+    def change():
+        j.path.rename(tmp_path / "sealed")
+        if fault != "missing":
+            j.path.write_bytes(saved if fault == "replaced" else b"invalid")
+
+    if sent:
+        lab.attach_counter(change)
+    else:
+        pending = lab.port.pending
+
+        def race(*args):
+            view = pending(*args)
+            change()
+            return view
+
+        lab.port.pending = race
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECONCILE
+    assert (tmp_path / "sealed").is_file()
+    assert lab.calls() == int(sent)
+    with lab.transaction() as tx:
+        assert tx.merged() is None and tx.actual() is None
+    assert not lab.ordinary_writer("return")

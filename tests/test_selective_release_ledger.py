@@ -37,6 +37,9 @@ def test_selective_accounting(tmp_path):
         ]
         assert not accounting.installed(tx.db, None, g)
         assert not accounting.installed(tx.db, oid("G"), g)
+        assert not accounting.installed(tx.db, oid("S"), g)
+    lab.attest_deployment(oid("S"))
+    with lab.transaction() as tx:
         assert accounting.installed(tx.db, oid("S"), g)
 
 

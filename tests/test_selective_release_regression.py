@@ -13,7 +13,7 @@ def test_ordinary_flow(tmp_path):
     lab.attach_counter()
     assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
     assert lab.ordinary_writer("normal-release")
-    assert lab.ordinary_writer("return")
+    assert lab.watch(j, ordinary_failure=True) == "return"
     lab.approval = g.binding
     assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
     assert lab.calls() == 0
@@ -42,6 +42,12 @@ def test_disabled_after_ambiguity(tmp_path, applied):
     other = Lab(tmp_path, g)
     other.attach_counter()
     other.disable()
+    assert other.watch(j, ordinary_failure=True) == "unknown"
+    with other.transaction() as tx:
+        assert (
+            tx.db.execute("SELECT 1 FROM state WHERE kind=\x27return\x27").fetchone()
+            is None
+        )
     other.live = replace(other.live, revoked=True)
     for kind in ("normal-release", "return", "other"):
         assert not other.ordinary_writer(kind)
@@ -62,8 +68,25 @@ def test_operator_resumes_ordinary_only(tmp_path):
     assert not lab.ordinary_writer("return")
     assert not lab.resume_ordinary(j, g.operator, oid("previous"))
     assert not lab.resume_ordinary(j, "other", oid("S"))
+    for prior in (oid("P"), None, oid("wrong")):
+        lab.attest_deployment(prior)
+        assert lab.watch(j, ordinary_failure=True) == "unverified"
+        assert not lab.resume_ordinary(j, g.operator, oid("S"))
+    lab.attest_deployment(oid("S"))
+    assert lab.watch(j) == "installed"
     assert lab.resume_ordinary(j, g.operator, oid("S"))
     assert lab.ordinary_writer("normal-release")
     assert lab.ordinary_writer("return")
     assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
     assert j.read() == proof and lab.calls() == 1
+
+
+def test_lost_deployment_source(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    lab.disable()
+    with lab.transaction() as tx:
+        tx.db.execute("ALTER TABLE deployment RENAME TO unavailable")
+    assert lab.watch(j, ordinary_failure=True) == "unverified"
+    assert not lab.resume_ordinary(j, g.operator, oid("S"))
+    assert not lab.ordinary_writer("normal-release")

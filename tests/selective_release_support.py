@@ -143,6 +143,7 @@ def prepare(root, grant):
     j.provision()
     with closing(sqlite3.connect(root / "stand.db")) as db, db:
         db.executescript("""
+        CREATE TABLE deployment(site TEXT,project TEXT,deployed_sha TEXT,PRIMARY KEY(site,project));
         CREATE TABLE authority(approval TEXT,live TEXT,disabled INTEGER,resumed INTEGER);
         CREATE TABLE dispatch(slot TEXT PRIMARY KEY,binding TEXT);
         CREATE TABLE tip(branch TEXT PRIMARY KEY,sha TEXT);
@@ -158,7 +159,13 @@ def prepare(root, grant):
             "INSERT INTO authority VALUES(?,?,0,0)",
             (grant.binding, encode(snapshot(grant.pin))),
         )
-        db.execute("INSERT INTO tip VALUES('main',?)", (grant.pin.main,))
+        db.execute(
+            "INSERT INTO deployment VALUES(?,?,?)", ("SIM-A11", policy.SITE, oid("P"))
+        )
+        db.executemany(
+            "INSERT INTO tip VALUES(?,?)",
+            [("main", oid("M")), ("develop", oid("D")), ("selective/3669", oid("H"))],
+        )
         db.executemany(
             "INSERT INTO selection VALUES(?,?,?,?,?,?)",
             [
@@ -214,6 +221,41 @@ class Lab:
     def approval(self, value):
         with self.transaction() as tx:
             tx.db.execute("UPDATE authority SET approval=?", (value,))
+
+    def attest_deployment(self, sha):
+        """Simulate the separate receiver event. Never called by credit or resume."""
+        with self.transaction() as tx:
+            tx.db.execute(
+                "UPDATE deployment SET deployed_sha=? WHERE site=? AND project=?",
+                (sha, "SIM-A11", policy.SITE),
+            )
+
+    def delivery_status(self, j):
+        try:
+            phase, binding, sha = j.read()
+            with self.transaction() as tx:
+                if phase == "ready" and tx.owner() is None:
+                    return "ordinary"
+                if (
+                    phase != "confirmed"
+                    or binding != self.grant.binding
+                    or tx.owner() != (policy.SLOT, j.epoch, binding)
+                ):
+                    return "unknown"
+                if tx.actual() is None or tx.actual()[0] != sha:
+                    return "unknown"
+                if accounting.installed(tx.db, sha, self.grant):
+                    return "installed"
+                return "unverified"
+        except (sqlite3.Error, OSError, manifest.Refused):
+            return "unknown"
+
+    def watch(self, j, ordinary_failure=False):
+        """Only a failed ordinary delivery may initiate the normal return."""
+        state = self.delivery_status(j)
+        if state == "ordinary" and ordinary_failure:
+            return "return" if self.ordinary_writer("return") else "unknown"
+        return state
 
     def disable(self):
         with self.transaction() as tx:
@@ -276,7 +318,13 @@ class Tx:
             "SELECT approval,live,disabled FROM authority"
         ).fetchone()
         view = decode(encoded)
-        if active:
+        actual = dict(self.db.execute("SELECT branch,sha FROM tip"))
+        expected = {
+            view.pin.base: view.pin.main,
+            view.pin.integration: view.pin.develop,
+            view.pin.source: view.pin.head,
+        }
+        if active or actual != expected:
             view = dataclasses.replace(view, exclusive=False)
         return None if disabled else binding, view
 
@@ -304,13 +352,11 @@ class Tx:
         pin = permit.pin
         tree = self.credentials()[1].snapshots[pin.head]
         self.db.execute("INSERT INTO objects VALUES(?,?,?)", (oid("S"), pin.main, tree))
-        assert (
-            self.db.execute(
-                "UPDATE tip SET sha=? WHERE branch='main' AND sha=?",
-                (oid("S"), pin.main),
-            ).rowcount
-            == 1
-        )
+        changed = self.db.execute(
+            "UPDATE tip SET sha=? WHERE branch='main' AND sha=?",
+            (oid("S"), pin.main),
+        ).rowcount
+        manifest.require(changed == 1, "moved_main")
         obs = dict(
             binding=permit.binding,
             scope=pin.scope,
@@ -348,13 +394,15 @@ def setup_case(root):
     return grant, j, lab
 
 
-def isolated(root, expected, revision):
+def isolated(root, expected, revision, approved_binding):
     """Entrypoint used only by the package test after independent verification."""
     grant = grant_for(expected, revision)
     j = prepare(root, grant)
     lab = Lab(root, grant)
+    lab.approval = approved_binding
     lab.attach_counter()
-    assert engine.submit(j, lab.port, grant) == engine.Outcome.RECORDED
+    outcome = engine.submit(j, lab.port, grant)
+    manifest.require(outcome == engine.Outcome.RECORDED, "stand_failed")
     assert lab.calls() == 1
     assert str(core.__file__).endswith("stand.zip/selective_release/__init__.py")
     print("SIM-ONLY", j.read()[0])

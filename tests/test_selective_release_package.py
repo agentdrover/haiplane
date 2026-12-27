@@ -11,8 +11,14 @@ from tests.selective_release_support import oid
 
 P = "git:edb0f86bb8d9dd191a5653b9ffdc2ce0f9361483".removeprefix("git:")
 # Independently pinned offline fixture. T labels the canonical source inventory.
-T = "git:fe7de295c864325f318404eb9d6341ca1f4da7d6".removeprefix("git:")
-EXPECTED = "sha256:763d867144ec193010a0f9893bfea2fe6291d86d643cb3b9f382771df05ac90f".removeprefix(
+T = "git:f5cbccd33a597dc4c15e3c9ab050ea4b7b96726c".removeprefix("git:")
+EXPECTED = "sha256:020c437ec25e51ca8b8caf3b5f4211a3605d88727293e07d109d9885c684a98c".removeprefix(
+    "sha256:"
+)
+APPROVED_BINDING = "sha256:ce2e8d50825e2e8586f44192daede600a21af9636dfdafee41d90ed160fd01ce".removeprefix(
+    "sha256:"
+)
+LAB_DIGEST = "sha256:44086fc5c9ce304c2f47904dac88d955cf4084d43c862401c6ddc46df815f56a".removeprefix(
     "sha256:"
 )
 P_FILES = """100644 blob accc583c104d39c9dd01e25b9a9d96bb5ecbdcbb\thub/integrations/forge/github.py
@@ -23,23 +29,19 @@ P_FILES = """100644 blob accc583c104d39c9dd01e25b9a9d96bb5ecbdcbb\thub/integrati
 
 
 def baseline(root):
-    """Mount a read-only inventory, plus the real P modules when present locally."""
+    """Mount a read-only inventory, requiring the real local P modules."""
     root.mkdir()
     git = ["git", "-c", "protocol.allow=never"]
-    present = (
-        subprocess.run([*git, "cat-file", "-e", P], capture_output=True).returncode == 0
-    )
+    subprocess.run([*git, "cat-file", "-e", P], check=True, capture_output=True)
     names = [line.split("\t")[1] for line in P_FILES.splitlines()]
-    if present:
-        assert (
-            subprocess.check_output([*git, "ls-tree", "-r", P, *names]).decode()
-            == P_FILES
-        )
-        for name in names:
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(subprocess.check_output([*git, "show", P + ":" + name]))
-            path.chmod(0o400)
+    assert (
+        subprocess.check_output([*git, "ls-tree", "-r", P, *names]).decode() == P_FILES
+    )
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(subprocess.check_output([*git, "show", P + ":" + name]))
+        path.chmod(0o400)
     (root / "revision").write_text(P + "\\n" + P_FILES)
     (root / "revision").chmod(0o400)
     return inventory(root)
@@ -76,8 +78,10 @@ for probe in (lambda:socket.socket(),lambda:open('../P/revision')):
 assert not ({'HOME','PYTHONPATH','PATH'} & os.environ.keys())
 if sha256(archive.read_bytes()).hexdigest()!=sys.argv[1]:
     raise SystemExit(45)
+if sha256((root/'lab.py').read_bytes()).hexdigest()!=sys.argv[4]:
+    raise SystemExit(46)
 sys.path.insert(0,str(archive))
-runpy.run_path(str(root/'lab.py'))['isolated'](root,*sys.argv[1:])
+runpy.run_path(str(root/'lab.py'))['isolated'](root,*sys.argv[1:4])
 assert 'hub' not in sys.modules
 """
 
@@ -101,7 +105,18 @@ def test_independent_package(tmp_path):
     )
     (stand / "stand.zip").write_bytes(payload)
     (stand / "stand.zip").chmod(0o400)
-    cmd = [sys.executable, "-I", "-S", "-B", "-c", RUNNER, trust.checksum, t]
+    cmd = [
+        sys.executable,
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        RUNNER,
+        trust.checksum,
+        t,
+        APPROVED_BINDING,
+        LAB_DIGEST,
+    ]
     if sys.platform == "darwin":
         cmd = [
             "/usr/bin/sandbox-exec",
@@ -111,6 +126,12 @@ def test_independent_package(tmp_path):
         ]
     path = stand / "stand.zip"
     path.chmod(0o600)
+    lab = stand / "lab.py"
+    original = lab.read_bytes()
+    lab.write_bytes(original + b"# tampered")
+    wrong_lab = subprocess.run(cmd, env={}, cwd=stand, capture_output=True, timeout=30)
+    assert wrong_lab.returncode == 46 and not (stand / "stand.db").exists()
+    lab.write_bytes(original)
     path.write_bytes(payload + b"tamper")
     failed = subprocess.run(cmd, env={}, cwd=stand, capture_output=True, timeout=30)
     assert failed.returncode == 45 and not (stand / "stand.db").exists()

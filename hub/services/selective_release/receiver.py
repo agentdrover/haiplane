@@ -12,6 +12,7 @@ from contextlib import AbstractContextManager
 from typing import Protocol
 
 from .engine import Receipt, validate_result
+from .journal import Journal
 from .manifest import require
 from .policy import Live, Permit, SITE, SLOT, verify
 
@@ -66,7 +67,8 @@ class Receiver:
             )
             return tx.credentials()
 
-    def commit_once(self, slot: str, epoch: str, permit: Permit) -> None:
+    def commit_once(self, slot: str, journal: Journal, permit: Permit) -> None:
+        epoch = journal.epoch
         with self.store.transaction() as tx:
             require(slot == SLOT and permit == self.permit, "wrong_target")
             require(tx.owner() == (SLOT, epoch, permit.binding), "unfenced")
@@ -74,7 +76,8 @@ class Receiver:
             require(tx.dispatched() is None, "spent")
             verify(permit, *tx.credentials())
             # The stand's send is this unique durable insert, inside the fence.
-            tx.enqueue(permit.binding)
+            with journal.sealed(permit.binding):
+                tx.enqueue(permit.binding)
         self.store.after_dispatch()
         with self.store.transaction() as tx:
             require(
@@ -84,7 +87,8 @@ class Receiver:
             )
             require(tx.merged() is None, "duplicate")
             verify(permit, *tx.credentials())
-            tx.apply(permit)
+            with journal.sealed(permit.binding):
+                tx.apply(permit)
 
     def _observed(self, tx: Transaction) -> Receipt | None:
         receipt = tx.merged()

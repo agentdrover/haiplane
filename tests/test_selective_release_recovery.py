@@ -161,6 +161,13 @@ def test_rotated_and_rolled_back(tmp_path):
         other.live = replace(other.live, pin=changed.pin)
         other.approval = changed.binding
         other.attach_counter()
+        # With S visible the old M already blocks preflight. Even a stale tip
+        # restored to M cannot clear the receiver's independent fence.
+        assert engine.submit(j, other.port, changed) == engine.Outcome.BLOCKED
+        with lab.transaction() as tx:
+            tx.db.execute("UPDATE tip SET sha=? WHERE branch='main'", (g.pin.main,))
         assert engine.submit(j, other.port, changed) == engine.Outcome.RECONCILE
+        with lab.transaction() as tx:
+            tx.db.execute("UPDATE tip SET sha=? WHERE branch='main'", (oid("S"),))
         assert not other.ordinary_writer("return")
         assert other.calls() == 1

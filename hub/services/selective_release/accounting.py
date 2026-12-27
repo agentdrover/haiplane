@@ -59,6 +59,15 @@ def installed(
         or permit.pin.anchors != SIM_REFERENCE
     ):
         return False
+    try:
+        observation = db.execute(
+            "SELECT deployed_sha FROM deployment WHERE site=? AND project=?",
+            ("SIM-A11", SITE),
+        ).fetchall()
+    except sqlite3.Error:
+        return False
+    if observation != [(verified_deployed_sha,)]:
+        return False
     return db.execute(
         """SELECT 1 FROM release_watch w JOIN selection s
       USING(project,task,source_pr,source_sha,release_pr,released_sha)

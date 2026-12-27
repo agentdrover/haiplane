@@ -47,7 +47,7 @@ class Ports(Protocol):
 
     def pending(self, slot: str, epoch: str, binding: str) -> tuple[str, Live]: ...
 
-    def commit_once(self, slot: str, epoch: str, permit: Permit) -> None:
+    def commit_once(self, slot: str, journal: Journal, permit: Permit) -> None:
         """Must run verify again under the writer fence at the actual write."""
         ...
 
@@ -132,7 +132,7 @@ def submit(journal: Journal, port: Ports, permit: Permit) -> Outcome:
             return Outcome.RECONCILE
         require(journal.read() == ("sealed", binding, ""), "lost_reservation")
         verify(permit, *port.pending(SLOT, journal.epoch, binding))
-        port.commit_once(SLOT, journal.epoch, permit)
+        port.commit_once(SLOT, journal, permit)
     except Exception:
         # Includes failures before the call. No automatic release of either fence.
         return Outcome.RECONCILE

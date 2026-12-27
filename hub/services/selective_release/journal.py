@@ -67,6 +67,22 @@ class Journal:
         with self._locked() as db:
             return self._read(db)
 
+    @contextmanager
+    def sealed(self, binding: str) -> Iterator[None]:
+        """Hold the reservation through a stand write, reject replacement before commit."""
+        expected = ("sealed", binding, "")
+        identity = self.path.stat(follow_symlinks=False)
+        with self._locked() as db:
+            require(self._read(db) == expected, "lost_reservation")
+            yield
+            current = self.path.stat(follow_symlinks=False)
+            require(
+                (current.st_dev, current.st_ino, current.st_ctime_ns)
+                == (identity.st_dev, identity.st_ino, identity.st_ctime_ns)
+                and self._read(db) == expected,
+                "changed_reservation",
+            )
+
     def seal(self, binding: str) -> None:
         with self._locked() as db:
             require(self._read(db) == ("ready", "", "") and bool(binding), "reserved")
