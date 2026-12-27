@@ -18,7 +18,7 @@ EXPECTED = "sha256:81a9d083da67899cb83a24904b72b5b4344ef201b948f987cde0f9b8763ca
 APPROVED_BINDING = "sha256:98bbe4fd0e9a1acd12e37ddff368357b2ae3322b73db34e6a86264b454a88a35".removeprefix(
     "sha256:"
 )
-LAB_DIGEST = "sha256:70caf21cb8f0e0cd5ff3a005120d4f26a1a52e86968985d741186e99117333fe".removeprefix(
+LAB_DIGEST = "sha256:e68e93a5bd8cb13a42714002f852f597f1a3e17c61c2003c7e2ba87a6b77c273".removeprefix(
     "sha256:"
 )
 P_FILES = """100644 blob accc583c104d39c9dd01e25b9a9d96bb5ecbdcbb\thub/integrations/forge/github.py

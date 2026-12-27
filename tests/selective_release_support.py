@@ -233,8 +233,11 @@ class Lab:
         """Only an independent observation after confirmed accounting is eligible."""
         j = journal.Journal(self.root / "dispatch.db", "SIM-epoch")
         with j.snapshot() as status, self.transaction() as tx:
-            if tx.status(j.epoch, status) not in ("installed", "unverified"):
+            if status[0] != "confirmed" or tx.status(j.epoch, status) == "unknown":
                 return False
+            if sha != status[2]:
+                # Loss of confirmation cancels the old decision to resume.
+                tx.db.execute("UPDATE authority SET resumed=0")
             return (
                 tx.db.execute(
                     "UPDATE deployment SET deployed_sha=? WHERE site=? AND project=?",

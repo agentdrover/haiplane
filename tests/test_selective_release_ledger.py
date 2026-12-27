@@ -27,7 +27,8 @@ def test_selective_accounting(tmp_path):
         assert rows(tx.db)[policy.SITE, 1506, 1585, oid("B")][1] == oid("S")
         tx.db.execute("ROLLBACK TO bulk")
         tx.db.execute("RELEASE bulk")
-    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    submitted = engine.submit(j, lab.port, g)
+    assert submitted == engine.Outcome.RECORDED
     outcome = engine.reconcile(j, lab.port, g)
     assert outcome == engine.Outcome.RECORDED
     assert lab.calls() == 1
@@ -61,7 +62,8 @@ def test_recover_transaction(tmp_path, point):
         tx.db.execute(
             f"CREATE TRIGGER stop {point} BEGIN SELECT RAISE(ABORT,'stand'); END"
         )
-    assert engine.submit(j, lab.port, g) == engine.Outcome.RECONCILE
+    submitted = engine.submit(j, lab.port, g)
+    assert submitted == engine.Outcome.RECONCILE
     with lab.transaction() as tx:
         assert rows(tx.db) == before
         assert tx.db.execute("SELECT * FROM release_watch").fetchall() == []
@@ -99,7 +101,8 @@ def test_no_overwrite(tmp_path, target):
         return r
 
     lab.port.observe = competing
-    assert engine.submit(j, lab.port, g) == engine.Outcome.RECONCILE
+    submitted = engine.submit(j, lab.port, g)
+    assert submitted == engine.Outcome.RECONCILE
     assert j.read()[0] == "sealed"
     with lab.transaction() as tx:
         assert not accounting.installed(tx.db, oid("S"), g)
@@ -119,7 +122,8 @@ def restore(root, g, j, barrier):
     lab.attach_counter()
     barrier.wait(timeout=30)
     outcome = engine.reconcile(j, lab.port, g)
-    assert outcome == engine.Outcome.RECORDED
+    if outcome != engine.Outcome.RECORDED:
+        raise AssertionError("reconciliation failed")
 
 
 def test_concurrent_reconciliation(tmp_path):
@@ -128,7 +132,8 @@ def test_concurrent_reconciliation(tmp_path):
     g, j, lab = setup_case(tmp_path)
     lab.attach_counter()
     lab.port.observe = lambda *args: None
-    assert engine.submit(j, lab.port, g) == engine.Outcome.RECONCILE
+    submitted = engine.submit(j, lab.port, g)
+    assert submitted == engine.Outcome.RECONCILE
     ctx = multiprocessing.get_context("spawn")
     barrier = ctx.Barrier(2)
     readers = [

@@ -122,3 +122,22 @@ def test_resumed_writer_rechecks_proof(tmp_path, fault):
     assert lab.watch(j, ordinary_failure=True) in ("unknown", "unverified")
     assert not lab.ordinary_writer("normal-release")
     assert not lab.ordinary_writer("return")
+
+
+@pytest.mark.parametrize("observation", [None, oid("other")])
+def test_observer_can_revoke_after_resume(tmp_path, observation):
+    g, j, lab = setup_case(tmp_path)
+    result = engine.submit(j, lab.port, g)
+    assert result == engine.Outcome.RECORDED
+    lab.disable()
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    observed = lab.attest_deployment(observation)
+    assert observed
+    assert lab.watch(j, ordinary_failure=True) == "unverified"
+    assert not lab.ordinary_writer("normal-release")
+    assert not lab.ordinary_writer("return")
+    assert lab.attest_deployment(oid("S"))
+    assert not lab.ordinary_writer("normal-release")
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    assert lab.watch(j, ordinary_failure=True) == "return"
