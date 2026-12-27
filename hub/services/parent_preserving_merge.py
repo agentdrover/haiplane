@@ -39,14 +39,16 @@ async def reserved(db: aiosqlite.Connection, task: dict) -> bool:
     project = await repo.resolve_project_for_task(db, TARGET)
     # Use the same trimming as project_git_context. An empty repo can
     # resolve to this installation's default repository via the adapter.
-    name = (project["repo"] or "").strip().lower() if project else ""
     return (
         project is None
-        or project["slug"] == "default"
-        or not name
-        or name.rstrip("/").removesuffix(".git") == "agentdrover/haiplane"
+        or _same_repository(dict(project))
         or bool(await _attempt(db, TARGET))
     )
+
+
+async def preserve_completion(db: aiosqlite.Connection, task: dict) -> bool:
+    """An old dispatch job cannot reopen or deliver a completed return."""
+    return task["status"] == "completed" and await reserved(db, task)
 
 
 _RELEASES: set[object] = set()
@@ -213,11 +215,14 @@ def _require_green(outcome: CIProbeOutcome) -> None:
 async def _standing(db: aiosqlite.Connection, g: Grant) -> ci_trust.Standing:
     standing = await ci_trust.refresh(db, g.task_id, g.head)
     if standing is None:
-        raise Refusal("ci_unverified")
+        raise Refusal("ci_wait")  # No report yet, never permission to merge.
     if standing.forge_down or standing.reason in {
         ci_trust.FORGE_UNAVAILABLE,
         ci_trust.CURRENT_ATTEMPT_INCOMPLETE,
         ci_trust.CURRENT_ATTEMPT_UNKNOWN,
+        ci_trust.CHECK_SUPERSEDED,
+        ci_trust.NEWER_ATTEMPT_WITHOUT_REPORT,
+        ci_trust.RUN_IN_PROGRESS,
         ci_trust.PENDING,
     }:
         raise Refusal("ci_wait")
@@ -298,8 +303,24 @@ async def _reserve(
         require(cursor.rowcount == 1, "concurrent_attempt")
 
 
+async def _dispatch_allowed(db: aiosqlite.Connection, explicit: bool) -> None:
+    """A completed job or a previous approval cannot override an abandonment."""
+    row = await repo.get_task(db, TARGET)
+    if row is None:
+        raise Refusal("task_changed")
+    if row["status"] == "completed":
+        require(explicit, "explicit_delivery_required")
+        record = await repo.get_delivery_discrepancy(db, TARGET)
+        require(not record or record["disposition"] != "abandon", "abandoned")
+
+
 async def _arm(
-    db: aiosqlite.Connection, ctx: dict, g: Grant, standing: ci_trust.Standing
+    db: aiosqlite.Connection,
+    ctx: dict,
+    g: Grant,
+    standing: ci_trust.Standing,
+    *,
+    explicit: bool = False,
 ) -> None:
     # Refresh the exact attempt after the aggregate checks. The refresh
     # reserves its own version, but cannot adopt another run for this permit.
@@ -327,6 +348,7 @@ async def _arm(
             ),
         )
         require(cursor.rowcount == 1, "reservation_changed")
+        await _dispatch_allowed(db, explicit)
         await _local_checks(db, ctx, g, standing)
         require_dispatch_window(g)
     try:
@@ -436,7 +458,12 @@ async def _unconfirmed(
 
 
 async def _deliver(
-    db: aiosqlite.Connection, task: dict, ctx: dict, checked: str | None
+    db: aiosqlite.Connection,
+    task: dict,
+    ctx: dict,
+    checked: str | None,
+    *,
+    explicit: bool = False,
 ) -> str:
     attempt = await _attempt(db, task["id"])
     if attempt.get("state") == "verified":
@@ -462,6 +489,7 @@ async def _deliver(
     client = factory(ctx.get("repo"), g.repository)
     send = not attempt or _unsent(attempt)
     if send:
+        await _dispatch_allowed(db, explicit)
         standing = await _probe(db, live, ctx, g, client)
         require_dispatch_window(g)
         await _reserve(db, ctx, g, standing)
@@ -469,7 +497,7 @@ async def _deliver(
         _require_green(check.outcome)
         await client.ready(g.pr, g.branch, g.repository_id, g.head, g.develop, g.main)
         require(not await delivery_rerun.merge_hold(db, live, ctx), "rerun_hold")
-        await _arm(db, ctx, g, standing)
+        await _arm(db, ctx, g, standing, explicit=explicit)
     else:
         require(attempt["permit"] == g.model_dump_json(), "grant_already_used")
         require(attempt["state"] != "blocked", "operator_required")
@@ -506,21 +534,28 @@ async def _refusal(db: aiosqlite.Connection, code: str) -> str:
     return f"merge_gate_error: parent_return_{code}"
 
 
-async def deliver_current(db: aiosqlite.Connection, task: dict) -> tuple[bool, str]:
+async def deliver_current(
+    db: aiosqlite.Connection, task: dict, *, explicit: bool = False
+) -> tuple[bool, str]:
     from hub.services.orchestration import project_git_context
 
     ctx = await project_git_context(db, task["id"])
-    return await deliver(db, task, ctx, task.get("submission_sha"))
+    return await deliver(db, task, ctx, task.get("submission_sha"), explicit=explicit)
 
 
 async def deliver(
-    db: aiosqlite.Connection, task: dict, ctx: dict, checked: str | None
+    db: aiosqlite.Connection,
+    task: dict,
+    ctx: dict,
+    checked: str | None,
+    *,
+    explicit: bool = False,
 ) -> tuple[bool, str]:
     if TARGET in _ACTIVE:
         return False, "ci_pending: parent_return_in_flight"
     _ACTIVE.add(TARGET)
     try:
-        return True, await _deliver(db, task, ctx, checked)
+        return True, await _deliver(db, task, ctx, checked, explicit=explicit)
     except (Refusal, InvalidGraph) as exc:
         return False, await _refusal(db, str(exc))
     except MergeEvidenceUnavailable:

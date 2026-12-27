@@ -137,3 +137,119 @@ async def test_changed_grant_after_possible_send_cannot_retry(db, monkeypatch):
         assert not ok and not detail.startswith(flow.TRANSIENT_GATE_PREFIXES)
     assert len(model.writes) == 1
     assert not await repo.merge_sha_for_task(db, 3662)
+
+
+@pytest.mark.parametrize("intent", ["abandon", "deliver"])
+async def test_force_complete_refresh_respects_decision(db, monkeypatch, intent):
+    from hub.integrations.registry import plugins
+    from hub.models import TaskForceComplete
+
+    model = await prepare(db, monkeypatch, "finished")
+    monkeypatch.setattr(
+        plugins.dispatch,
+        "get_job",
+        Mock(return_value={"status": "completed", "exit_code": 0}),
+    )
+    await lifecycle.force_complete_task(
+        db, 3662, TaskForceComplete(pr_disposition=intent, comment="test")
+    )
+    expected = int(intent == "deliver")
+    assert len(model.writes) == expected
+    await lifecycle.refresh_task(db, 3662)
+    task = dict(await repo.get_task(db, 3662))
+    assert task["status"] == "completed"
+    assert (await gate.deliver_current(db, task))[0] == bool(expected)
+    assert len(model.writes) == expected
+
+
+async def test_completed_during_checks_stops_dispatch(db, monkeypatch):
+    model = await prepare(db, monkeypatch, None)
+
+    async def abandon(path):
+        if path == "user" and model.ci.await_count == 2:
+            await db.execute("UPDATE tasks SET status='completed' WHERE id=3662")
+            await db.commit()
+
+    model.before_read.side_effect = abandon
+    ok, reason = await gate.deliver_current(db, model.task)
+    assert not ok and "explicit_delivery_required" in reason
+    assert not model.writes
+
+
+@pytest.mark.parametrize(
+    "approved,permit", [(False, False), (True, False), (True, True)]
+)
+async def test_pending_report_goes_through_review_and_delivery(
+    db, monkeypatch, approved, permit
+):
+    from hub.models import TaskUpdateCreate
+    from hub.services import task_updates
+    from hub.services import parent_grant
+
+    model = await prepare(db, monkeypatch, "finished")
+    await db.execute(
+        "UPDATE tasks SET status='pending_report',auto_review=0,review_verdict=? WHERE id=3662",
+        ("approved" if approved else "",),
+    )
+    await db.commit()
+    if not permit:
+        monkeypatch.setattr(
+            parent_grant, "_trusted_bytes", Mock(side_effect=FileNotFoundError)
+        )
+    task = dict(await repo.get_task(db, 3662))
+    body = TaskUpdateCreate(kind="done", agent="test", content="finished")
+    _, pending, _ = await task_updates.apply_update(db, task, body, None)
+    assert not model.writes
+    await flow.run_deferred_completions(db, pending)
+    status = (await repo.get_task(db, 3662))["status"]
+    assert status == (
+        "review" if not approved else "completed" if permit else "running"
+    )
+    assert len(model.writes) == int(approved and permit)
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        None,
+        ci_trust.CHECK_SUPERSEDED,
+        ci_trust.NEWER_ATTEMPT_WITHOUT_REPORT,
+        ci_trust.RUN_IN_PROGRESS,
+    ],
+)
+async def test_refresh_superseded_then_recovered(db, monkeypatch, cause):
+    model = await prepare(db, monkeypatch, None)
+    good = ci_trust.refresh.return_value
+    ci_trust.refresh.return_value = (
+        ci_trust.Standing("unverified", cause) if cause else None
+    )
+    await poller._deliver_pair_task(db, model.task)
+    assert (await repo.get_task(db, 3662))["status"] == "running"
+    assert not model.writes
+    ci_trust.refresh.return_value = good
+    await poller._sweep_pair_delivery(db)
+    assert len(model.writes) == 1
+
+
+async def test_lost_put_first_get_open_second_get_merged(db, monkeypatch):
+    model = await prepare(db, monkeypatch, None)
+    reads = 0
+
+    def eventual(path):
+        nonlocal reads
+        if model.writes and path == "pulls/12":
+            reads += 1
+            if reads == 2:
+                model.integrate()
+
+    model.before_read.side_effect = eventual
+    model.on_write.side_effect = TimeoutError
+    assert await gate.deliver_current(db, model.task) == (True, INTEGRATION)
+    assert len(model.writes) == 1
+    assert (await gate._attempt(db, 3662))["merge_sha"] == INTEGRATION
+
+
+async def test_forge_selector_excludes_unrelated_repository(db, monkeypatch):
+    model = await prepare(db, monkeypatch, None)
+    await db.execute("UPDATE projects SET forge='gitverse' WHERE slug='default'")
+    assert not await gate.reserved(db, model.task)

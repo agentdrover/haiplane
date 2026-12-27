@@ -127,9 +127,14 @@ class ParentReturn:
             branch=branch,
             head=head,
         )
+        # The first read may still have seen an open PR after a lost PUT
+        # reply. An independent verified observation is evidence too.
+        _check(
+            not self.observed or self.observed == proof.merge_sha, "integration_changed"
+        )
+        self.observed = proof.merge_sha
         merged_at = datetime.fromisoformat(proof.merged_at).timestamp()
         _check(valid_from <= merged_at < expires, "outside_window")
-        _check(proof.merge_sha == self.observed, "integration_changed")
         _check(proof.repository_id == repo_id, "merged_repo_mismatch")
         _check(proof.merged_by == "haiplane-gate", "unexpected_actor")
         parents = await self._commit(proof.merge_sha, tree)

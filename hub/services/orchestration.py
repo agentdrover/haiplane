@@ -4839,7 +4839,7 @@ async def _code_pr_refusal(
 
 
 async def merge_before_completion(
-    db: aiosqlite.Connection, task: dict[str, Any]
+    db: aiosqlite.Connection, task: dict[str, Any], *, explicit: bool = False
 ) -> tuple[bool, str]:
     """Deliver the task's PR before letting it complete (#605).
 
@@ -4866,7 +4866,7 @@ async def merge_before_completion(
         # safety: GitHub refuses the second merge and the refusal would flip
         # a DELIVERED task into needs_decision (#363's exactly-once guard
         # caught precisely this).
-        decision = await _existing_delivery(db, task, int(pr_num))
+        decision = await _existing_delivery(db, task, int(pr_num), explicit=explicit)
         if decision is not None:
             return decision
 
@@ -5027,13 +5027,19 @@ async def _recorded_pr_state(
 
 
 async def _existing_delivery(
-    db: aiosqlite.Connection, task: dict[str, Any], pr_num: int
+    db: aiosqlite.Connection,
+    task: dict[str, Any],
+    pr_num: int,
+    *,
+    explicit: bool = False,
 ) -> tuple[bool, str] | None:
     from hub.services import merged_delivery
 
     task_id = int(task["id"])
     if await parent_preserving_merge.reserved(db, task):
-        return await parent_preserving_merge.deliver_current(db, task)
+        return await parent_preserving_merge.deliver_current(
+            db, task, explicit=explicit
+        )
     if await repository_pr_intake.registered(db, task_id):
         ctx = await project_git_context(db, task_id)
         return await merged_delivery.reconcile(
