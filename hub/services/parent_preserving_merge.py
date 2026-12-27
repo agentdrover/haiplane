@@ -171,6 +171,16 @@ async def _local_checks(
     require(read_grant() == g, "grant_changed")
 
 
+def _require_green(outcome: CIProbeOutcome) -> None:
+    if outcome in {
+        CIProbeOutcome.pending,
+        CIProbeOutcome.unavailable,
+        CIProbeOutcome.missing_run,
+    }:
+        raise Refusal("ci_wait")
+    require(outcome == CIProbeOutcome.passed, "ci_not_green")
+
+
 async def _probe(
     db: aiosqlite.Connection, task: dict, ctx: dict, g: Grant, client: ParentReturn
 ) -> ci_trust.Standing:
@@ -189,25 +199,42 @@ async def _probe(
         "ci_unverified",
     )
     check = await delivery_ci.check_task(db, g.task_id, g.pr, ctx)
-    require(check.outcome == CIProbeOutcome.passed, "ci_not_green")
+    _require_green(check.outcome)
     require(not await delivery_rerun.merge_hold(db, task, ctx), "rerun_hold")
     await client.ready(g.pr, g.branch, g.repository_id, g.head, g.develop, g.main)
     return standing
 
 
+def _unsent(row: dict) -> bool:
+    # Legacy pending rows have no such marker. Never infer "not sent" from
+    # an open PR, elapsed time, a missing response or a process restart.
+    return (
+        row.get("state") == "pending"
+        and row.get("reason") == "preflight"
+        and not row["merge_sha"]
+    )
+
+
 async def _reserve(
     db: aiosqlite.Connection, ctx: dict, g: Grant, standing: ci_trust.Standing
 ) -> None:
-    # Commit before contacting the forge. Even a crash just after dispatch
-    # leaves a durable instruction to reconcile, never to send a second PUT.
+    # Block releases during the second probe, without spending the permit.
     require(not db.in_transaction, "transaction_busy")
     async with write_transaction(db):
         await _local_checks(db, ctx, g, standing)
-        require(not await _attempt(db, g.task_id), "concurrent_attempt")
-        await db.execute(
+        cursor = await db.execute(
             """INSERT INTO parent_return_attempts
                (grant_id,project_id,task_id,pr_number,generation,head_sha,
-                verdict_revision,ci_attempt,ci_version,permit,state) VALUES (?,?,?,?,?,?,?,?,?,?,'pending')""",
+                verdict_revision,ci_attempt,ci_version,permit,state,reason)
+               VALUES (?,?,?,?,?,?,?,?,?,?,'pending','preflight')
+               ON CONFLICT(task_id) DO UPDATE SET
+                 grant_id=excluded.grant_id, project_id=excluded.project_id,
+                 pr_number=excluded.pr_number, generation=excluded.generation,
+                 head_sha=excluded.head_sha, verdict_revision=excluded.verdict_revision,
+                 ci_attempt=excluded.ci_attempt, ci_version=excluded.ci_version,
+                 permit=excluded.permit
+               WHERE state='pending' AND reason='preflight' AND merge_sha=''
+                 AND (permit=excluded.permit OR grant_id<>excluded.grant_id)""",
             (
                 g.grant_id,
                 g.project_id,
@@ -221,6 +248,44 @@ async def _reserve(
                 g.model_dump_json(),
             ),
         )
+        require(cursor.rowcount == 1, "concurrent_attempt")
+
+
+async def _arm(
+    db: aiosqlite.Connection, ctx: dict, g: Grant, standing: ci_trust.Standing
+) -> None:
+    # Only one writer can cross this boundary. A crash after commit means
+    # "possibly sent", including a crash before the transport starts.
+    require(not db.in_transaction, "transaction_busy")
+    async with write_transaction(db):
+        cursor = await db.execute(
+            """UPDATE parent_return_attempts SET reason=''
+               WHERE task_id=? AND state='pending' AND reason='preflight'
+               AND merge_sha='' AND permit=? AND ci_attempt=? AND ci_version=?""",
+            (g.task_id, g.model_dump_json(), standing.attempt_key, standing.version),
+        )
+        require(cursor.rowcount == 1, "reservation_changed")
+        await _local_checks(db, ctx, g, standing)
+        require_dispatch_window(g)
+    try:
+        # Commit may have taken the remainder of the window. Only a
+        # synchronous refusal HERE proves the client wasn't entered.
+        require(read_grant() == g, "grant_changed")
+        require_dispatch_window(g)
+    except Refusal:
+        async with write_transaction(db):
+            await db.execute(
+                """UPDATE parent_return_attempts SET reason='preflight'
+                   WHERE task_id=? AND state='pending' AND reason=''
+                   AND merge_sha='' AND permit=? AND ci_attempt=? AND ci_version=?""",
+                (
+                    g.task_id,
+                    g.model_dump_json(),
+                    standing.attempt_key,
+                    standing.version,
+                ),
+            )
+        raise
 
 
 async def _confirm(
@@ -240,7 +305,10 @@ async def _confirm(
     )
     async with write_transaction(db):
         row = await _attempt(db, g.task_id)
-        require(row.get("permit") == g.model_dump_json(), "reservation_changed")
+        require(
+            not _unsent(row) and row.get("permit") == g.model_dump_json(),
+            "reservation_changed",
+        )
         require(row["state"] != "blocked", "operator_required")
         require(not row["merge_sha"] or row["merge_sha"] == sha, "integration_changed")
         standing = ci_trust.Standing(
@@ -271,6 +339,8 @@ async def _unconfirmed(
 ) -> None:
     async with write_transaction(db):
         row = await _attempt(db, g.task_id)
+        if _unsent(row) or row.get("permit") != g.model_dump_json():
+            return
         if row.get("state") != "pending" and not (
             row.get("state") == "unconfirmed"
             and observed
@@ -300,6 +370,16 @@ async def _deliver(
     db: aiosqlite.Connection, task: dict, ctx: dict, checked: str | None
 ) -> str:
     require(not db.in_transaction, "transaction_busy")
+    attempt = await _attempt(db, task["id"])
+    if attempt.get("state") == "verified":
+        # Reading a proven delivery cannot spend a new authorization.
+        proof = Grant.model_validate_json(attempt["permit"])
+        require(checked == proof.head, "unchecked_head")
+        _pin(task, proof)
+        await _current(db, ctx, proof)
+        require(await _recorded(db, proof, attempt["merge_sha"]), "ledger_missing")
+        return str(attempt["merge_sha"])
+
     g = read_grant()
     require(checked == g.head, "unchecked_head")
     _pin(task, g)
@@ -308,40 +388,21 @@ async def _deliver(
     if factory is None:
         raise Refusal("unsupported_forge")
     client = factory(ctx.get("repo"), g.repository)
-    attempt = await _attempt(db, g.task_id)
-    if attempt:
-        require(attempt["permit"] == g.model_dump_json(), "grant_already_used")
-        require(attempt["state"] != "blocked", "operator_required")
-        if attempt["state"] == "verified":
-            require(await delivered(db, live), "ledger_missing")
-            return str(attempt["merge_sha"])
-    else:
+    send = not attempt or _unsent(attempt)
+    if send:
         standing = await _probe(db, live, ctx, g, client)
         require_dispatch_window(g)
         await _reserve(db, ctx, g, standing)
+        check = await delivery_ci.check_task(db, g.task_id, g.pr, ctx)
+        _require_green(check.outcome)
+        await client.ready(g.pr, g.branch, g.repository_id, g.head, g.develop, g.main)
+        require(not await delivery_rerun.merge_hold(db, live, ctx), "rerun_hold")
+        await _arm(db, ctx, g, standing)
+    else:
+        require(attempt["permit"] == g.model_dump_json(), "grant_already_used")
+        require(attempt["state"] != "blocked", "operator_required")
     try:
-        if not attempt:
-            # Reservation may have waited for another writer. Recheck the
-            # inputs after that wait, including revocation and both refs.
-            check = await delivery_ci.check_task(db, g.task_id, g.pr, ctx)
-            require(check.outcome == CIProbeOutcome.passed, "ci_not_green")
-            await client.ready(
-                g.pr, g.branch, g.repository_id, g.head, g.develop, g.main
-            )
-            require(not await delivery_rerun.merge_hold(db, live, ctx), "rerun_hold")
-            # The last local reads must describe one write-serialized
-            # snapshot. Never hold SQLite across network calls.
-            require(not db.in_transaction, "transaction_busy")
-            async with write_transaction(db):
-                row = await _attempt(db, g.task_id)
-                require(
-                    row.get("state") == "pending"
-                    and row.get("permit") == g.model_dump_json(),
-                    "reservation_changed",
-                )
-                await _local_checks(db, ctx, g, standing)
-            require(read_grant() == g, "grant_changed")
-            require_dispatch_window(g)
+        if send:
             try:
                 await client.merge(g.pr, g.head)
             except (OSError, TimeoutError):
@@ -356,6 +417,12 @@ async def _deliver(
         )
         await _unconfirmed(db, g, code, client.observed, blocked=blocked)
         raise
+
+
+def wait_hint(detail: str) -> str:
+    if detail.startswith("ci_pending:"):
+        return ""
+    return "Нужна проверка оператором. Сверьте разрешение и журнал попыток."
 
 
 async def deliver_current(db: aiosqlite.Connection, task: dict) -> tuple[bool, str]:
@@ -374,6 +441,8 @@ async def deliver(
     try:
         return True, await _deliver(db, task, ctx, checked)
     except (Refusal, InvalidGraph) as exc:
+        if str(exc) in {"ci_wait", "mergeability_unknown", "rerun_hold"}:
+            return False, f"ci_pending: parent_return_{exc}"
         return False, f"merge_gate_error: parent_return_{exc}"
     except Exception:
         return False, "merge_gate_error: parent_return_unverified"

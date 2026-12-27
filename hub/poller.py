@@ -650,7 +650,8 @@ async def _deliver_approved_review(db, task: dict) -> None:
     if await parent_preserving_merge.reserved(db, task):
         merged, detail = await parent_preserving_merge.deliver_current(db, task)
         if not merged:
-            await _note_pair_delivery_wait(db, task, pr_num, detail)
+            hint = parent_preserving_merge.wait_hint(detail)
+            await _note_pair_delivery_wait(db, task, pr_num, detail, hint=hint)
             return
     elif pr_num:
         mctx = await services.project_git_context(db, task["id"])

@@ -60,6 +60,8 @@ class ParentReturn:
         data = await self._get(f"pulls/{number}")
         _check(data["number"] == number and data["state"] == "open", "pr_not_open")
         _check(data["draft"] is False and data["merged"] is False, "pr_not_ready")
+        if data["mergeable"] is None or data["mergeable_state"] == "unknown":
+            raise InvalidGraph("mergeability_unknown")
         _check(
             data["mergeable"] is True and data["mergeable_state"] == "clean",
             "not_clean",
