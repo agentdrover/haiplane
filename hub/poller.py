@@ -27,6 +27,7 @@ from hub.services import (
     gate_observations,
     orchestrator_queue,
     parent_preserving_merge,
+    parent_return_wait,
     rework_launch,
     role_orders,
 )
@@ -650,7 +651,7 @@ async def _deliver_approved_review(db, task: dict) -> None:
     if await parent_preserving_merge.reserved(db, task):
         merged, detail = await parent_preserving_merge.deliver_current(db, task)
         if not merged:
-            hint = parent_preserving_merge.wait_hint(detail)
+            hint = parent_return_wait.wait_hint(detail)
             await _note_pair_delivery_wait(db, task, pr_num, detail, hint=hint)
             return
     elif pr_num:
@@ -2109,7 +2110,7 @@ async def _deliver_pair_task(db, task: dict) -> None:
                 hint=(
                     services.PR_DRAFT_WAIT_HINT
                     if detail.startswith(services.PR_DRAFT_PREFIX)
-                    else parent_preserving_merge.wait_hint(detail)
+                    else parent_return_wait.wait_hint(detail)
                 ),
                 resolver_note=delivery_pr.reason,
             )

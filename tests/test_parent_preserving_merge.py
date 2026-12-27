@@ -72,7 +72,10 @@ async def test_integration_graph(db, monkeypatch, result):
         elif result == "base":
             model.refs["develop"] = X
         elif result == "ci":
+            from hub.services import ci_trust
+
             model.version.return_value = 2
+            ci_trust.trusted_report.return_value = {"attempt_key": "1:2"}
         elif result == "approval":
             await db.execute("UPDATE tasks SET review_verdict_revision=4 WHERE id=3662")
             await db.commit()

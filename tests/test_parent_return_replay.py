@@ -10,6 +10,7 @@ from hub.db import fetchall
 from hub.integrations.protocols import CIProbeOutcome
 from hub.services import orchestration
 from hub.services import parent_grant as auth
+from hub.services import parent_return_wait as waits
 from hub.services import parent_preserving_merge as gate
 from tests.parent_return_support import INTEGRATION, X, scenario
 
@@ -183,4 +184,4 @@ async def test_unknown_mergeability_keeps_pair_running(db, monkeypatch):
     rows = await fetchall(db, "SELECT status FROM tasks WHERE id=3662")
     assert rows[0]["status"] == "running"
     assert not model.writes
-    assert not gate.wait_hint("ci_pending: parent_return_mergeability_unknown")
+    assert not waits.wait_hint("ci_pending: parent_return_mergeability_unknown")

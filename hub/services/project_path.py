@@ -95,7 +95,7 @@ _TASKS_SQL = (
     "t.assigned_agent, t.priority, t.position, "
     "COALESCE(m.merge_count, 0) AS merges "
     "FROM tasks t LEFT JOIN ("
-    "SELECT task_id, COUNT(*) AS merge_count FROM pipeline_merges "
+    "SELECT task_id, COUNT(*) AS merge_count FROM current_pipeline_merges "
     "WHERE task_id IS NOT NULL GROUP BY task_id"
     ") m ON m.task_id = t.id"
 )
@@ -127,7 +127,10 @@ _resolver = oq.project_resolver
 
 
 async def _load_graph(db: aiosqlite.Connection, project: Any) -> Graph:
-    tasks = {int(r["id"]): dict(r) for r in await fetchall(db, _TASKS_SQL)}
+    tasks = {
+        int(r["id"]): dict(r)
+        for r in await repo._fetchall_with_current_merges(db, _TASKS_SQL, ())
+    }
     deps: dict[int, list[int]] = {}
     for row in await fetchall(
         db,
@@ -658,9 +661,9 @@ def _queue_groups(
 async def _delivered_count(
     db: aiosqlite.Connection, graph: Graph, days: int
 ) -> dict[str, Any]:
-    rows = await fetchall(
+    rows = await repo._fetchall_with_current_merges(
         db,
-        "SELECT DISTINCT task_id FROM pipeline_merges "
+        "SELECT DISTINCT task_id FROM current_pipeline_merges "
         "WHERE task_id IS NOT NULL AND merged_at >= datetime('now', ?)",
         (f"-{int(days)} days",),
     )

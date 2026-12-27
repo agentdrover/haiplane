@@ -18,6 +18,7 @@ from hub.integrations.forge.github_merged_delivery import (
 from hub.integrations.protocols import CIProbeOutcome
 from hub.integrations.registry import plugins
 from hub.services import ci_trust, delivery_ci, delivery_rerun, project_policy
+from hub.services import parent_return_wait as waits
 from hub.services.parent_grant import (
     Grant,
     Refusal,
@@ -52,6 +53,8 @@ _RELEASES: set[object] = set()
 
 
 def _same_repository(project: dict) -> bool:
+    if project_policy.forge_of(project) != "github":
+        return False
     name = (project.get("repo") or "").strip().lower().rstrip("/").removesuffix(".git")
     return (
         project.get("slug") == "default" or not name or name == "agentdrover/haiplane"
@@ -230,9 +233,16 @@ async def _standing(db: aiosqlite.Connection, g: Grant) -> ci_trust.Standing:
 async def _probe(
     db: aiosqlite.Connection, task: dict, ctx: dict, g: Grant, client: ParentReturn
 ) -> ci_trust.Standing:
-    from hub.services.orchestration import stacking_gate_step
+    from hub.services.orchestration import (
+        STACKED_BASE_PREFIX,
+        STACK_UNKNOWN_PREFIX,
+        stacking_gate_step,
+    )
 
-    require(not await stacking_gate_step(db, task), "stacked")
+    stack = await stacking_gate_step(db, task)
+    if stack and stack.startswith((STACK_UNKNOWN_PREFIX, STACKED_BASE_PREFIX)):
+        raise Refusal("stack_wait")
+    require(not stack, "stacked")
     await client.inspect(head=g.head, develop=g.develop, main=g.main, tree=g.tree)
     standing = await _standing(db, g)
     check = await delivery_ci.check_task(db, g.task_id, g.pr, ctx)
@@ -363,11 +373,17 @@ async def _confirm(
         )
         require(row["state"] != "blocked", "operator_required")
         require(not row["merge_sha"] or row["merge_sha"] == sha, "integration_changed")
+        # A refresh reserves a new local version even for the same run.
+        # Reconciliation never sends. Under the write lock require the
+        # original attempt, live verified report and passing checks, and
+        # leave the original dispatch version in the journal.
+        version = await repo.ci_state_version(db, g.task_id, g.head)
+        require(version >= row["ci_version"], "ci_changed")
         standing = ci_trust.Standing(
             ci_trust.VERIFIED,
-            "reserved",
+            "reconciling",
             attempt_key=row["ci_attempt"],
-            version=row["ci_version"],
+            version=version,
         )
         await _local_checks(db, ctx, g, standing)
         if row["state"] != "verified":
@@ -473,34 +489,19 @@ async def _deliver(
         raise
 
 
-WAIT = "parent_return_wait:"
-RECONCILE = "parent_return_reconcile:"
-_OPERATOR_WAITS = {"grant_unavailable", "window", "window_closing"}
-
-
-def wait_hint(detail: str) -> str:
-    if detail.startswith(RECONCILE):
-        return "Нужна сверка с форжем без повторного запроса слияния."
-    if detail.startswith(WAIT):
-        if detail.removeprefix(WAIT).strip() in _OPERATOR_WAITS:
-            return "Ожидается действующее разрешение оператора. Затем все проверки пройдут заново."
-        return "Ждём доступности форжа, затем повторим все проверки."
-    if detail.startswith("merge_gate_error: parent_return_"):
-        return "Нужна проверка оператором. Сверьте разрешение и журнал попыток."
-    return ""
-
-
 async def _refusal(db: aiosqlite.Connection, code: str) -> str:
     if code in {"ci_wait", "mergeability_unknown", "rerun_hold", "release_active"}:
         return f"ci_pending: parent_return_{code}"
-    if code in _OPERATOR_WAITS or code == "forge_unavailable":
+    if code == "stack_wait":
+        return f"{waits.WAIT} {code}"
+    if code in waits.OPERATOR_WAITS or code == "forge_unavailable":
         # The durable marker, not the exception type or the current PR state,
         # decides whether the next tick may even consider another dispatch.
         row = await _attempt(db, TARGET)
         if not row or _unsent(row):
-            return f"{WAIT} {code}"
+            return f"{waits.WAIT} {code}"
         if code == "forge_unavailable" and row["state"] in {"pending", "unconfirmed"}:
-            return f"{RECONCILE} {code}"
+            return f"{waits.RECONCILE} {code}"
     return f"merge_gate_error: parent_return_{code}"
 
 

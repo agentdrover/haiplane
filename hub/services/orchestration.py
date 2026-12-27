@@ -31,7 +31,7 @@ from hub.db import (
     log_activity,
     write_transaction,
 )
-from hub.services import delivery_ci, parent_preserving_merge
+from hub.services import delivery_ci, parent_preserving_merge, parent_return_wait
 from hub.services import spec_archive
 from hub.services.behavior_snapshot import refusal_for_moved_head
 from hub.services.prevention_gate import hold_completion
@@ -3749,8 +3749,8 @@ BASE_UPDATE_REFUSED_PREFIX = "base_update_refused"
 # узнаёт красный CI на свежей базе и потраченное обновление (одно на прогон CI).
 GATE_BRANCH_UPDATE_EVENT = "gate_branch_update"
 TRANSIENT_GATE_PREFIXES = (
-    parent_preserving_merge.WAIT,
-    parent_preserving_merge.RECONCILE,
+    parent_return_wait.WAIT,
+    parent_return_wait.RECONCILE,
     f"ci_{CIProbeOutcome.pending.value}",
     f"ci_{CIProbeOutcome.unavailable.value}",
     f"ci_{CIProbeOutcome.missing_run.value}",
@@ -5376,7 +5376,7 @@ def _transient_wait_cause(detail: str, delivery_pr: DeliveryPR) -> str:
     Вынесено из _deliver_completed_pair_task по бюджету сложности (#1407):
     каждая новая причина ожидания добавляла ветку в лесенку диспетчера.
     """
-    if hint := parent_preserving_merge.wait_hint(detail):
+    if hint := parent_return_wait.wait_hint(detail):
         return hint
     for prefixes, hint in _TRANSIENT_WAIT_HINTS:
         if detail.startswith(prefixes):
@@ -5643,7 +5643,12 @@ async def _complete_without_review(
     # Bound before the branch: the refusal below reads it, and a name that
     # exists only on one path is a trap for the next edit.
     delivery_pr = DeliveryPR()
-    if not task.get("job_id"):
+    # A completed dispatch can have received client-side review. Its job id
+    # does not prove that the protected return has already been delivered.
+    needs_gate = not task.get("job_id") or await parent_preserving_merge.reserved(
+        db, task
+    )
+    if needs_gate:
         delivery_pr = await pr_for_delivery(db, task)
         if delivery_pr.number:
             task = {**task, "pr_number": delivery_pr.number}
@@ -5692,7 +5697,9 @@ async def _complete_without_review(
         actor=task.get("assigned_agent") or "agent",
     ):
         return "needs_decision"
-    if task.get("pr_number") and not task.get("job_id"):
+    if needs_gate and (
+        task.get("pr_number") or delivery_pr.reason == "parent_return_missing_pr"
+    ):
         if _running_deferred.get():
             # #1430: заметки выше (pr_note, «PR открыт хабом») не должны
             # держать лок на время мержа. Здесь чужой транзакции нет по
@@ -6301,7 +6308,9 @@ async def transition_after_agent_done(
         if still_open_note:
             await repo.add_task_update(db, task_id, "hub", "alert", still_open_note)
         deferred = _deferred_completions.get()
-        if deferred is not None and not task.get("job_id"):
+        if deferred is not None and (
+            not task.get("job_id") or await parent_preserving_merge.reserved(db, task)
+        ):
             # #1430: done-flow держит write-транзакцию. Всё ниже ходит в
             # сеть (поиск и открытие PR, CI, мерж), и под транзакцией это
             # держало лок базы на время вызова форжа. Завершение идёт после

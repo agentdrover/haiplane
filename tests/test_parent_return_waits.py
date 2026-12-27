@@ -10,6 +10,7 @@ from hub.integrations.forge import github
 from hub.services import accepted_delivery_retry as retries
 from hub.services import orchestration as flow
 from hub.services import parent_grant as auth
+from hub.services import parent_return_wait as waits
 from hub.services import parent_preserving_merge as gate
 from tests.parent_return_support import INTEGRATION, scenario
 
@@ -128,7 +129,7 @@ async def test_uncertain_request_only_reconciles(db, monkeypatch, problem):
         assert ok and detail == INTEGRATION
     else:
         assert not ok and not detail.startswith(flow.TRANSIENT_GATE_PREFIXES)
-        assert "оператор" in gate.wait_hint(detail)
+        assert "оператор" in waits.wait_hint(detail)
         assert (await gate._attempt(db, 3662))["state"] == "unconfirmed"
     assert len(model.writes) == 1
 
@@ -178,3 +179,111 @@ async def test_already_armed_retry_preserves_budget_and_rechecks_grant(db, monke
     assert len(model.writes) == 1
     assert await repo.merge_sha_for_task(db, 3662) == INTEGRATION
     assert not await retries.journal.open_rows(db, 1)
+
+
+@pytest.mark.parametrize("change", ["refresh", "different_run", "lost_trust", "red"])
+async def test_reconciliation_survives_refresh_only_for_same_green_attempt(
+    db, monkeypatch, change
+):
+    from hub.services import ci_trust
+
+    model = await scenario(db, monkeypatch)
+
+    def integrated():
+        model.integrate()
+        model.version.return_value = 2
+        if change == "different_run":
+            ci_trust.trusted_report.return_value = {"attempt_key": "2:1"}
+        if change == "lost_trust":
+            ci_trust.trusted_report.return_value = None
+        if change == "red":
+            ci_trust.pass_gap.return_value = "failed"
+
+    model.on_write.side_effect = integrated
+    ok, detail = await gate.deliver_current(db, model.task)
+    assert ok == (change == "refresh"), detail
+    assert (await gate._attempt(db, 3662))["ci_version"] == 1
+    assert len(model.writes) == 1
+
+
+@pytest.mark.parametrize(
+    "prefix", [flow.STACK_UNKNOWN_PREFIX, flow.STACKED_BASE_PREFIX]
+)
+async def test_stack_wait_recovers_on_next_sweep(db, monkeypatch, prefix):
+    model = await scenario(db, monkeypatch)
+    flow.stacking_gate_step.return_value = f"{prefix}: reason"
+    await run_route(db, model, "pair")
+    assert not model.calls
+    flow.stacking_gate_step.return_value = ""
+    await poller._sweep_pair_delivery(db)
+    assert len(model.writes) == 1
+
+
+async def test_dispatch_job_with_client_approval_must_deliver(db, monkeypatch):
+    model = await scenario(db, monkeypatch)
+    await db.execute("UPDATE tasks SET job_id='finished' WHERE id=3662")
+    await db.commit()
+    task = dict(await repo.get_task(db, 3662))
+
+    async def done():
+        return await flow._complete_without_review(
+            db, task, has_done=True, exit_code=0, result_text="ok"
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(auth, "_trusted_bytes", Mock(side_effect=FileNotFoundError))
+        assert await done() == "running"
+        await db.commit()
+        assert not model.writes
+        assert not await repo.merge_sha_for_task(db, 3662)
+    assert await done() == "completed"
+    assert len(model.writes) == 1
+    assert await repo.merge_sha_for_task(db, 3662) == INTEGRATION
+
+
+async def test_explicit_delivery_wait_enrolls_and_finishes(db, monkeypatch):
+    from hub.services import lifecycle
+
+    model = await scenario(db, monkeypatch)
+    await db.execute("UPDATE tasks SET status='completed' WHERE id=3662")
+    await db.commit()
+    with monkeypatch.context() as patch:
+        patch.setattr(auth, "_trusted_bytes", Mock(side_effect=FileNotFoundError))
+        ok, reason, _ = await lifecycle.deliver_on_disposition(
+            db, 3662, "deliver", via="test"
+        )
+        assert not ok and waits.temporary(reason)
+        assert await retries.refusal_hint(db, 3662, reason) == "human"
+        assert "оператор" in await retries.refusal_note(db, 3662, reason)
+        assert len(await retries.journal.open_rows(db, 1)) == 1
+        assert not model.writes
+    assert await retries.sweep(db) == 1
+    assert len(model.writes) == 1
+    assert not await retries.journal.open_rows(db, 1)
+
+
+async def test_project_path_rechecks_return_proof(db, monkeypatch):
+    from hub.services import project_path
+
+    model = await scenario(db, monkeypatch)
+    project = await repo.resolve_project_for_task(db, 3662)
+    assert (await gate.deliver_current(db, model.task))[0]
+    graph = await project_path._load_graph(db, project)
+    assert graph.tasks[3662]["merges"] == 1
+    await db.execute("UPDATE tasks SET review_verdict_revision=5 WHERE id=3662")
+    graph = await project_path._load_graph(db, project)
+    assert graph.tasks[3662]["merges"] == 0
+    assert not (await project_path._delivery(db, graph.tasks[3662]))["delivered"]
+    assert not (await project_path._delivered_count(db, graph, 7))["count"]
+
+
+async def test_different_forge_is_not_fenced(db, monkeypatch):
+    model = await scenario(db, monkeypatch)
+    other = {"slug": "other", "repo": model.grant["repository"], "forge": "gitverse"}
+    model.on_write.side_effect = TimeoutError
+    assert not (await gate.deliver_current(db, model.task))[0]
+    assert await gate.pending(db, {"slug": "default"})
+    assert not await gate.pending(db, other)
+    with gate.release_window(other) as allowed:
+        assert allowed
+        assert not gate._RELEASES
