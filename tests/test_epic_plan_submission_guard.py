@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 
 from hub import config, repository as repo
+from hub.auth import LoginRateLimiter
 from hub.db import connect, fetchall
 from hub.epic_plan_view import PlanTerminate
 from hub.models import TaskSubmitReview
@@ -38,7 +39,18 @@ from tests.test_executor_orders import _code_of
 
 
 @pytest.fixture
-async def signed_order(client, db, keys, production_canary, tmp_path, request):
+def isolated_redeem_limiter():
+    # All signed orders use the same synthetic host, even across tests on one worker.
+    with pytest.MonkeyPatch.context() as patch:
+        limiter = LoginRateLimiter(max_attempts=60, window_seconds=300)
+        patch.setattr(host_redeem, "host_redeem_limiter", limiter)
+        yield limiter
+
+
+@pytest.fixture
+async def signed_order(
+    client, db, keys, production_canary, tmp_path, request, isolated_redeem_limiter
+):
     target, owner, owner_headers = production_canary
     forge = support.world()
     task_id = target["task_id"]
