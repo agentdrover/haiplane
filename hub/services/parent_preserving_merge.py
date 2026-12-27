@@ -438,7 +438,6 @@ async def _unconfirmed(
 async def _deliver(
     db: aiosqlite.Connection, task: dict, ctx: dict, checked: str | None
 ) -> str:
-    require(not db.in_transaction, "transaction_busy")
     attempt = await _attempt(db, task["id"])
     if attempt.get("state") == "verified":
         # Reading a proven delivery cannot spend a new authorization.
@@ -449,6 +448,9 @@ async def _deliver(
         require(await _recorded(db, proof, attempt["merge_sha"]), "ledger_missing")
         return str(attempt["merge_sha"])
 
+    # Only the read-only proof above may run in a caller's transaction.
+    # A fresh probe, dispatch or remote reconciliation must be unlocked.
+    require(not db.in_transaction, "transaction_busy")
     require(not _RELEASES, "release_active")
     g = read_grant()
     require(checked == g.head, "unchecked_head")
@@ -492,15 +494,14 @@ async def _deliver(
 async def _refusal(db: aiosqlite.Connection, code: str) -> str:
     if code in {"ci_wait", "mergeability_unknown", "rerun_hold", "release_active"}:
         return f"ci_pending: parent_return_{code}"
-    if code == "stack_wait":
-        return f"{waits.WAIT} {code}"
-    if code in waits.OPERATOR_WAITS or code == "forge_unavailable":
-        # The durable marker, not the exception type or the current PR state,
-        # decides whether the next tick may even consider another dispatch.
+    if code in waits.PRE_DISPATCH or code in waits.READS:
+        # A new observation may retry the preflight only while the durable
+        # fence explicitly permits it. After dispatch even a rotating grant
+        # cannot turn an unknown result into a fresh authorization.
         row = await _attempt(db, TARGET)
         if not row or _unsent(row):
             return f"{waits.WAIT} {code}"
-        if code == "forge_unavailable" and row["state"] in {"pending", "unconfirmed"}:
+        if code in waits.READS and row["state"] in {"pending", "unconfirmed"}:
             return f"{waits.RECONCILE} {code}"
     return f"merge_gate_error: parent_return_{code}"
 

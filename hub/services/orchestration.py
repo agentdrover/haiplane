@@ -5554,6 +5554,9 @@ async def _deliver_completed_pair_task(
         ok, detail = await merge_before_completion(db, task)
     if not ok:
         return await _record_gate_refusal(db, task, detail, delivery_pr)
+    if await parent_preserving_merge.reserved(db, task):
+        # No release request during proof replay or the fenced return window.
+        return None
     # #812: delivery succeeded, so the release range grew. Opening or
     # refreshing the release PR is best-effort and never blocks the
     # done report: the report answers about this task, and a release
@@ -6235,6 +6238,7 @@ async def transition_after_agent_done(
     """Post-done lifecycle shared by headless poller and pair mode."""
     from hub.services.merged_pr_intake import require_registered_done_approval
 
+    owns_transition = not db.in_transaction
     registered_done = has_done and await require_registered_done_approval(db, task)
     if not db.in_transaction:
         # #1687: GitHub is asked about the commit that will be pinned BEFORE
@@ -6327,6 +6331,11 @@ async def transition_after_agent_done(
                 }
             )
             return DEFERRED_COMPLETION
+        # The automatic done path owns the transaction left by accept_done.
+        # Finish it before a protected return can reach the network. Keep
+        # the original task pins, rechecked by the gate and completion write.
+        if owns_transition and await parent_preserving_merge.reserved(db, task):
+            await db.commit()
         return await _complete_without_review(
             db,
             task,
