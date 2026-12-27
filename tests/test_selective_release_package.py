@@ -11,14 +11,14 @@ from tests.selective_release_support import oid
 
 P = "git:edb0f86bb8d9dd191a5653b9ffdc2ce0f9361483".removeprefix("git:")
 # Independently pinned offline fixture. T labels the canonical source inventory.
-T = "git:f5cbccd33a597dc4c15e3c9ab050ea4b7b96726c".removeprefix("git:")
-EXPECTED = "sha256:020c437ec25e51ca8b8caf3b5f4211a3605d88727293e07d109d9885c684a98c".removeprefix(
+T = "git:7517e7837f6a8e34486fd154585167bb33550068".removeprefix("git:")
+EXPECTED = "sha256:81a9d083da67899cb83a24904b72b5b4344ef201b948f987cde0f9b8763ca8dd".removeprefix(
     "sha256:"
 )
-APPROVED_BINDING = "sha256:ce2e8d50825e2e8586f44192daede600a21af9636dfdafee41d90ed160fd01ce".removeprefix(
+APPROVED_BINDING = "sha256:98bbe4fd0e9a1acd12e37ddff368357b2ae3322b73db34e6a86264b454a88a35".removeprefix(
     "sha256:"
 )
-LAB_DIGEST = "sha256:44086fc5c9ce304c2f47904dac88d955cf4084d43c862401c6ddc46df815f56a".removeprefix(
+LAB_DIGEST = "sha256:70caf21cb8f0e0cd5ff3a005120d4f26a1a52e86968985d741186e99117333fe".removeprefix(
     "sha256:"
 )
 P_FILES = """100644 blob accc583c104d39c9dd01e25b9a9d96bb5ecbdcbb\thub/integrations/forge/github.py
@@ -94,7 +94,8 @@ def test_independent_package(tmp_path):
     first = tmp_path / "first.zip"
     checksum = bundle.build(first, t)
     second = tmp_path / "second.zip"
-    assert bundle.build(second, t) == checksum
+    second_sum = bundle.build(second, t)
+    assert second_sum == checksum
     assert first.read_bytes() == second.read_bytes()
     assert checksum == trust.checksum
     payload = bootstrap.verified(second.read_bytes(), trust)
@@ -188,7 +189,9 @@ def test_matching_builds_from_modified_sources(tmp_path, monkeypatch):
         f.write(b"\n# altered before both builds\n")
     monkeypatch.setattr(bundle, "__file__", str(source / "bundle.py"))
     a, b = tmp_path / "a", tmp_path / "b"
-    assert bundle.build(a, T) == bundle.build(b, T)
+    first_sum = bundle.build(a, T)
+    second_sum = bundle.build(b, T)
+    assert first_sum == second_sum
     trust = bootstrap.Trust("SIM-operator", T, EXPECTED, True, policy.SITE)
     with pytest.raises(ValueError):
         bootstrap.verified(a.read_bytes(), trust)

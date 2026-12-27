@@ -28,7 +28,8 @@ def test_selective_accounting(tmp_path):
         tx.db.execute("ROLLBACK TO bulk")
         tx.db.execute("RELEASE bulk")
     assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
-    assert engine.reconcile(j, lab.port, g) == engine.Outcome.RECORDED
+    outcome = engine.reconcile(j, lab.port, g)
+    assert outcome == engine.Outcome.RECORDED
     assert lab.calls() == 1
     with lab.transaction() as tx:
         assert rows(tx.db) == before | {KEY: (g.pin.pr, oid("S"))}
@@ -65,7 +66,8 @@ def test_recover_transaction(tmp_path, point):
         assert rows(tx.db) == before
         assert tx.db.execute("SELECT * FROM release_watch").fetchall() == []
         tx.db.execute("DROP TRIGGER stop")
-    assert engine.reconcile(j, lab.port, g) == engine.Outcome.RECORDED
+    outcome = engine.reconcile(j, lab.port, g)
+    assert outcome == engine.Outcome.RECORDED
     assert lab.calls() == 1
     with lab.transaction() as tx:
         assert rows(tx.db) == before | {KEY: (g.pin.pr, oid("S"))}
@@ -116,7 +118,8 @@ def restore(root, g, j, barrier):
     lab = Lab(root, g)
     lab.attach_counter()
     barrier.wait(timeout=30)
-    assert engine.reconcile(j, lab.port, g) == engine.Outcome.RECORDED
+    outcome = engine.reconcile(j, lab.port, g)
+    assert outcome == engine.Outcome.RECORDED
 
 
 def test_concurrent_reconciliation(tmp_path):

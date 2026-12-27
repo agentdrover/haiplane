@@ -9,7 +9,7 @@ is authority to send anything to GitHub.
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
-from typing import Protocol
+from typing import Callable, Protocol
 
 from .engine import Receipt, validate_result
 from .journal import Journal
@@ -31,7 +31,9 @@ class Transaction(Protocol):
 
 class Store(Protocol):
     def after_dispatch(self) -> None: ...
-    def transaction(self) -> AbstractContextManager[Transaction]: ...
+    def transaction(
+        self, guard: Callable[[], None] | None = None
+    ) -> AbstractContextManager[Transaction]: ...
 
 
 class Receiver:
@@ -69,17 +71,24 @@ class Receiver:
 
     def commit_once(self, slot: str, journal: Journal, permit: Permit) -> None:
         epoch = journal.epoch
-        with self.store.transaction() as tx:
+        # The store calls guard after its last update and immediately before
+        # committing. Keep the journal locked until that commit has finished.
+        with (
+            journal.sealed(permit.binding) as guard,
+            self.store.transaction(guard) as tx,
+        ):
             require(slot == SLOT and permit == self.permit, "wrong_target")
             require(tx.owner() == (SLOT, epoch, permit.binding), "unfenced")
             require(tx.merged() is None, "already_applied")
             require(tx.dispatched() is None, "spent")
             verify(permit, *tx.credentials())
             # The stand's send is this unique durable insert, inside the fence.
-            with journal.sealed(permit.binding):
-                tx.enqueue(permit.binding)
+            tx.enqueue(permit.binding)
         self.store.after_dispatch()
-        with self.store.transaction() as tx:
+        with (
+            journal.sealed(permit.binding) as guard,
+            self.store.transaction(guard) as tx,
+        ):
             require(
                 tx.owner() == (SLOT, epoch, permit.binding)
                 and tx.dispatched() == permit.binding,
@@ -87,8 +96,7 @@ class Receiver:
             )
             require(tx.merged() is None, "duplicate")
             verify(permit, *tx.credentials())
-            with journal.sealed(permit.binding):
-                tx.apply(permit)
+            tx.apply(permit)
 
     def _observed(self, tx: Transaction) -> Receipt | None:
         receipt = tx.merged()

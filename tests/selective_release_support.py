@@ -144,7 +144,10 @@ def prepare(root, grant):
     with closing(sqlite3.connect(root / "stand.db")) as db, db:
         db.executescript("""
         CREATE TABLE deployment(site TEXT,project TEXT,deployed_sha TEXT,PRIMARY KEY(site,project));
-        CREATE TABLE authority(approval TEXT,live TEXT,disabled INTEGER,resumed INTEGER);
+        CREATE TABLE authority(approval TEXT,live TEXT NOT NULL,
+        disabled INTEGER NOT NULL CHECK(disabled IN (0,1)),
+        resumed INTEGER NOT NULL CHECK(resumed IN (0,1) AND resumed<=disabled));
+        CREATE UNIQUE INDEX single_authority ON authority((1));
         CREATE TABLE dispatch(slot TEXT PRIMARY KEY,binding TEXT);
         CREATE TABLE tip(branch TEXT PRIMARY KEY,sha TEXT);
         CREATE TABLE objects(sha TEXT PRIMARY KEY,parent TEXT,tree BLOB);
@@ -186,11 +189,12 @@ class Lab:
         self.root = root
         self.grant = grant
         self.after_dispatch = lambda: None
+        self.before_commit = lambda: None
         self.mutate = lambda r: r
         self.port = receiver.Receiver(self, grant)
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, guard=None):
         with (
             closing(
                 sqlite3.connect(
@@ -201,11 +205,14 @@ class Lab:
         ):
             db.execute("BEGIN IMMEDIATE")
             yield Tx(self, db)
+            if guard is not None:
+                self.before_commit()
+                guard()
 
     @property
     def live(self):
         with self.transaction() as tx:
-            return decode(tx.db.execute("SELECT live FROM authority").fetchone()[0])
+            return decode(tx.authorization()[1])
 
     @live.setter
     def live(self, value):
@@ -215,7 +222,7 @@ class Lab:
     @property
     def approval(self):
         with self.transaction() as tx:
-            return tx.db.execute("SELECT approval FROM authority").fetchone()[0]
+            return tx.authorization()[0]
 
     @approval.setter
     def approval(self, value):
@@ -223,31 +230,24 @@ class Lab:
             tx.db.execute("UPDATE authority SET approval=?", (value,))
 
     def attest_deployment(self, sha):
-        """Simulate the separate receiver event. Never called by credit or resume."""
-        with self.transaction() as tx:
-            tx.db.execute(
-                "UPDATE deployment SET deployed_sha=? WHERE site=? AND project=?",
-                (sha, "SIM-A11", policy.SITE),
+        """Only an independent observation after confirmed accounting is eligible."""
+        j = journal.Journal(self.root / "dispatch.db", "SIM-epoch")
+        with j.snapshot() as status, self.transaction() as tx:
+            if tx.status(j.epoch, status) not in ("installed", "unverified"):
+                return False
+            return (
+                tx.db.execute(
+                    "UPDATE deployment SET deployed_sha=? WHERE site=? AND project=?",
+                    (sha, "SIM-A11", policy.SITE),
+                ).rowcount
+                == 1
             )
 
     def delivery_status(self, j):
         try:
-            phase, binding, sha = j.read()
-            with self.transaction() as tx:
-                if phase == "ready" and tx.owner() is None:
-                    return "ordinary"
-                if (
-                    phase != "confirmed"
-                    or binding != self.grant.binding
-                    or tx.owner() != (policy.SLOT, j.epoch, binding)
-                ):
-                    return "unknown"
-                if tx.actual() is None or tx.actual()[0] != sha:
-                    return "unknown"
-                if accounting.installed(tx.db, sha, self.grant):
-                    return "installed"
-                return "unverified"
-        except (sqlite3.Error, OSError, manifest.Refused):
+            with j.snapshot() as status, self.transaction() as tx:
+                return tx.status(j.epoch, status)
+        except (sqlite3.Error, OSError, manifest.Refused, ValueError, TypeError):
             return "unknown"
 
     def watch(self, j, ordinary_failure=False):
@@ -262,40 +262,29 @@ class Lab:
             tx.db.execute("UPDATE authority SET disabled=1,approval=NULL")
 
     def resume_ordinary(self, j, operator, installed_sha):
-        with self.transaction() as tx:
-            disabled = tx.db.execute("SELECT disabled FROM authority").fetchone()
-            if disabled != (1,) or operator != "SIM-operator":
-                return False
-            if j.read() != ("confirmed", self.grant.binding, installed_sha):
-                return False
-            if tx.owner() != (policy.SLOT, j.epoch, self.grant.binding):
-                return False
-            if not accounting.installed(tx.db, installed_sha, self.grant):
-                return False
-            if tx.actual() is None or tx.actual()[0] != installed_sha:
-                return False
-            tx.db.execute("UPDATE authority SET resumed=1")
-            return True
+        try:
+            with j.snapshot() as status, self.transaction() as tx:
+                if tx.authorization()[2:] != (1, 0) or operator != "SIM-operator":
+                    return False
+                if (
+                    tx.status(j.epoch, status) != "installed"
+                    or status[2] != installed_sha
+                ):
+                    return False
+                return tx.db.execute("UPDATE authority SET resumed=1").rowcount == 1
+        except (sqlite3.Error, OSError, manifest.Refused, ValueError, TypeError):
+            return False
 
     def ordinary_writer(self, kind):
-        with self.transaction() as tx:
-            # In this lab all stand writers also consult the operator journal.
-            # A missing journal is uncertainty, never a clean slate.
-            try:
-                phase = journal.Journal(self.root / "dispatch.db", "SIM-epoch").read()[
-                    0
-                ]
-            except Exception:
-                return False
-            resumed = tx.db.execute(
-                "SELECT disabled,resumed FROM authority"
-            ).fetchone() == (1, 1)
-            if not (resumed and phase == "confirmed") and (
-                phase != "ready" or tx.owner() is not None
-            ):
-                return False
-            tx.db.execute("INSERT INTO state VALUES(?,?)", (kind, "active"))
-        return True
+        j = journal.Journal(self.root / "dispatch.db", "SIM-epoch")
+        try:
+            with j.snapshot() as status, self.transaction() as tx:
+                if tx.status(j.epoch, status) != "ordinary":
+                    return False
+                tx.db.execute("INSERT INTO state VALUES(?,?)", (kind, "active"))
+            return True
+        except (sqlite3.Error, OSError, manifest.Refused, ValueError, TypeError):
+            return False
 
     def calls(self):
         with self.transaction() as tx:
@@ -310,13 +299,52 @@ class Tx:
         self.lab = lab
         self.db = db
 
+    def authorization(self):
+        rows = self.db.execute(
+            "SELECT approval,live,disabled,resumed FROM authority"
+        ).fetchall()
+        manifest.require(
+            len(rows) == 1 and rows[0][2:] in ((0, 0), (1, 0), (1, 1)),
+            "invalid_authority",
+        )
+        return rows[0]
+
+    def status(self, epoch, snapshot):
+        disabled, resumed = self.authorization()[2:]
+        phase, binding, sha = snapshot
+        grant = self.lab.grant
+        if (
+            phase == "ready"
+            and self.owner() is None
+            and self.dispatched() is None
+            and not resumed
+            and self.merged() is None
+        ):
+            return "ordinary"
+        if (
+            phase != "confirmed"
+            or binding != grant.binding
+            or self.owner() != (policy.SLOT, epoch, binding)
+            or self.dispatched() != binding
+        ):
+            return "unknown"
+        receipt = self.merged()
+        if (
+            receipt is None
+            or receipt.result != sha
+            or self.actual() != (sha, sha, grant.pin.main, receipt.tree)
+        ):
+            return "unknown"
+        engine.validate_result(grant, receipt)
+        if not accounting.installed(self.db, sha, grant):
+            return "unverified"
+        return "ordinary" if disabled and resumed else "installed"
+
     def credentials(self):
         active = self.db.execute(
             "SELECT 1 FROM state WHERE kind != 'receipt'"
         ).fetchone()
-        binding, encoded, disabled = self.db.execute(
-            "SELECT approval,live,disabled FROM authority"
-        ).fetchone()
+        binding, encoded, disabled, _ = self.authorization()
         view = decode(encoded)
         actual = dict(self.db.execute("SELECT branch,sha FROM tip"))
         expected = {
@@ -324,6 +352,12 @@ class Tx:
             view.pin.integration: view.pin.develop,
             view.pin.source: view.pin.head,
         }
+        deployment = self.db.execute(
+            "SELECT deployed_sha FROM deployment WHERE site=? AND project=?",
+            ("SIM-A11", policy.SITE),
+        ).fetchall()
+        if deployment != [(oid("P"),)]:
+            view = dataclasses.replace(view, receiver_closed=False)
         if active or actual != expected:
             view = dataclasses.replace(view, exclusive=False)
         return None if disabled else binding, view

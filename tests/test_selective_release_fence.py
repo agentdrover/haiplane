@@ -263,3 +263,66 @@ def test_last_journal_barrier(tmp_path, fault, sent):
     with lab.transaction() as tx:
         assert tx.merged() is None and tx.actual() is None
     assert not lab.ordinary_writer("return")
+
+
+@pytest.mark.parametrize("at", [1, 2])
+def test_replace_journal_at_store_commit(tmp_path, at):
+    g, j, lab = setup_case(tmp_path)
+    ready = j.path.read_bytes()
+    seen = []
+
+    def replace_at_boundary():
+        seen.append(True)
+        if len(seen) == at:
+            j.path.rename(tmp_path / "old")
+            j.path.write_bytes(ready)
+
+    lab.before_commit = replace_at_boundary
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECONCILE
+    assert len(seen) == at and j.read()[0] == "ready"
+    assert lab.calls() == at - 1
+    with lab.transaction() as tx:
+        assert tx.actual() is None and tx.merged() is None
+    assert not lab.ordinary_writer("return")
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_premature_install(tmp_path, sent):
+    g, j, lab = setup_case(tmp_path)
+    events = []
+
+    def change():
+        events.append(lab.attest_deployment(oid("S")))
+        with lab.transaction() as tx:
+            tx.db.execute("UPDATE deployment SET deployed_sha=?", (oid("S"),))
+
+    if sent:
+        lab.attach_counter(change)
+    else:
+        change()
+    assert engine.submit(j, lab.port, g) == (
+        engine.Outcome.RECONCILE if sent else engine.Outcome.BLOCKED
+    )
+    assert events == [False] and lab.calls() == int(sent)
+    with lab.transaction() as tx:
+        assert tx.actual() is None and tx.merged() is None
+        assert tx.db.execute("SELECT * FROM release_watch").fetchall() == []
+
+
+@pytest.mark.parametrize("fault", ["null", "duplicate", "absent"])
+def test_ambiguous_authority(tmp_path, fault):
+    g, j, lab = setup_case(tmp_path)
+    with lab.transaction() as tx:
+        # A replaced store may have lost its schema constraints.
+        tx.db.execute("ALTER TABLE authority RENAME TO saved")
+        tx.db.execute("CREATE TABLE authority AS SELECT * FROM saved")
+        if fault == "null":
+            tx.db.execute("UPDATE authority SET disabled=NULL")
+        elif fault == "duplicate":
+            tx.db.execute("INSERT INTO authority SELECT NULL,live,1,0 FROM saved")
+        else:
+            tx.db.execute("DELETE FROM authority")
+    assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
+    assert lab.calls() == 0
+    assert not lab.ordinary_writer("normal-release")
+    assert not lab.resume_ordinary(j, g.operator, oid("S"))
