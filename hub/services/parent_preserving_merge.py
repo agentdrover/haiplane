@@ -31,16 +31,23 @@ async def reserved(db: aiosqlite.Connection, task: dict) -> bool:
     if task["id"] != TARGET:
         return False
     project = await repo.resolve_project_for_task(db, TARGET)
+    # Use the same trimming as project_git_context. An empty repo can
+    # resolve to this installation's default repository via the adapter.
+    name = (project["repo"] or "").strip().lower() if project else ""
     return (
         project is None
         or project["slug"] == "default"
-        or project["repo"].lower() == "agentdrover/haiplane"
+        or not name
+        or name.rstrip("/").removesuffix(".git") == "agentdrover/haiplane"
         or bool(await _attempt(db, TARGET))
     )
 
 
 async def pending(db: aiosqlite.Connection, project: dict) -> bool:
-    if project.get("slug") != "default":
+    if (
+        project.get("slug") != "default"
+        and (project.get("repo") or "").strip().lower() != "agentdrover/haiplane"
+    ):
         return False
     return bool(
         await fetchall(
@@ -57,33 +64,45 @@ async def _attempt(db: aiosqlite.Connection, task_id: int) -> dict:
 
 
 async def delivered(db: aiosqlite.Connection, task: dict) -> bool:
-    current = await repo.get_task(db, task["id"])
-    if current is None:
-        return False
     row = await _attempt(db, task["id"])
     if not row or row.get("state") != "verified":
         return False
     grant = Grant.model_validate_json(row["permit"])
     try:
-        _pin(dict(current), grant)
         _pin(task, grant)
+        await _current(db, None, grant)
     except Refusal:
         return False
+    return await _recorded(db, grant, row["merge_sha"])
+
+
+async def _recorded(db: aiosqlite.Connection, grant: Grant, sha: str) -> bool:
     return bool(
         await fetchall(
             db,
             """SELECT 1 FROM pipeline_merges WHERE task_id=? AND project_id=?
               AND pr_number=? AND merge_sha=? AND reconciliation=''""",
-            (grant.task_id, grant.project_id, grant.pr, row["merge_sha"]),
+            (grant.task_id, grant.project_id, grant.pr, sha),
         )
     )
+
+
+UNPROVED = "Возврат не подтверждён гейтом. Требуется сверка истории и дерева."
+
+
+async def unproved(db: aiosqlite.Connection, task_id: int) -> bool:
+    """Only a verified gate record can answer readers about this return."""
+    if not await reserved(db, {"id": task_id}):
+        return False
+    live = await repo.get_task(db, task_id)
+    return live is None or not await delivered(db, dict(live))
 
 
 def _pin(task: dict, g: Grant) -> None:
     from hub.services.orchestration import review_approved_for_current_submission
 
     require(task.get("id") == TARGET == g.task_id, "task_changed")
-    require(task.get("status") in {"running", "review"}, "inactive")
+    require(task.get("status") in {"running", "review", "completed"}, "inactive")
     require(
         task.get("pr_number") == g.pr and task.get("branch") == g.branch, "pr_changed"
     )
@@ -99,7 +118,7 @@ def _pin(task: dict, g: Grant) -> None:
     )
 
 
-async def _current(db: aiosqlite.Connection, ctx: dict, g: Grant) -> dict:
+async def _current(db: aiosqlite.Connection, ctx: dict | None, g: Grant) -> dict:
     from hub.services import orchestration
 
     project = await repo.resolve_bound_project(db, g.task_id)
@@ -122,7 +141,8 @@ async def _current(db: aiosqlite.Connection, ctx: dict, g: Grant) -> dict:
         "branches",
     )
     require(
-        ctx == await orchestration.project_git_context(db, g.task_id), "context_changed"
+        ctx is None or ctx == await orchestration.project_git_context(db, g.task_id),
+        "context_changed",
     )
     row, refusal = await orchestration._merge_approval_row(db, g.task_id)
     require(not refusal and row is not None, "gate_hold")
@@ -144,6 +164,10 @@ async def _local_checks(
     )
     require(not await ci_trust.pass_gap(db, g.task_id, g.head), "ci_unverified")
     await _current(db, ctx, g)
+    require(
+        await repo.ci_state_version(db, g.task_id, g.head) == standing.version,
+        "ci_changed",
+    )
     require(read_grant() == g, "grant_changed")
 
 
@@ -204,7 +228,15 @@ async def _confirm(
 ) -> str:
     await client.inspect(head=g.head, develop=g.develop, main=g.main, tree=g.tree)
     sha = await client.result(
-        g.pr, g.branch, g.repository_id, g.head, g.develop, g.main, g.tree
+        g.pr,
+        g.branch,
+        g.repository_id,
+        g.head,
+        g.develop,
+        g.main,
+        g.tree,
+        valid_from=g.valid_from,
+        expires=g.expires,
     )
     async with write_transaction(db):
         row = await _attempt(db, g.task_id)
@@ -230,7 +262,7 @@ async def _confirm(
                 "UPDATE parent_return_attempts SET state='verified',merge_sha=?,reason='' WHERE grant_id=?",
                 (sha, g.grant_id),
             )
-        require(await delivered(db, await _current(db, ctx, g)), "ledger_missing")
+        require(await _recorded(db, g, sha), "ledger_missing")
     return sha
 
 
@@ -297,7 +329,18 @@ async def _deliver(
                 g.pr, g.branch, g.repository_id, g.head, g.develop, g.main
             )
             require(not await delivery_rerun.merge_hold(db, live, ctx), "rerun_hold")
-            await _local_checks(db, ctx, g, standing)
+            # The last local reads must describe one write-serialized
+            # snapshot. Never hold SQLite across network calls.
+            require(not db.in_transaction, "transaction_busy")
+            async with write_transaction(db):
+                row = await _attempt(db, g.task_id)
+                require(
+                    row.get("state") == "pending"
+                    and row.get("permit") == g.model_dump_json(),
+                    "reservation_changed",
+                )
+                await _local_checks(db, ctx, g, standing)
+            require(read_grant() == g, "grant_changed")
             require_dispatch_window(g)
             try:
                 await client.merge(g.pr, g.head)

@@ -1,5 +1,7 @@
 """The special return uses a pinned GitHub PR, never a branch push."""
 
+import json
+from datetime import datetime
 from typing import Any
 
 from hub.integrations.forge import github
@@ -73,7 +75,7 @@ class ParentReturn:
     async def merge(self, number: int, head: str) -> None:
         # A failed/ambiguous reply must lead to reconciliation, never to a
         # second request. No --admin, no implicit method, no branch deletion.
-        await github._gh(
+        _, body, _ = await github._gh(
             "api",
             "--method",
             "PUT",
@@ -86,6 +88,18 @@ class ParentReturn:
             check=False,
             timeout=30,
         )
+        # Acknowledged integration is a fact even if the next GET fails.
+        # Only the independent reads below can confirm delivery.
+        try:
+            reply = json.loads(body)
+        except (ValueError, RecursionError):
+            return
+        if (
+            isinstance(reply, dict)
+            and reply.get("merged") is True
+            and evidence.full_sha(reply.get("sha"))
+        ):
+            self.observed = reply["sha"]
 
     async def result(
         self,
@@ -96,6 +110,9 @@ class ParentReturn:
         develop: str,
         main: str,
         tree: str,
+        *,
+        valid_from: int,
+        expires: int,
     ) -> str:
         pr = await self._get(f"pulls/{number}")
         sha = pr.get("merge_commit_sha")
@@ -104,6 +121,7 @@ class ParentReturn:
             and pr.get("merged") is True
             and evidence.full_sha(sha)
         ):
+            _check(not self.observed or self.observed == sha, "integration_changed")
             self.observed = sha
         proof = await evidence.verify(
             repository=self.repository,
@@ -113,6 +131,8 @@ class ParentReturn:
             branch=branch,
             head=head,
         )
+        merged_at = datetime.fromisoformat(proof.merged_at).timestamp()
+        _check(valid_from <= merged_at < expires, "outside_window")
         _check(proof.merge_sha == self.observed, "integration_changed")
         _check(proof.repository_id == repo_id, "merged_repo_mismatch")
         _check(proof.merged_by == "haiplane-gate", "unexpected_actor")

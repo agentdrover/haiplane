@@ -84,7 +84,7 @@ class Model:
             state="closed",
             merge_commit_sha=sha,
             merged_by={"login": "haiplane-gate"},
-            merged_at="2026-12-01T00:00:00Z",
+            merged_at="1970-01-01T00:23:20Z",
         )
         self.refs["develop"] = sha
 
@@ -92,8 +92,8 @@ class Model:
         self.calls.append(args)
         if args[:3] == ("api", "--method", "PUT"):
             self.writes.append(args)
-            await self.on_write()
-            return 0, "{}", ""
+            reply = await self.on_write()
+            return 0, json.dumps(reply or {}), ""
         assert args[0] == "api" and len(args) == 2
         path = args[1].removeprefix(f"repos/{REPO}/")
         await self.before_read(path)
