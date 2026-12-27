@@ -99,8 +99,10 @@ def read_grant() -> Grant:
     try:
         data = json.loads(_trusted_bytes(GRANT), object_pairs_hook=_unique)
         grant = Grant.model_validate(data)
-    except (OSError, ValueError, RecursionError, AttributeError):
+    except (FileNotFoundError, PermissionError, TimeoutError):
         raise Refusal("grant_unavailable") from None
+    except (OSError, ValueError, RecursionError, AttributeError):
+        raise Refusal("grant_invalid") from None
     require(grant.version == 1 and grant.task_id == 3662, "grant_target")
     require(
         grant.instance == hub_base_url() and grant.server == hub_hostname(), "instance"
@@ -108,8 +110,6 @@ def read_grant() -> Grant:
     require(grant.ready and grant.single_writer, "writer_not_ready")
     require(grant.revision == LOADED_REVISION == _revision(), "gate_revision")
     require(len({grant.head, grant.develop, grant.main}) == 3, "invalid_graph")
-    require(
-        grant.valid_from <= time.time() < grant.expires <= grant.valid_from + 1800,
-        "window",
-    )
+    require(0 < grant.expires - grant.valid_from <= 1800, "invalid_window")
+    require(grant.valid_from <= time.time() < grant.expires, "window")
     return grant

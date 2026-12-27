@@ -108,6 +108,10 @@ def refusal_line(via: str, reason: str) -> tuple[str, str]:
         TRANSIENT_GATE_PREFIXES,
     )
 
+    from hub.services import parent_preserving_merge as gate
+
+    if (reason or "").startswith((gate.WAIT, gate.RECONCILE)):
+        return "status", f"Доставка отложена ({reason}). {gate.wait_hint(reason)}"
     if (reason or "").startswith("merge_gate_error: parent_return_"):
         return "alert", f"Возврат не подтверждён ({reason}). Требуется сверка с форжем."
     if via == RETRY_VIA and (reason or "").startswith(TRANSIENT_GATE_PREFIXES):

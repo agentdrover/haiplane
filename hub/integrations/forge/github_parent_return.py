@@ -26,12 +26,9 @@ class ParentReturn:
         self.observed = ""
 
     async def _get(self, suffix: str) -> dict[str, Any]:
-        data, _ = await self.forge._api_json(
-            f"repos/{self.repository}/{suffix}", repo=self.workspace
+        return await evidence._read(
+            self.forge, f"repos/{self.repository}/{suffix}", self.workspace, "return"
         )
-        if not isinstance(data, dict):
-            raise evidence.MergeEvidenceUnavailable("forge_unavailable")
-        return data
 
     async def _branch(self, ref: str) -> str:
         data = await self._get(f"branches/{ref}")
@@ -50,11 +47,8 @@ class ParentReturn:
     async def ready(
         self, number: int, branch: str, repo_id: int, head: str, develop: str, main: str
     ) -> None:
-        actor, _ = await self.forge._api_json("user", repo=self.workspace)
-        _check(
-            isinstance(actor, dict) and actor.get("login") == "haiplane-gate",
-            "gate_identity",
-        )
+        actor = await evidence._read(self.forge, "user", self.workspace, "actor")
+        _check(actor.get("login") == "haiplane-gate", "gate_identity")
         _check(await self._branch("main") == main, "release_moved")
         _check(await self._branch("develop") == develop, "base_moved")
         data = await self._get(f"pulls/{number}")

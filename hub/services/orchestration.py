@@ -3749,6 +3749,8 @@ BASE_UPDATE_REFUSED_PREFIX = "base_update_refused"
 # узнаёт красный CI на свежей базе и потраченное обновление (одно на прогон CI).
 GATE_BRANCH_UPDATE_EVENT = "gate_branch_update"
 TRANSIENT_GATE_PREFIXES = (
+    parent_preserving_merge.WAIT,
+    parent_preserving_merge.RECONCILE,
     f"ci_{CIProbeOutcome.pending.value}",
     f"ci_{CIProbeOutcome.unavailable.value}",
     f"ci_{CIProbeOutcome.missing_run.value}",
@@ -5374,6 +5376,8 @@ def _transient_wait_cause(detail: str, delivery_pr: DeliveryPR) -> str:
     Вынесено из _deliver_completed_pair_task по бюджету сложности (#1407):
     каждая новая причина ожидания добавляла ветку в лесенку диспетчера.
     """
+    if hint := parent_preserving_merge.wait_hint(detail):
+        return hint
     for prefixes, hint in _TRANSIENT_WAIT_HINTS:
         if detail.startswith(prefixes):
             return hint

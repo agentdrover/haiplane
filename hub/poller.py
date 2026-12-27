@@ -2109,7 +2109,7 @@ async def _deliver_pair_task(db, task: dict) -> None:
                 hint=(
                     services.PR_DRAFT_WAIT_HINT
                     if detail.startswith(services.PR_DRAFT_PREFIX)
-                    else ""
+                    else parent_preserving_merge.wait_hint(detail)
                 ),
                 resolver_note=delivery_pr.reason,
             )

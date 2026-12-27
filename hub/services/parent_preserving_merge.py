@@ -473,10 +473,35 @@ async def _deliver(
         raise
 
 
+WAIT = "parent_return_wait:"
+RECONCILE = "parent_return_reconcile:"
+_OPERATOR_WAITS = {"grant_unavailable", "window", "window_closing"}
+
+
 def wait_hint(detail: str) -> str:
-    if detail.startswith("ci_pending:"):
-        return ""
-    return "Нужна проверка оператором. Сверьте разрешение и журнал попыток."
+    if detail.startswith(RECONCILE):
+        return "Нужна сверка с форжем без повторного запроса слияния."
+    if detail.startswith(WAIT):
+        if detail.removeprefix(WAIT).strip() in _OPERATOR_WAITS:
+            return "Ожидается действующее разрешение оператора. Затем все проверки пройдут заново."
+        return "Ждём доступности форжа, затем повторим все проверки."
+    if detail.startswith("merge_gate_error: parent_return_"):
+        return "Нужна проверка оператором. Сверьте разрешение и журнал попыток."
+    return ""
+
+
+async def _refusal(db: aiosqlite.Connection, code: str) -> str:
+    if code in {"ci_wait", "mergeability_unknown", "rerun_hold", "release_active"}:
+        return f"ci_pending: parent_return_{code}"
+    if code in _OPERATOR_WAITS or code == "forge_unavailable":
+        # The durable marker, not the exception type or the current PR state,
+        # decides whether the next tick may even consider another dispatch.
+        row = await _attempt(db, TARGET)
+        if not row or _unsent(row):
+            return f"{WAIT} {code}"
+        if code == "forge_unavailable" and row["state"] in {"pending", "unconfirmed"}:
+            return f"{RECONCILE} {code}"
+    return f"merge_gate_error: parent_return_{code}"
 
 
 async def deliver_current(db: aiosqlite.Connection, task: dict) -> tuple[bool, str]:
@@ -495,16 +520,9 @@ async def deliver(
     try:
         return True, await _deliver(db, task, ctx, checked)
     except (Refusal, InvalidGraph) as exc:
-        if str(exc) in {
-            "ci_wait",
-            "mergeability_unknown",
-            "rerun_hold",
-            "release_active",
-        }:
-            return False, f"ci_pending: parent_return_{exc}"
-        return False, f"merge_gate_error: parent_return_{exc}"
+        return False, await _refusal(db, str(exc))
     except MergeEvidenceUnavailable:
-        return False, "merge_gate_error: parent_return_forge_unavailable"
+        return False, await _refusal(db, "forge_unavailable")
     except Exception:
         return False, "merge_gate_error: parent_return_unverified"
     finally:
