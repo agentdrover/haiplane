@@ -93,6 +93,7 @@ from hub.models import (
     TaskView,
 )
 from hub.services import (
+    parent_preserving_merge as return_gate,
     accepted_delivery_retry,
     archive_guard,
     behavior_snapshot,
@@ -6598,7 +6599,7 @@ async def refresh_task(
         raise HTTPException(404, "task not found")
     task = dict(row)
     job_id = task.get("job_id")
-    if not job_id:
+    if not job_id or await return_gate.preserve_completion(db, task):
         return row_to_task(row)
 
     job = plugins.dispatch.get_job(job_id)
@@ -6965,7 +6966,10 @@ async def deliver_on_disposition(
         # to refuse anything (AC-3); the true cause is named instead.
         ok, reason = False, delivery_pr.reason
     else:
-        ok, reason = await merge_before_completion(db, task)
+        if await return_gate.reserved(db, task):
+            ok, reason = await merge_before_completion(db, task, explicit=True)
+        else:
+            ok, reason = await merge_before_completion(db, task)
         await accepted_delivery_retry.note_refusal(db, task, reason, via)  # #1999
         # #1428: PR влит, не легла только строка реестра — это доставка, а не
         # «PR остался открытым». Задача уже завершена, свип её не вернёт.

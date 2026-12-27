@@ -26,6 +26,8 @@ from hub.services import (
     delivery_wait,
     gate_observations,
     orchestrator_queue,
+    parent_preserving_merge,
+    parent_return_wait,
     rework_launch,
     role_orders,
 )
@@ -646,7 +648,13 @@ async def _deliver_approved_review(db, task: dict) -> None:
     task = await _with_live_approval(db, task)
     pr_num = task.get("pr_number")
     merged = False
-    if pr_num:
+    if await parent_preserving_merge.reserved(db, task):
+        merged, detail = await parent_preserving_merge.deliver_current(db, task)
+        if not merged:
+            hint = parent_return_wait.wait_hint(detail)
+            await _note_pair_delivery_wait(db, task, pr_num, detail, hint=hint)
+            return
+    elif pr_num:
         mctx = await services.project_git_context(db, task["id"])
         ci = await delivery_ci.check_task(db, task["id"], pr_num, mctx)
         if await services.headless_rerun(db, task, mctx, pr_num):  # #1956
@@ -742,7 +750,11 @@ async def _deliver_approved_review(db, task: dict) -> None:
         if written:
             await services.maybe_destroy_vast(db, task)
         return
-    if not merged and not pr_num:
+    await _finish_approved_review(db, task, merged)
+
+
+async def _finish_approved_review(db, task: dict, merged: bool) -> None:
+    if not merged and not task.get("pr_number"):
         stands, _ = await services.record_delivery_outcome(db, task, _nothing_to_write)
         if not stands:
             return
@@ -882,7 +894,7 @@ async def _ensure_pr_for_ci(db, task: dict, ctx: dict, workspace) -> bool:
     be created and either a retry is counted or the task escalated.
     """
     branch = task.get("branch")
-    if branch:
+    if branch and not await parent_preserving_merge.reserved(db, task):
         await plugins.git_ops.push_branch(branch, repo=workspace, force=True)
         pr_num = await plugins.git_ops.create_pr(
             task["id"],
@@ -917,7 +929,7 @@ async def _ensure_pr_for_ci(db, task: dict, ctx: dict, workspace) -> bool:
                 task["id"],
                 "hub",
                 "alert",
-                "Cannot create PR: no commits on branch or push failed. Manual decision required.",
+                "PR unavailable after retries. Manual decision required.",
             )
             await repo.update_task(db, task["id"], status="needs_decision")
             await repo.reset_ci_check_state(db, task["id"])
@@ -2098,7 +2110,7 @@ async def _deliver_pair_task(db, task: dict) -> None:
                 hint=(
                     services.PR_DRAFT_WAIT_HINT
                     if detail.startswith(services.PR_DRAFT_PREFIX)
-                    else ""
+                    else parent_return_wait.wait_hint(detail)
                 ),
                 resolver_note=delivery_pr.reason,
             )

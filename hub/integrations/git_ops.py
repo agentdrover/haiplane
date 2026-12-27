@@ -1169,6 +1169,14 @@ class GitOpsIntegration(
     def __init__(self, forge: ForgePlugin | None = None) -> None:
         self.forge: ForgePlugin = forge or GitHubForge()
 
+    def parent_return_client(self, workspace: str | None, repository: str):
+        from hub.integrations.forge.github_parent_return import ParentReturn
+
+        adapter = self._forge_for("github")
+        if not isinstance(adapter, GitHubForge):
+            raise ValueError("parent return requires GitHub")
+        return ParentReturn(adapter, workspace, repository)
+
     def _forge_for(self, forge: str = "") -> ForgePlugin:
         """Адаптер ДЛЯ ЭТОГО ВЫЗОВА (#1146).
 

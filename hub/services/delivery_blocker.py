@@ -61,7 +61,9 @@ async def cached_blocker_delivery(
     двух определённых ответов здесь нельзя: это та самая ошибка, которую
     реестр уже перестал делать дважды (#897, #1198).
     """
-    if enriched.get("reason") == PENDING_REVIEW:
+    from hub.services.parent_preserving_merge import UNPROVED
+
+    if enriched.get("reason") in (PENDING_REVIEW, UNPROVED):
         return enriched
     if enriched.get("delivered"):
         return {**enriched, "delivered": True}
