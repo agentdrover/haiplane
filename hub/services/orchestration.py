@@ -31,7 +31,7 @@ from hub.db import (
     log_activity,
     write_transaction,
 )
-from hub.services import delivery_ci
+from hub.services import delivery_ci, parent_preserving_merge
 from hub.services import spec_archive
 from hub.services.behavior_snapshot import refusal_for_moved_head
 from hub.services.prevention_gate import hold_completion
@@ -4270,6 +4270,9 @@ async def merge_if_approval_stands(
     красный CI, и тогда зелёный CI этого прохода относится не к тому, что ляжет в
     базу. Закрепление сменилось — отказ без вызова форжа (``HEAD_MOVED``).
     """
+    if await parent_preserving_merge.reserved(db, task):
+        ok, detail = await parent_preserving_merge.deliver(db, task, ctx, checked_sha)
+        return (MergeStep.MERGED if ok else MergeStep.REFUSED), detail
     key = (int(task["id"]), int(task["pr_number"]))
     while True:
         if hold := await delivery_rerun.merge_hold(db, task, ctx):  # #1956, каждый круг
@@ -4344,6 +4347,8 @@ async def record_delivery_outcome(
         # The read and the first SQL of ``write`` share one write transaction:
         # a verdict writer on another connection cannot land between them.
         stands = await approval_stands(db, task)
+        if merged and await parent_preserving_merge.reserved(db, task):
+            stands = stands and await parent_preserving_merge.delivered(db, task)
         gap = await merged_delivery.completion_gap(db, task) if stands else ""
         if gap:
             await merged_delivery.note_completion_wait(db, task, gap)
@@ -5025,6 +5030,8 @@ async def _existing_delivery(
     from hub.services import merged_delivery
 
     task_id = int(task["id"])
+    if await parent_preserving_merge.reserved(db, task):
+        return await parent_preserving_merge.deliver_current(db, task)
     if await repository_pr_intake.registered(db, task_id):
         ctx = await project_git_context(db, task_id)
         return await merged_delivery.reconcile(
@@ -5189,6 +5196,12 @@ async def pr_for_delivery(db: aiosqlite.Connection, task: dict[str, Any]) -> Del
     """
     branch = (task.get("branch") or "").strip()
     recorded = int(task["pr_number"]) if task.get("pr_number") else None
+    if await parent_preserving_merge.reserved(db, task):
+        return (
+            DeliveryPR(recorded)
+            if recorded
+            else DeliveryPR(None, "parent_return_missing_pr", unusable=True)
+        )
     if intake := await repository_pr_intake.registered(db, int(task["id"])):
         number = json.loads(intake["snapshot"])["number"]
         if recorded != number:
@@ -5629,7 +5642,7 @@ async def _complete_without_review(
         if delivery_pr.number:
             task = {**task, "pr_number": delivery_pr.number}
         pr_note = delivery_pr.reason
-        if not task.get("pr_number"):
+        if not task.get("pr_number") and not delivery_pr.unusable:
             # #967: the lookup finding nothing is no longer the end of the
             # question. When git positively confirms commits on the branch,
             # completing without a PR knowingly strands them — the state
@@ -5750,6 +5763,10 @@ async def _write_completed(
         if await hold_completion(db, task_id, via="report_done_write", actor="hub"):
             return None
         row = await repo.get_task(db, task_id)
+        if await parent_preserving_merge.reserved(db, task) and (
+            row is None or not await parent_preserving_merge.delivered(db, dict(row))
+        ):
+            return False
         if row is not None and dict(row)["status"] == "needs_decision":
             return None  # другой вход удержал задачу: завершение поверх удержания запрещено
         if _running_deferred.get():

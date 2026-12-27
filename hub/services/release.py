@@ -37,7 +37,7 @@ from hub import repository as repo
 from hub.db import log_activity
 from hub.integrations.protocols import CIProbeOutcome, MergeabilityOutcome
 from hub.integrations.registry import plugins
-from hub.services import release_deploy_watch
+from hub.services import parent_preserving_merge, release_deploy_watch
 from hub.services.project_policy import (
     base_branch_of,
     forge_of,
@@ -113,6 +113,8 @@ async def open_release_for_task(db: aiosqlite.Connection, task_id: int) -> int |
     if project is None or not release_auto_enabled(gate_policy_of(project)):
         return None
 
+    if await parent_preserving_merge.pending(db, dict(project)):
+        return None
     ctx = await _git_context(db, task_id)
     base = release_base_of(project)
     head = ctx.get("base_branch") or base_branch_of(project)
@@ -275,6 +277,8 @@ async def merge_ready_release(
     project = dict(project_row)
     if not release_auto_enabled(gate_policy_of(project_row)):
         return False, ""
+    if await parent_preserving_merge.pending(db, project):
+        return False, "parent_return_unconfirmed: требуется сверка слияния"
     # The project row names the local clone in workspace_path and the
     # repository in repo — the same keys project_git_context reads.
     # #1146: площадка — величина той же природы, что клон и репозиторий, и
@@ -370,6 +374,8 @@ async def _merge_release_pr(
         # #1591: с объявленными копиями merge УСЛОВНЫЙ — именно на проверенную
         # голову. Без них вызов прежний, байт в байт.
         pin = {"expected_head_sha": pinned} if pinned else {}
+        if await parent_preserving_merge.pending(db, dict(project_row)):
+            return False, "parent_return_unconfirmed"
         merged = await plugins.git_ops.merge_pr(
             pr_number,
             0,
@@ -693,6 +699,8 @@ async def _merge_pending_return(
             return ""
         if waits:
             return f"возврат {base} в {head} (PR #{return_pr}) не влит: {waits}"
+        if await parent_preserving_merge.pending(db, dict(project_row)):
+            return "parent_return_unconfirmed"
         merged, detail = await plugins.git_ops.merge_return_pr(
             return_pr,
             f"chore: return {base} into {head} after the release",

@@ -26,6 +26,7 @@ from hub.services import (
     delivery_wait,
     gate_observations,
     orchestrator_queue,
+    parent_preserving_merge,
     rework_launch,
     role_orders,
 )
@@ -646,7 +647,12 @@ async def _deliver_approved_review(db, task: dict) -> None:
     task = await _with_live_approval(db, task)
     pr_num = task.get("pr_number")
     merged = False
-    if pr_num:
+    if await parent_preserving_merge.reserved(db, task):
+        merged, detail = await parent_preserving_merge.deliver_current(db, task)
+        if not merged:
+            await _note_pair_delivery_wait(db, task, pr_num, detail)
+            return
+    elif pr_num:
         mctx = await services.project_git_context(db, task["id"])
         ci = await delivery_ci.check_task(db, task["id"], pr_num, mctx)
         if await services.headless_rerun(db, task, mctx, pr_num):  # #1956
@@ -742,7 +748,11 @@ async def _deliver_approved_review(db, task: dict) -> None:
         if written:
             await services.maybe_destroy_vast(db, task)
         return
-    if not merged and not pr_num:
+    await _finish_approved_review(db, task, merged)
+
+
+async def _finish_approved_review(db, task: dict, merged: bool) -> None:
+    if not merged and not task.get("pr_number"):
         stands, _ = await services.record_delivery_outcome(db, task, _nothing_to_write)
         if not stands:
             return
