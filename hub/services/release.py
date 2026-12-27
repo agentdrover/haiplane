@@ -113,8 +113,15 @@ async def open_release_for_task(db: aiosqlite.Connection, task_id: int) -> int |
     if project is None or not release_auto_enabled(gate_policy_of(project)):
         return None
 
-    if await parent_preserving_merge.pending(db, dict(project)):
-        return None
+    with parent_preserving_merge.release_window(dict(project)) as allowed:
+        if not allowed or await parent_preserving_merge.pending(db, dict(project)):
+            return None
+        return await _open_for_task(db, task_id, project)
+
+
+async def _open_for_task(
+    db: aiosqlite.Connection, task_id: int, project: Any
+) -> int | None:
     ctx = await _git_context(db, task_id)
     base = release_base_of(project)
     head = ctx.get("base_branch") or base_branch_of(project)
@@ -277,8 +284,14 @@ async def merge_ready_release(
     project = dict(project_row)
     if not release_auto_enabled(gate_policy_of(project_row)):
         return False, ""
-    if await parent_preserving_merge.pending(db, project):
-        return False, "parent_return_unconfirmed: требуется сверка слияния"
+    with parent_preserving_merge.release_window(project) as allowed:
+        if not allowed or await parent_preserving_merge.pending(db, project):
+            return False, "parent_return_unconfirmed: требуется сверка слияния"
+        return await _merge_ready(db, project_row)
+
+
+async def _merge_ready(db: aiosqlite.Connection, project_row: Any) -> tuple[bool, str]:
+    project = dict(project_row)
     # The project row names the local clone in workspace_path and the
     # repository in repo — the same keys project_git_context reads.
     # #1146: площадка — величина той же природы, что клон и репозиторий, и

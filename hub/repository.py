@@ -733,8 +733,11 @@ async def record_pipeline_merge(
     project_id: int | None = None,
     task_id: int | None = None,
     merged_at: str | None = None,
+    commit: bool = True,
 ) -> None:
     """Remember a merge the hub performed itself, by the commit it produced.
+
+    Pass commit=False when the caller atomically confirms a delivery proof.
 
     ``merge_sha`` is the evidence. The pull-request number is kept for
     context only: it lives in the commit subject, which the person pushing
@@ -768,7 +771,8 @@ async def record_pipeline_merge(
             "AND COALESCE(merge_sha, '') = '')",
             (project_id, int(pr_number), task_id, project_id, int(pr_number), task_id),
         )
-    await db.commit()
+    if commit:
+        await db.commit()
 
 
 async def mark_merges_released(
@@ -4083,14 +4087,21 @@ async def remove_task_dependency(
 # Legacy gate rows remain task-scoped. An observed external merge only
 # confirms the task while the exact attestation still identifies its submission.
 _CURRENT_PIPELINE_MERGES = """
-WITH current_pipeline_merges AS (
-    SELECT m.* FROM pipeline_merges m JOIN tasks t ON t.id = m.task_id
-    WHERE (m.reconciliation = '' OR (
+WITH pinned_merges AS (
+    SELECT m.*, a.task_id AS return_id, CASE
+        WHEN a.task_id IS NULL THEN m.reconciliation
+        WHEN a.state='verified' AND a.merge_sha=m.merge_sha AND a.project_id=m.project_id
+             AND a.pr_number=m.pr_number AND m.reconciliation=''
+        THEN json_object('pin',json(a.permit)) END AS evidence
+    FROM pipeline_merges m LEFT JOIN parent_return_attempts a ON a.task_id=m.task_id
+), current_pipeline_merges AS (
+    SELECT m.* FROM pinned_merges m JOIN tasks t ON t.id = m.task_id
+    WHERE (m.evidence = '' OR (
             m.pr_number = t.pr_number
-            AND json_extract(m.reconciliation, '$.pin.branch') = t.branch
-            AND json_extract(m.reconciliation, '$.pin.head') = t.submission_sha
-            AND json_extract(m.reconciliation, '$.pin.generation') = t.submission_generation
-            AND json_extract(m.reconciliation, '$.pin.verdict_revision') = t.review_verdict_revision
+            AND json_extract(m.evidence, '$.pin.branch') = t.branch
+            AND json_extract(m.evidence, '$.pin.head') = t.submission_sha
+            AND json_extract(m.evidence, '$.pin.generation') = t.submission_generation
+            AND json_extract(m.evidence, '$.pin.verdict_revision') = t.review_verdict_revision
             AND t.review_verdict = 'approved'
             AND t.review_verdict_generation = t.submission_generation
             AND t.review_verdict_closed_generation IS NOT t.submission_generation
@@ -4110,10 +4121,14 @@ WITH current_pipeline_merges AS (
                      SELECT project_id FROM ancestors WHERE project_id IS NOT NULL LIMIT 1),
                     (SELECT id FROM projects WHERE slug = 'default')
                   )
+                  AND (m.return_id IS NULL OR (p.slug='default'
+                    AND t.status IN ('running','review','completed')
+                    AND COALESCE(NULLIF(trim(json_extract(CASE WHEN json_valid(p.default_branch_policy)
+                        THEN p.default_branch_policy END,'$.release_base')),''),?) = json_extract(m.evidence,'$.pin.release')))
                   AND p.status = 'active'
                   AND p.forge = 'github'
-                  AND p.repo = json_extract(m.reconciliation, '$.pin.repository')
-                  AND p.default_branch = json_extract(m.reconciliation, '$.pin.base')
+                  AND p.repo = json_extract(m.evidence, '$.pin.repository')
+                  AND p.default_branch = json_extract(m.evidence, '$.pin.base')
             )
         ))
 )
@@ -4124,7 +4139,9 @@ async def _fetchall_with_current_merges(
     db: aiosqlite.Connection, query: LiteralString, params: tuple[Any, ...]
 ) -> list[aiosqlite.Row]:
     # Compose fixed SQL literals; values stay in bound parameters.
-    return await fetchall(db, _CURRENT_PIPELINE_MERGES + query, params)  # nosec B608
+    return await fetchall(
+        db, _CURRENT_PIPELINE_MERGES + query, (config.RELEASE_BRANCH, *params)
+    )  # nosec B608
 
 
 async def list_task_dependencies(

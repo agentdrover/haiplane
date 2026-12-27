@@ -893,7 +893,7 @@ async def _ensure_pr_for_ci(db, task: dict, ctx: dict, workspace) -> bool:
     be created and either a retry is counted or the task escalated.
     """
     branch = task.get("branch")
-    if branch:
+    if branch and not await parent_preserving_merge.reserved(db, task):
         await plugins.git_ops.push_branch(branch, repo=workspace, force=True)
         pr_num = await plugins.git_ops.create_pr(
             task["id"],
@@ -928,7 +928,7 @@ async def _ensure_pr_for_ci(db, task: dict, ctx: dict, workspace) -> bool:
                 task["id"],
                 "hub",
                 "alert",
-                "Cannot create PR: no commits on branch or push failed. Manual decision required.",
+                "PR unavailable after retries. Manual decision required.",
             )
             await repo.update_task(db, task["id"], status="needs_decision")
             await repo.reset_ci_check_state(db, task["id"])

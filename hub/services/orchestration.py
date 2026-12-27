@@ -5138,6 +5138,8 @@ async def ensure_delivery_pr(
     """
     if not branch or not diff_paths:
         return None, ""
+    if await parent_preserving_merge.reserved(db, task):
+        return None, "parent_return_missing_pr"
     task_id = int(task["id"])
     if await repository_pr_intake.registered(db, task_id):
         return None, "registered external PR requires reconciliation"
@@ -5845,6 +5847,21 @@ async def _squash_and_record(
     return squashed
 
 
+def _done_workspace(task: dict[str, Any], workspace: str | None) -> str | None:
+    # Worktree mode (#459): a PAIR task's branch is checked out in its own
+    # worktree while the main clone stays on base; targeting the main clone
+    # would silently fail checkout and let squash_branch reset the base
+    # branch. Only redirect for pair tasks (no job_id) whose worktree
+    # actually exists — headless dispatch tasks (job_id set) build their
+    # branch in the main clone and never create a worktree, so redirecting
+    # them at a nonexistent path would crash the poller's done-pipeline.
+    if worktree_per_task_enabled() and not task.get("job_id"):
+        wt = plugins.git_ops.worktree_path(task["id"], workspace)
+        if wt and os.path.isdir(wt):
+            return wt
+    return workspace
+
+
 async def _route_after_done(
     db: aiosqlite.Connection,
     task: dict[str, Any],
@@ -5860,21 +5877,14 @@ async def _route_after_done(
     провалиться наружу — тогда решает следующая ветка, — и потому отдаёт
     ``None``. Это не «ничего не произошло»: это «исход здесь не решён».
     """
+    # The protected ref already carries the exact tree and both parents.
+    # Route to the universal gate without checkout, squash, push or PR creation.
+    if await parent_preserving_merge.reserved(db, task):
+        return None
     task_id = task["id"]
     ctx = await project_git_context(db, task_id)
     workspace = ctx.get("repo")
-    # Worktree mode (#459): a PAIR task's branch is checked out in its own
-    # worktree while the main clone stays on base; targeting the main clone
-    # would silently fail checkout and let squash_branch reset the base
-    # branch. Only redirect for pair tasks (no job_id) whose worktree
-    # actually exists — headless dispatch tasks (job_id set) build their
-    # branch in the main clone and never create a worktree, so redirecting
-    # them at a nonexistent path would crash the poller's done-pipeline.
-    git_repo = workspace
-    if worktree_per_task_enabled() and not task.get("job_id"):
-        wt = plugins.git_ops.worktree_path(task_id, workspace)
-        if wt and os.path.isdir(wt):
-            git_repo = wt
+    git_repo = _done_workspace(task, workspace)
     # #361 I1: the result of this checkout was never inspected, yet a failed one
     # lets squash_branch reset the wrong branch. Every step below rewrites history
     # or pushes, so it must stop the tail (docs/workspace-safety-policy.md

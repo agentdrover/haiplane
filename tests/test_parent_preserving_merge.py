@@ -85,7 +85,9 @@ async def test_integration_graph(db, monkeypatch, result):
         assert ok == (result in {"direct", "integration"})
     assert len(model.writes) == 1
     assert await gate.pending(db, {"slug": "default"}) == (not ok)
-    assert not await gate.pending(db, {"slug": "another"})
+    # A blank repository resolves to the installation default at the forge.
+    assert await gate.pending(db, {"slug": "another", "repo": ""}) == (not ok)
+    assert not await gate.pending(db, {"slug": "another", "repo": "other/project"})
     assert await repo.pipeline_merge_recorded(db, 3662, 12) == ok
     row = await gate._attempt(db, 3662)
     assert row["merge_sha"] == (R if result == "direct" else INTEGRATION)

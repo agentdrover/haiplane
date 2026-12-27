@@ -30,7 +30,7 @@ class ParentReturn:
             f"repos/{self.repository}/{suffix}", repo=self.workspace
         )
         if not isinstance(data, dict):
-            raise InvalidGraph("forge_unavailable")
+            raise evidence.MergeEvidenceUnavailable("forge_unavailable")
         return data
 
     async def _branch(self, ref: str) -> str:

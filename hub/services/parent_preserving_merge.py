@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import aiosqlite
 
 from hub import repository as repo
 from hub.db import fetchall, write_transaction
 from hub.integrations.forge.github_parent_return import InvalidGraph, ParentReturn
-from hub.integrations.forge.github_merged_delivery import UnprovedMerge
+from hub.integrations.forge.github_merged_delivery import (
+    MergeEvidenceUnavailable,
+    UnprovedMerge,
+)
 from hub.integrations.protocols import CIProbeOutcome
 from hub.integrations.registry import plugins
 from hub.services import ci_trust, delivery_ci, delivery_rerun, project_policy
@@ -43,17 +48,38 @@ async def reserved(db: aiosqlite.Connection, task: dict) -> bool:
     )
 
 
-async def pending(db: aiosqlite.Connection, project: dict) -> bool:
-    if (
-        project.get("slug") != "default"
-        and (project.get("repo") or "").strip().lower() != "agentdrover/haiplane"
-    ):
-        return False
-    return bool(
-        await fetchall(
-            db, "SELECT 1 FROM parent_return_attempts WHERE state != 'verified'"
-        )
+_RELEASES: set[object] = set()
+
+
+def _same_repository(project: dict) -> bool:
+    name = (project.get("repo") or "").strip().lower().rstrip("/").removesuffix(".git")
+    return (
+        project.get("slug") == "default" or not name or name == "agentdrover/haiplane"
     )
+
+
+@contextmanager
+def release_window(project: dict) -> Iterator[bool]:
+    """Serialize with the return inside the operator-fenced single writer."""
+    if not _same_repository(project):
+        yield True
+        return
+    if TARGET in _ACTIVE:
+        yield False
+        return
+    marker = object()
+    _RELEASES.add(marker)
+    try:
+        yield True
+    finally:
+        _RELEASES.discard(marker)
+
+
+async def pending(db: aiosqlite.Connection, project: dict) -> bool:
+    if not _same_repository(project):
+        return False
+    row = await _attempt(db, TARGET)
+    return bool(row) and (row["state"] != "verified" or await unproved(db, TARGET))
 
 
 async def _attempt(db: aiosqlite.Connection, task_id: int) -> dict:
@@ -181,6 +207,26 @@ def _require_green(outcome: CIProbeOutcome) -> None:
     require(outcome == CIProbeOutcome.passed, "ci_not_green")
 
 
+async def _standing(db: aiosqlite.Connection, g: Grant) -> ci_trust.Standing:
+    standing = await ci_trust.refresh(db, g.task_id, g.head)
+    if standing is None:
+        raise Refusal("ci_unverified")
+    if standing.forge_down or standing.reason in {
+        ci_trust.FORGE_UNAVAILABLE,
+        ci_trust.CURRENT_ATTEMPT_INCOMPLETE,
+        ci_trust.CURRENT_ATTEMPT_UNKNOWN,
+        ci_trust.PENDING,
+    }:
+        raise Refusal("ci_wait")
+    require(
+        standing.verified
+        and standing.version is not None
+        and bool(standing.attempt_key),
+        "ci_unverified",
+    )
+    return standing
+
+
 async def _probe(
     db: aiosqlite.Connection, task: dict, ctx: dict, g: Grant, client: ParentReturn
 ) -> ci_trust.Standing:
@@ -188,16 +234,7 @@ async def _probe(
 
     require(not await stacking_gate_step(db, task), "stacked")
     await client.inspect(head=g.head, develop=g.develop, main=g.main, tree=g.tree)
-    standing = await ci_trust.refresh(db, g.task_id, g.head)
-    if standing is None:
-        raise Refusal("ci_unverified")
-    require(
-        standing.verified
-        and not standing.forge_down
-        and standing.version is not None
-        and bool(standing.attempt_key),
-        "ci_unverified",
-    )
+    standing = await _standing(db, g)
     check = await delivery_ci.check_task(db, g.task_id, g.pr, ctx)
     _require_green(check.outcome)
     require(not await delivery_rerun.merge_hold(db, task, ctx), "rerun_hold")
@@ -254,15 +291,30 @@ async def _reserve(
 async def _arm(
     db: aiosqlite.Connection, ctx: dict, g: Grant, standing: ci_trust.Standing
 ) -> None:
+    # Refresh the exact attempt after the aggregate checks. The refresh
+    # reserves its own version, but cannot adopt another run for this permit.
+    previous = standing
+    require(
+        await repo.ci_state_version(db, g.task_id, g.head) == previous.version,
+        "ci_changed",
+    )
+    standing = await _standing(db, g)
+    require(standing.attempt_key == previous.attempt_key, "ci_wait")
     # Only one writer can cross this boundary. A crash after commit means
     # "possibly sent", including a crash before the transport starts.
     require(not db.in_transaction, "transaction_busy")
     async with write_transaction(db):
         cursor = await db.execute(
-            """UPDATE parent_return_attempts SET reason=''
+            """UPDATE parent_return_attempts SET reason='',ci_version=?
                WHERE task_id=? AND state='pending' AND reason='preflight'
                AND merge_sha='' AND permit=? AND ci_attempt=? AND ci_version=?""",
-            (g.task_id, g.model_dump_json(), standing.attempt_key, standing.version),
+            (
+                standing.version,
+                g.task_id,
+                g.model_dump_json(),
+                previous.attempt_key,
+                previous.version,
+            ),
         )
         require(cursor.rowcount == 1, "reservation_changed")
         await _local_checks(db, ctx, g, standing)
@@ -325,6 +377,7 @@ async def _confirm(
                 merge_sha=sha,
                 project_id=g.project_id,
                 task_id=g.task_id,
+                commit=False,
             )
             await db.execute(
                 "UPDATE parent_return_attempts SET state='verified',merge_sha=?,reason='' WHERE grant_id=?",
@@ -380,6 +433,7 @@ async def _deliver(
         require(await _recorded(db, proof, attempt["merge_sha"]), "ledger_missing")
         return str(attempt["merge_sha"])
 
+    require(not _RELEASES, "release_active")
     g = read_grant()
     require(checked == g.head, "unchecked_head")
     _pin(task, g)
@@ -441,9 +495,16 @@ async def deliver(
     try:
         return True, await _deliver(db, task, ctx, checked)
     except (Refusal, InvalidGraph) as exc:
-        if str(exc) in {"ci_wait", "mergeability_unknown", "rerun_hold"}:
+        if str(exc) in {
+            "ci_wait",
+            "mergeability_unknown",
+            "rerun_hold",
+            "release_active",
+        }:
             return False, f"ci_pending: parent_return_{exc}"
         return False, f"merge_gate_error: parent_return_{exc}"
+    except MergeEvidenceUnavailable:
+        return False, "merge_gate_error: parent_return_forge_unavailable"
     except Exception:
         return False, "merge_gate_error: parent_return_unverified"
     finally:
