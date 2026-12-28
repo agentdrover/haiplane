@@ -6245,6 +6245,10 @@ async def transition_after_agent_done(
     from hub.services.merged_pr_intake import require_registered_done_approval
 
     owns_transition = not db.in_transaction
+    from hub.services.task_subscription_review import guard_done
+
+    if has_done:
+        await guard_done(db, task)
     registered_done = has_done and await require_registered_done_approval(db, task)
     if not db.in_transaction:
         # #1687: GitHub is asked about the commit that will be pinned BEFORE
@@ -6490,6 +6494,11 @@ async def dispatch_review(
     task: dict[str, Any],
 ) -> None:
     """Dispatch a code-review job for a completed task."""
+    from hub.services.task_subscription_review import protected
+
+    if await protected(db, task["id"]):
+        log.warning("task_subscription_headless_refused task=%s", task["id"])
+        return
     if _state_task_refused(task, "dispatch_review"):
         return
     task_id = task["id"]

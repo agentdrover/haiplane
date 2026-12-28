@@ -58,6 +58,7 @@
 #   DRAIN_RENEW_LOCK_WAIT   lock wait of one renewal (20)
 #   DRAIN_PROGRESS_SECONDS  progress line period (30)
 #   DRAIN_POLL_SECONDS      pause between job counts (2)
+#   DRAIN_REQUIRE_IDLE      return nonzero if the queue cannot be drained (0)
 #
 # Runs as the hub's unix user (see remote-deploy.sh): the spool is
 # <hub user>:haiplane-review 2770 and the lock/marker are 0660 in that group.
@@ -75,6 +76,7 @@ TTL="${DRAIN_TTL_SECONDS:-2700}"
 RENEW_EVERY="${DRAIN_RENEW_SECONDS:-$((TTL / 3))}"
 PROGRESS_EVERY="${DRAIN_PROGRESS_SECONDS:-30}"
 POLL="${DRAIN_POLL_SECONDS:-2}"
+REQUIRE_IDLE="${DRAIN_REQUIRE_IDLE:-0}"
 OWNER="${DRAIN_OWNER:-deploy-$$-$(date +%s)}"
 DEADLINE="${DRAIN_DEADLINE:-$(($(date +%s) + BUDGET))}"
 MAX_HOLD="${DRAIN_MAX_HOLD_SECONDS:-$((BUDGET + 3600))}"
@@ -194,7 +196,13 @@ remove_own_marker() {
 }
 
 active_jobs() {
-  local d name
+  local d name expires
+  if [ "$REQUIRE_IDLE" = 1 ]; then
+    [ "$(marker_field owner || true)" = "$OWNER" ] || return 4
+    expires="$(marker_field expires || true)"
+    case "$expires" in '' | *[!0-9]*) return 4 ;; esac
+    [ "$expires" -gt "$(now)" ] || return 4
+  fi
   for d in "$SPOOL"/job-*; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     name="${d##*/}"
@@ -207,6 +215,8 @@ active_jobs() {
 }
 
 emit() { echo "$*"; }
+
+drain_unavailable() { [ "$REQUIRE_IDLE" != 1 ]; }
 
 # Marker first: from here on the hub refuses new local orders. A foreign fresh
 # marker is waited out inside the budget (it is not ours to touch).
@@ -245,10 +255,12 @@ wait_for_jobs() {
     rc=$?
     if [ "$rc" -eq 75 ]; then
       emit "drain degraded (замок $LOCK занят дольше срока ${BUDGET} с, задания не пересчитаны)"
-      return 0
+      drain_unavailable
+      return $?
     elif [ "$rc" -ne 0 ]; then
       emit "drain degraded (задания в $SPOOL не пересчитаны, rc=$rc)"
-      return 0
+      drain_unavailable
+      return $?
     fi
     if [ -z "$jobs" ]; then
       emit "drain ok ($label: незавершённых заданий нет, осталось срока $(remaining) с)"
@@ -256,7 +268,8 @@ wait_for_jobs() {
     fi
     if [ "$(remaining)" -le 0 ]; then
       emit "drain timeout ($(echo "$jobs" | tr '\n' ' ' | sed 's/ $//'))"
-      return 0
+      drain_unavailable
+      return $?
     fi
     if [ $(($(now) - last_progress)) -ge "$PROGRESS_EVERY" ]; then
       emit "drain: ждём $(echo "$jobs" | wc -l | tr -d ' ') зад.: $(echo "$jobs" | tr '\n' ' ')осталось срока $(remaining) с"
@@ -284,7 +297,8 @@ cmd_acquire() {
   problem="$(spool_problem)"
   if [ -n "$problem" ]; then
     emit "drain degraded ($problem)"
-    return 0
+    drain_unavailable
+    return $?
   fi
   KEEP_MARKER=0
   MARKER_SET=0
@@ -298,10 +312,11 @@ cmd_acquire() {
   MARKER_SET=1
   take_marker || {
     MARKER_SET=0
-    return 0
+    drain_unavailable
+    return $?
   }
   emit "drain: маркер $MARKER поставлен (владелец $OWNER, срок $BUDGET с)"
-  wait_for_jobs acquire
+  wait_for_jobs acquire || return $?
   KEEP_MARKER=1
 }
 
@@ -325,16 +340,19 @@ cmd_recheck() {
   problem="$(spool_problem)"
   if [ -n "$problem" ]; then
     emit "drain degraded ($problem)"
-    return 0
+    drain_unavailable
+    return $?
   fi
   locked "$(lock_wait)" renew_marker
   rc=$?
   if [ "$rc" -eq 4 ]; then
     emit "drain degraded (повторная проверка: маркер не наш, повторная проверка заданий не гарантирует очередь)"
-    return 0
+    drain_unavailable
+    return $?
   elif [ "$rc" -ne 0 ]; then
     emit "drain degraded (повторная проверка: маркер не продлён, rc=$rc)"
-    return 0
+    drain_unavailable
+    return $?
   fi
   wait_for_jobs "перед restart"
 }

@@ -36,6 +36,7 @@ from hub.services import ci_integrity, report_binding, review_pin, watch_notices
 from hub.services.review_oversized import attach_ac_tests_unread, unread_for_task
 from hub.services.result_kind import automation_not_applicable
 from hub.services.review_dispatch import LITE
+from hub.services.task_subscription_intake import finish_report
 from hub.services.steward_corridor import outcome_label, report_outcome
 
 log = logging.getLogger("hub")
@@ -243,7 +244,11 @@ async def _dispatch_of_report(
     поколения, привязки нет. Сбой чтения заказа НЕ выдаётся за «заказа нет»:
     он поднимается, а не отдаёт отчёт чужому заказу с чужим профилем.
     """
-    from hub.services import epic_plan_review_only, epic_plan_review_only_successor
+    from hub.services import (
+        epic_plan_project_review_reservation,
+        epic_plan_review_only,
+        epic_plan_review_only_successor,
+    )
 
     task_id, generation = task["id"], int(task["submission_generation"] or 0)
     if claimed_id is None:  # личность прочитана до привязки кода (#1946)
@@ -252,6 +257,13 @@ async def _dispatch_of_report(
         db, task_id, generation, principal_id, claimed_id
     )
     bound_id = int(accepted["id"]) if accepted is not None else None
+    from hub.services.task_subscription_intake import require_report
+
+    await require_report(db, task, body, principal_id, bound_id, code_id)
+    if await epic_plan_project_review_reservation.require_report_binding(
+        db, task, body, principal_id, bound_id, code_id
+    ):
+        return accepted, bound_id
     if not await epic_plan_review_only_successor.require_report_binding(
         db, task, body, principal_id, bound_id
     ):
@@ -482,6 +494,7 @@ async def _store_machine_review(
     )
     await report_binding.stamp_report(db, new_review_id, bound_id, code_id)
     await review_pin.stamp(db, new_review_id, body)  # #1985, в той же транзакции
+    await finish_report(db, task_id, new_review_id, bound_id)
     # #1946: восстановление отказанного заказа (#1408) - в ОДНОЙ точке, для
     # заказа, к которому отчёт привязан окончательно (ранней или поздней привязкой).
     await report_binding.reopen_order_of_report(db, new_review_id)
@@ -625,7 +638,9 @@ async def record_machine_review(
     )
     from hub.services import epic_plan_review_only
 
-    if not await epic_plan_review_only.owns_slot(
+    from hub.services.task_subscription_review import protected
+
+    if not await protected(db, task_id) and not await epic_plan_review_only.owns_slot(
         db, task_id, view.submission_generation, task["submission_sha"] or ""
     ):
         await _run_report_automation(db, task_id, task)

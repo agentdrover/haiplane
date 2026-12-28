@@ -3,23 +3,29 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
+from contextvars import ContextVar
 import json
 import logging
 import os
 import re
 import secrets
 import stat
+import time
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from hub import config
 from hub.integrations import local_reviewer as spool_protocol
+from hub.services.epic_plan_cursor_sandbox import SandboxFailure, SandboxReceipt
 
 _JOB_NAME = re.compile(r"job-[0-9a-f]{16}")
 _NONCE = re.compile(r"[0-9a-f]{32}")
 _WORKER_KEY = re.compile(r"[0-9a-f]{64}")
 _STARTED = spool_protocol.SPOOL_SUBSCRIPTION_STARTED
+_SANDBOX_LOCK = ".sandbox-readiness.lock"
 log = logging.getLogger(__name__)
 RESULT_CAP = spool_protocol.SPOOL_RESULT_MAX_BYTES
 _PARTS = {
@@ -29,12 +35,57 @@ _PARTS = {
 }
 
 
+_SEAL: ContextVar[Any] = ContextVar("cursor_spool_seal", default=None)
+
+
+@contextlib.contextmanager
+def bound(seal):
+    token = _SEAL.set(seal)
+    try:
+        yield
+    finally:
+        _SEAL.reset(token)
+
+
+def _permitted(path, data=None):
+    seal = _SEAL.get()
+    return seal is None or seal.allows(path, data)
+
+
 def configured_key() -> str | None:
     key = config.env_get("EPIC_PLAN_CURSOR_WORKER_KEY", "")
     return key if _WORKER_KEY.fullmatch(key) else None
 
 
-def heartbeat(spool: Path, terms: str, now: float) -> bool:
+class SandboxPreflightRefused(RuntimeError):
+    """The sandbox receipt could not authorize publication."""
+
+
+@contextlib.contextmanager
+def _sandbox_lock(spool: Path) -> Iterator[None]:
+    fd = os.open(
+        spool / _SANDBOX_LOCK,
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("sandbox readiness lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def heartbeat(
+    spool: Path,
+    terms: str,
+    now: float,
+    sandbox: SandboxReceipt | None = None,
+    sandbox_failure: SandboxFailure | None = None,
+    *,
+    sandbox_worker_sha256: str | None = None,
+) -> bool:
     payload = {
         "time": now,
         "capabilities": {
@@ -43,14 +94,39 @@ def heartbeat(spool: Path, terms: str, now: float) -> bool:
             "subscription_terms_fingerprint": terms,
             "subscription_remote": True,
         },
+        "sandbox": sandbox.model_dump() if sandbox is not None else None,
+        "sandbox_failure": sandbox_failure,
     }
+    if sandbox_worker_sha256 is not None:
+        payload["sandbox_worker_sha256"] = sandbox_worker_sha256
     try:
-        spool_protocol._write_spool_file(
-            str(spool), spool_protocol.SPOOL_HEARTBEAT, json.dumps(payload).encode()
-        )
+        with _sandbox_lock(spool):
+            spool_protocol._write_spool_file(
+                str(spool), spool_protocol.SPOOL_HEARTBEAT, json.dumps(payload).encode()
+            )
     except OSError:
         return False
     return True
+
+
+def sandbox_receipt(spool: Path, now: float) -> SandboxReceipt | None:
+    raw = _read(spool / spool_protocol.SPOOL_HEARTBEAT, 16384)
+    if raw is None:
+        return None
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or payload.get("sandbox_failure") is not None:
+            return None
+        receipt = SandboxReceipt.model_validate(payload.get("sandbox"))
+    except ValueError:
+        return None
+    return receipt if receipt.fresh(now) else None
+
+
+def sandbox_may_start(spool: Path, receipt: SandboxReceipt | None, now: float) -> bool:
+    if receipt is None or not receipt.fresh(now):
+        return False
+    return receipt == sandbox_receipt(spool, now)
 
 
 def authority_binding(spool: Path, job: str) -> bytes | None:
@@ -77,10 +153,19 @@ def _read(path: Path, limit: int) -> bytes | None:
     return data
 
 
+def _open_input(path: Path, protected: bool):
+    seal = _SEAL.get()
+    if protected and seal is not None:
+        return seal.open_input(path)
+    return os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+
+
 def _input(path: Path, limit: int) -> tuple[bytes | None, str]:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
+        protected = path.name in {definition[0] for definition in _PARTS.values()}
+        if protected and not _permitted(path):
+            return None, "binding_changed"
+        with _open_input(path, protected) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return None, "input_unreadable"
@@ -89,12 +174,41 @@ def _input(path: Path, limit: int) -> tuple[bytes | None, str]:
             data = stream.read(limit + 1)
             if len(data) > limit:
                 return None, "input_too_large"
+            if protected and not _permitted(path, data):
+                return None, "binding_changed"
             return (data, "") if data else (None, "input_unreadable")
     except OSError:
         return None, "input_unreadable"
 
 
-def _publish_once(path: Path, data: bytes) -> bool:
+def _check_publication(path: Path, data: bytes) -> float | None:
+    """The order and the owner can change while the marker is being synced."""
+    if path.name not in (spool_protocol.SPOOL_CLAIMED, _STARTED):
+        return None
+    job = path.parent
+    if not _permitted(job / spool_protocol.SPOOL_JOB) or _present(
+        job / spool_protocol.SPOOL_CANCEL
+    ):
+        raise OSError("spool order changed")
+    if path.name == _STARTED and not _owned(
+        job, spool_protocol.SPOOL_CLAIMED, data.decode("ascii")
+    ):
+        raise OSError("spool holder changed")
+    # A file sync may outlive the remaining grant even when the sandbox
+    # receipt is fresh. Re-read the sealed deadline after syncing the marker.
+    raw = _read(job / spool_protocol.SPOOL_JOB, 4096)
+    try:
+        metadata = json.loads(raw or b"null")
+    except ValueError as exc:
+        raise OSError("invalid job deadline") from exc
+    if not _valid_job_metadata(metadata):
+        raise OSError("invalid job metadata")
+    return metadata["start_before"]
+
+
+def _publish_once(
+    path: Path, data: bytes, before_link: Callable[[], None] | None = None
+) -> bool:
     """Publish only complete bytes. A conflicting writer never replaces the winner."""
     scratch = path.with_name("." + path.name + "-" + secrets.token_hex(8))
     try:
@@ -105,6 +219,12 @@ def _publish_once(path: Path, data: bytes) -> bool:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        # Resolve every potentially blocking read before the last clock checks.
+        deadline = _check_publication(path, data)
+        if before_link is not None:
+            before_link()
+        if deadline is not None and time.time() >= deadline:
+            raise OSError("expired job deadline")
         os.link(scratch, path, follow_symlinks=False)
         parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -208,12 +328,27 @@ def _owned(path: Path, marker: str, nonce: str) -> bool:
     )
 
 
-def claim(spool: Path, job: str, nonce: str, terms: str, now: float) -> bool:
+def claim(
+    spool: Path,
+    job: str,
+    nonce: str,
+    terms: str,
+    now: float,
+    before_link: Callable[[], None] | None = None,
+) -> bool:
     path = _directory(spool, job)
-    if path is None or not _NONCE.fullmatch(nonce) or not _runnable(path, terms, now):
+    if path is None or not _NONCE.fullmatch(nonce):
+        return False
+    if _present(path / spool_protocol.SPOOL_CLAIMED) and not _owned(
+        path, spool_protocol.SPOOL_CLAIMED, nonce
+    ):
+        return False
+    if not _runnable(path, terms, now) or not _permitted(
+        path / spool_protocol.SPOOL_JOB
+    ):
         return False
     return _publish_once(
-        path / spool_protocol.SPOOL_CLAIMED, nonce.encode("ascii")
+        path / spool_protocol.SPOOL_CLAIMED, nonce.encode("ascii"), before_link
     ) or _owned(path, spool_protocol.SPOOL_CLAIMED, nonce)
 
 
@@ -245,22 +380,59 @@ def _required_input_refusal(path: Path) -> str:
             info = (path / name).lstat()
         except OSError:
             return "input_unreadable"
-        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        if (
+            not _permitted(path / name)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_size == 0
+        ):
             return "input_unreadable"
         if info.st_size > limit:
             return "input_too_large"
     return ""
 
 
-def start(spool: Path, job: str, nonce: str, terms: str, now: float) -> bool:
+def start(
+    spool: Path,
+    job: str,
+    nonce: str,
+    terms: str,
+    now: float,
+    before_link: Callable[[], None] | None = None,
+) -> bool:
     """Return a launch permit once. Ambiguous responses never grant another start."""
     path = _directory(spool, job)
     return bool(
         path is not None
         and _may_start(path, nonce, terms, now)
-        and _publish_once(path / _STARTED, nonce.encode("ascii"))
+        and _publish_once(path / _STARTED, nonce.encode("ascii"), before_link)
         and not _present(path / spool_protocol.SPOOL_CANCEL)
     )
+
+
+def start_with_sandbox(
+    spool: Path,
+    job: str,
+    nonce: str,
+    terms: str,
+    receipt: SandboxReceipt,
+    recheck: Callable[[], None] | None = None,
+) -> bool:
+    def require_fresh_receipt() -> None:
+        if recheck is not None:
+            recheck()
+        if not receipt.fresh(time.time()):
+            raise SandboxPreflightRefused
+
+    try:
+        # Heartbeat replaces its file under the same lock. Check the clock
+        # again after persisting the temporary start marker, before its link.
+        with _sandbox_lock(spool):
+            now = time.time()
+            if not sandbox_may_start(spool, receipt, now):
+                raise SandboxPreflightRefused
+            return start(spool, job, nonce, terms, now, require_fresh_receipt)
+    except OSError:
+        return False
 
 
 def may_start(spool: Path, job: str, nonce: str, terms: str, now: float) -> bool:
@@ -300,10 +472,13 @@ def finish(spool: Path, job: str, nonce: str, result: dict[str, Any]) -> bool:
     receipt = path / spool_protocol.SPOOL_RESULT
     recorded = _read(receipt, RESULT_CAP)
     if recorded is not None:
-        return recorded == data
+        return recorded in (data, spool_protocol.finish_receipt(data))
     if (
         _present(path / spool_protocol.SPOOL_CANCEL)
         and result.get("cancelled") is not True
     ):
         return False
-    return _publish_once(receipt, data) or _read(receipt, RESULT_CAP) == data
+    return _publish_once(receipt, data) or _read(receipt, RESULT_CAP) in (
+        data,
+        spool_protocol.finish_receipt(data),
+    )

@@ -6,10 +6,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from unittest.mock import AsyncMock
+from hub.db import fetchall
+from hub.services import epic_plan_cursor as cursor, review_dispatch
 
 from hub import config
 from hub import db as database
 from tests import test_cursor_remote_worker_public_snapshot as public_wire
+from tests.cursor_sandbox_wire_support import stub_sandbox
 
 
 async def run_worker_code(
@@ -100,7 +104,7 @@ async def run_worker_code(
     hub = LocalHub(secret, public_snapshot=wire._snapshot_validator(scan_runner, cfg))
     blob = b"bad archive" if mode == "worker-corrupt" else None
     fetches = public_wire._fake_codeload(monkeypatch, raw=blob)
-    worker = wire.Worker(state, hub, runner, cfg, account)
+    worker = stub_sandbox(wire, wire.Worker(state, hub, runner, cfg, account))
     if mode == "worker-lost-ack":
         with pytest.raises(wire.HubUnavailable):
             await worker.tick()
@@ -114,8 +118,49 @@ async def run_worker_code(
         await worker.tick()
         terminal = "refused"
         count = 0
-    await wire.Worker(state, hub, runner, cfg, account).tick()
+    await stub_sandbox(wire, wire.Worker(state, hub, runner, cfg, account)).tick()
     assert len(fetches) == 1
     assert len(starts) == (0 if mode == "worker-corrupt" else 1)
     assert len(calls) == count
     assert (state / job / "terminal").read_text() == terminal
+
+
+async def assert_worker_publishes_reserved_code(db, case, monkeypatch):
+    args = case.worker.await_args
+    _, dispatch_id, task_id, generation, prompt, code, principal_id, snapshot = (
+        args.args
+    )
+    run = args.kwargs["subscription_run"]
+    runner = AsyncMock(return_value=None)
+    monkeypatch.setattr(cursor.local_reviewer, "_run_via_runner", runner)
+
+    async def prompt_at_slot(ready):
+        return await review_dispatch._prompt_at_slot(
+            "",
+            db,
+            prompt=ready,
+            code=code,
+            task_id=task_id,
+            generation=generation,
+            principal_id=principal_id,
+            dispatch_id=dispatch_id,
+        )
+
+    await cursor.run_review(
+        run,
+        prompt,
+        snapshot=snapshot,
+        prompt_at_slot=prompt_at_slot,
+        db_path="",
+        live_db=db,
+        dispatch_id=dispatch_id,
+    )
+    runner.assert_awaited_once()
+    kept_reserved_code = code in runner.await_args.args[0]
+    assert kept_reserved_code, "worker replaced the reserved report code"
+    [stored] = await fetchall(
+        db,
+        "SELECT id,dispatch_id FROM chat_pair_codes WHERE id=?",
+        (run.permit.code_id,),
+    )
+    assert tuple(stored) == (run.permit.code_id, dispatch_id)

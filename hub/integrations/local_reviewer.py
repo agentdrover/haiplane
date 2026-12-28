@@ -69,6 +69,7 @@ import fcntl
 import json
 import logging
 import grp
+from hashlib import sha256
 import os
 import pwd
 import secrets
@@ -84,7 +85,9 @@ from pathlib import Path
 
 from hub import config
 from hub.integrations import cursor_window_hold, review_snapshot
+from hub.integrations.protocols import LocalRun as LocalRun
 from hub.integrations.protocols import SnapshotArchive
+from hub.integrations.protocols import SubscriptionJob as SubscriptionJob
 from hub.process_kill import kill_process_group
 
 log = logging.getLogger(__name__)
@@ -105,38 +108,6 @@ TIMEOUT_RC = 124
 # указывают в каталог-однодневку: агентские CLI пишут туда кэш и временные
 # файлы, и без этого они пойдут писать в домашний каталог хаба.
 _ENV_PASSTHROUGH: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "LC_CTYPE")
-
-
-@dataclass(frozen=True)
-class LocalRun:
-    """Что вернул прогон. ``timed_out`` — это НЕ ``rc != 0``.
-
-    Разница несущая: упавший ревьюер сказал о себе хоть что-то, снятый по
-    таймауту не сказал ничего, и в ленте это две разные причины. Слить их в
-    одну значило бы отправить человека читать пустой вывод в поисках ошибки,
-    которой там нет.
-
-    ``output`` — оба потока вместе, обрезанные ДО ``OUTPUT_CAP`` (найдено
-    ревью, находка 30a65c79): раздельные stdout и stderr означали бы двух
-    читателей и вдвое больше способов заблокировать ребёнка на полной трубе,
-    а разделять их всё равно некому — обе стороны идут в одну и ту же ленту.
-    ``dropped`` считает выброшенное, потому что «вывод кончился» и «вывод
-    обрезан» — разные факты.
-    """
-
-    rc: int
-    output: str
-    dropped: int
-    timed_out: bool
-    duration_ms: int
-    # Транспорт runner (#1571): хаб никого не убивает, он ПРОСИТ службу снять
-    # прогон. ``None`` — снятия не было или оно прямое (direct: убивает сам
-    # хаб); ``True`` — служба ответила признаком снятия; ``False`` — просьба
-    # отправлена, подтверждения за срок ожидания нет.
-    cancel_confirmed: bool | None = None
-    # Прогон снят по просьбе хаба (#1649: закрытие строки советника), а не по
-    # сроку. Отличие несущее: ``timed_out`` обвиняет прогон, ``cancelled`` — нет.
-    cancelled: bool = False
 
 
 def transport() -> str:
@@ -1201,16 +1172,6 @@ def _take_drain_lock(fd: int) -> None:
             time.sleep(DRAIN_LOCK_POLL_SEC)
 
 
-@dataclass(frozen=True)
-class SubscriptionJob:
-    terms_fingerprint: str
-    start_before: int
-    authority: bytes | None = None
-    dispatch_id: int | None = None
-    sha: str = ""
-    generation: int = 0
-
-
 def _submit_job_unless_draining(
     spool: str,
     prompt: str,
@@ -1420,14 +1381,18 @@ def _submit_job(
                 _write_spool_file(
                     jobdir, SPOOL_SUBSCRIPTION_AUTHORITY, subscription.authority
                 )
-        _write_spool_file(jobdir, SPOOL_JOB, json.dumps(job).encode())
+        raw = json.dumps(job).encode()
+        if subscription and subscription.seal:
+            _write_spool_file(jobdir, SPOOL_JOB, raw, seal=subscription.seal)
+        else:
+            _write_spool_file(jobdir, SPOOL_JOB, raw)
     except OSError:
         shutil.rmtree(jobdir, ignore_errors=True)
         raise
     return jobdir
 
 
-def _write_spool_file(jobdir: str, name: str, data: bytes) -> None:
+def _write_spool_file(jobdir: str, name: str, data: bytes, *, seal=None) -> None:
     tmp = os.path.join(jobdir, name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
     try:
@@ -1435,8 +1400,12 @@ def _write_spool_file(jobdir: str, name: str, data: bytes) -> None:
         view = memoryview(data)
         while view:
             view = view[os.write(fd, view) :]
+        if name == SPOOL_RESULT:
+            os.fsync(fd)
     finally:
         os.close(fd)
+    if seal:
+        seal(jobdir, tmp, data)
     os.replace(tmp, os.path.join(jobdir, name))
 
 
@@ -1542,6 +1511,31 @@ async def _await_result(
         await asyncio.sleep(RUNNER_POLL_SEC)
 
 
+def finish_receipt(data: bytes) -> bytes:
+    return json.dumps({"receipt_sha256": sha256(data).hexdigest()}).encode()
+
+
+def _retire_remote(jobdir: str) -> None:
+    """Keep the holder and a digest for exact finish replay, never the input."""
+    with contextlib.suppress(OSError):
+        fd = os.open(jobdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _cancel_job(jobdir, withdraw=True)
+            receipt = Path(jobdir) / SPOOL_RESULT
+            if (
+                receipt.is_file()
+                and (Path(jobdir) / SPOOL_SUBSCRIPTION_STARTED).is_file()
+            ):
+                with receipt.open("rb") as stream:
+                    data = stream.read(SPOOL_RESULT_MAX_BYTES + 1)
+                if len(data) <= SPOOL_RESULT_MAX_BYTES:
+                    _write_spool_file(jobdir, SPOOL_RESULT, finish_receipt(data))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 async def _await_remote_review(
     jobdir: str, limit: int, started: float, start_before: int
 ) -> LocalRun | None:
@@ -1621,7 +1615,10 @@ async def _run_via_runner(
         with contextlib.suppress(DrainActive, OSError, asyncio.CancelledError):
             published = await publishing
         if published:
-            _cancel_job(published, withdraw=True)
+            if subscription is not None and subscription.authority is not None:
+                await asyncio.to_thread(_retire_remote, published)
+            else:
+                _cancel_job(published, withdraw=True)
         raise
     except DrainActive as exc:
         _REFUSAL.set(exc.reason)
@@ -1650,12 +1647,16 @@ async def _run_via_runner(
         return run
     except asyncio.CancelledError:
         # Хаб останавливают: снять прогон через службу и не оставить промт.
-        _cancel_job(jobdir, withdraw=True)
-        jobdir = ""
+        if subscription is None or subscription.authority is None:
+            _cancel_job(jobdir, withdraw=True)
+            jobdir = ""
         raise
     finally:
         if jobdir:
-            shutil.rmtree(jobdir, ignore_errors=True)
+            if subscription is not None and subscription.authority is not None:
+                await asyncio.to_thread(_retire_remote, jobdir)
+            else:
+                shutil.rmtree(jobdir, ignore_errors=True)
 
 
 def _old_runner_hint(reason: str) -> str:

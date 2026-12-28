@@ -361,8 +361,8 @@ async def test_negotiated_bad_digest_never_writes_start(tmp_path, monkeypatch):
     await subject.tick()
     assert (tmp_path / JOB / "terminal").read_text() == "refused"
     hub.public_snapshot = None
-    with pytest.raises(RuntimeError, match="Hub republished a review job identifier"):
-        await subject.tick()
+    await subject.tick()
+    assert (tmp_path / JOB / "terminal").read_text() == "refused"
     assert "start" not in hub._opener.actions
     assert not (tmp_path / JOB / "start-requested").exists()
     assert not runner.calls

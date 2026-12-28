@@ -1,0 +1,226 @@
+"""Trust the publisher's database entry, never an identity supplied by the spool."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fcntl
+import os
+import json
+import logging
+import sqlite3
+import stat
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+
+from hub import db as storage
+from hub.integrations import local_reviewer as local
+from hub.services import epic_plan_cursor_remote as remote
+
+log = logging.getLogger(__name__)
+
+
+def _identity(path):
+    return _regular_identity(path.lstat())
+
+
+def _regular_identity(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("invalid spool file")
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size]
+
+
+def _stamp(path, data):
+    return [_identity(path), sha256(data).hexdigest()]
+
+
+@dataclass(frozen=True)
+class Seal:
+    folder: Path
+    authority: bytes
+    files: dict
+
+    def matches(self):
+        try:
+            return (
+                remote.authority_binding(self.folder.parent, self.folder.name)
+                == self.authority
+                and self.files["folder"] == _folder_id(self.folder)
+                and self.files["authority"]
+                == _identity(self.folder / local.SPOOL_SUBSCRIPTION_AUTHORITY)
+            )
+        except (OSError, KeyError, TypeError):
+            return False
+
+    def intact(self):
+        try:
+            return self.matches() and all(
+                self.files[name][0] == _identity(self.folder / name)
+                for name in (local.SPOOL_JOB, local.SPOOL_PROMPT, local.SPOOL_SNAPSHOT)
+            )
+        except (OSError, KeyError, IndexError, TypeError):
+            return False
+
+    @contextlib.contextmanager
+    def open_input(self, path):
+        """Pin the trusted directory and compare the opened inode before reading."""
+        directory = os.open(self.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_SH)
+            parent = os.fstat(directory)
+            if [parent.st_dev, parent.st_ino] != self.files[
+                "folder"
+            ] or not self.allows(path):
+                raise OSError("spool folder changed")
+            expected = self.files[path.name][0]
+            info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if _regular_identity(info) != expected:
+                raise OSError("spool input changed")
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream:
+                if (
+                    _regular_identity(os.fstat(stream.fileno())) != expected
+                    or not self.intact()
+                ):
+                    raise OSError("spool descriptor changed")
+                yield stream
+        finally:
+            os.close(directory)
+
+    def allows(self, path, data=None):
+        try:
+            if path.parent != self.folder or not self.intact():
+                return False
+            identity, digest = self.files[path.name]
+            return _identity(path) == identity and (
+                data is None or sha256(data).hexdigest() == digest
+            )
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
+
+
+def _folder_id(folder):
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError("not a spool directory")
+    return [info.st_dev, info.st_ino]
+
+
+async def _insert(db, values):
+    if db is None or db.in_transaction:
+        raise OSError("no independent publisher transaction")
+    async with storage.write_transaction(db):
+        await db.execute(
+            """INSERT INTO cursor_spool_jobs
+        (job,dispatch_id,generation,route,authority_hash,files) VALUES(?,?,?,?,?,?)""",
+            values,
+        )
+
+
+async def _persist(db_path, live_db, values):
+    if not db_path:
+        return await _insert(live_db, values)
+    target = await storage.connect(db_path)
+    try:
+        await _insert(target, values)
+    finally:
+        await target.close()
+
+
+def publisher(
+    db_path, live_db, dispatch_id, generation, route, authority, prompt, snapshot
+):
+    """Return the final fence run by the publisher thread before atomic rename."""
+    loop = asyncio.get_running_loop()
+
+    def seal(jobdir, tmp, metadata):
+        folder = Path(jobdir)
+        files = {
+            "folder": _folder_id(folder),
+            "authority": _identity(folder / local.SPOOL_SUBSCRIPTION_AUTHORITY),
+            local.SPOOL_JOB: _stamp(Path(tmp), metadata),
+            local.SPOOL_PROMPT: _stamp(folder / local.SPOOL_PROMPT, prompt.encode()),
+            local.SPOOL_SNAPSHOT: _stamp(folder / local.SPOOL_SNAPSHOT, snapshot),
+        }
+        proof = Seal(folder, authority, files)
+        if not proof.matches():
+            raise OSError("invalid publisher identity")
+        values = (
+            folder.name,
+            dispatch_id,
+            generation,
+            route,
+            sha256(authority).hexdigest(),
+            json.dumps(files),
+        )
+        try:
+            asyncio.run_coroutine_threadsafe(
+                _persist(db_path, live_db, values), loop
+            ).result(timeout=15)
+        except (sqlite3.Error, TimeoutError, RuntimeError) as exc:
+            raise OSError("cannot confirm spool registration") from exc
+        if not proof.matches():
+            raise OSError("spool changed during publication")
+
+    return seal
+
+
+async def lookup(db, root, name, eligible):
+    authority = await asyncio.to_thread(remote.authority_binding, root, name)
+    if not authority:
+        return None
+    rows = await storage.fetchall(
+        db,
+        "SELECT * FROM cursor_spool_jobs WHERE job=? AND authority_hash=?",
+        (name, sha256(authority).hexdigest()),
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    if not await eligible(db, authority, row):
+        return None
+    try:
+        seal = Seal(root / name, authority, json.loads(row["files"]))
+    except (ValueError, TypeError):
+        return None
+    return seal if await asyncio.to_thread(seal.intact) else None
+
+
+async def candidates(db, root):
+    # No job metadata is consulted to discover or sort candidates. Give an
+    # unclaimed job a turn before repeating an already offered one.
+    names = await asyncio.to_thread(_visible, root)
+    if not names:
+        return []
+    result = await storage.fetchall(
+        db,
+        """SELECT job FROM cursor_spool_jobs
+           WHERE job IN (SELECT value FROM json_each(?)) ORDER BY offers, job""",
+        (json.dumps(names),),
+    )
+    return [row["job"] for row in result]
+
+
+def _visible(root):
+    try:
+        return [
+            entry.name
+            for entry in root.iterdir()
+            if remote._directory(root, entry.name)
+            and remote._present(entry / local.SPOOL_JOB)
+            and not remote._present(entry / local.SPOOL_CLAIMED)
+        ]
+    except OSError:
+        return []
+
+
+async def offered(db, name):
+    if db.in_transaction:
+        return False
+    async with storage.write_transaction(db):
+        updated = await db.execute(
+            "UPDATE cursor_spool_jobs SET offers=(SELECT MAX(offers)+1 FROM cursor_spool_jobs) WHERE job=?",
+            (name,),
+        )
+        return updated.rowcount == 1

@@ -90,6 +90,49 @@ class SnapshotArchive:
 
 
 @dataclass(frozen=True)
+class LocalRun:
+    """Что вернул прогон. ``timed_out`` — это НЕ ``rc != 0``.
+
+    Разница несущая: упавший ревьюер сказал о себе хоть что-то, снятый по
+    таймауту не сказал ничего, и в ленте это две разные причины. Слить их в
+    одну значило бы отправить человека читать пустой вывод в поисках ошибки,
+    которой там нет.
+
+    ``output`` — оба потока вместе, обрезанные ДО ``OUTPUT_CAP`` (найдено
+    ревью, находка 30a65c79): раздельные stdout и stderr означали бы двух
+    читателей и вдвое больше способов заблокировать ребёнка на полной трубе,
+    а разделять их всё равно некому — обе стороны идут в одну и ту же ленту.
+    ``dropped`` считает выброшенное, потому что «вывод кончился» и «вывод
+    обрезан» — разные факты.
+    """
+
+    rc: int
+    output: str
+    dropped: int
+    timed_out: bool
+    duration_ms: int
+    # Транспорт runner (#1571): хаб никого не убивает, он ПРОСИТ службу снять
+    # прогон. ``None`` — снятия не было или оно прямое (direct: убивает сам
+    # хаб); ``True`` — служба ответила признаком снятия; ``False`` — просьба
+    # отправлена, подтверждения за срок ожидания нет.
+    cancel_confirmed: bool | None = None
+    # Прогон снят по просьбе хаба (#1649: закрытие строки советника), а не по
+    # сроку. Отличие несущее: ``timed_out`` обвиняет прогон, ``cancelled`` — нет.
+    cancelled: bool = False
+
+
+@dataclass(frozen=True)
+class SubscriptionJob:
+    terms_fingerprint: str
+    start_before: int
+    authority: bytes | None = None
+    dispatch_id: int | None = None
+    sha: str = ""
+    generation: int = 0
+    seal: Callable[[str, str, bytes], None] | None = None
+
+
+@dataclass(frozen=True)
 class CIProbeResult:
     """A CI probe outcome plus a stable, machine-usable reason (#419)."""
 
