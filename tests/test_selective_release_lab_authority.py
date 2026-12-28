@@ -91,4 +91,22 @@ def test_rollback_clock_and_origin(tmp_path):
     c.epoch += 1
     c.now -= 1
     assert r.run(c.state()) == "clock"
-    assert r.run(q) == "stale"
+    assert r.run(q) == "clock"
+
+
+def test_stale_request_cannot_revive_after_clock_rollback(tmp_path):
+    r = Rig(tmp_path)
+    c = r.client
+    assert r.run(c.state()) == "published"
+    assert r.run(c.request("reserve")) == "reserved"
+    request = c.request("send")
+    c.now = BASE + 31
+    assert r.run(request) == "stale"
+    c.now = BASE + 20
+    assert r.run(request) == "clock"
+    c.now = BASE + 30
+    assert r.run(request) == "clock"
+    c.now = BASE + 31
+    assert r.run(request) == "stale"
+    assert r.events("registrar") == ["reserved"]
+    assert not r.events("inbox")

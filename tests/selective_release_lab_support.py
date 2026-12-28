@@ -230,9 +230,11 @@ P = "edb0f86bb8d9dd191a5653b9ffdc2ce0f9361483"  # pragma: allowlist secret
 TREE = "cbade305ac4460b3a4c4ee4c35c4cb5977bb1ab2"  # pragma: allowlist secret
 
 
-def git(root, *args, data=b""):
+def git_env():
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
     env.update(
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_ALLOW_PROTOCOL="file",
@@ -243,8 +245,12 @@ def git(root, *args, data=b""):
         GIT_AUTHOR_DATE="2020-01-01T00:00:00Z",
         GIT_COMMITTER_DATE="2020-01-01T00:00:00Z",
     )
+    return env
+
+
+def git(root, *args, data=b""):
     return (
-        subprocess.check_output(["git", *args], input=data, cwd=root, env=env)
+        subprocess.check_output(["git", *args], input=data, cwd=root, env=git_env())
         .decode()
         .strip()
     )
@@ -286,6 +292,7 @@ def extract_p(root):
     proc = subprocess.Popen(
         ["git", "cat-file", "--batch"],
         cwd=top,
+        env=git_env(),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
     )
@@ -309,6 +316,10 @@ def extract_p(root):
             assert h.decode() == sha and typ == b"blob"
             payload = proc.stdout.read(int(n))
             assert len(payload) == int(n) and proc.stdout.read(1) == b"\n"
+            header = b"blob " + str(len(payload)).encode() + b"\0"
+            assert (
+                hashlib.sha1(header + payload, usedforsecurity=False).hexdigest() == sha
+            )
             with target.open("xb") as f:
                 f.write(payload)
         proc.stdin.close()

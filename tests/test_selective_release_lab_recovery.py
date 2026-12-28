@@ -128,3 +128,24 @@ worker.main()""".replace("FD", str(writer))
         os.close(writer)
     assert len(r.rows("SELECT * FROM releases")) == 1
     assert r.rows()[0][7] is None
+
+
+def test_reference_extraction_ignores_local_replacements(tmp_path, monkeypatch):
+    from tests import selective_release_lab_support as support
+
+    repo = tmp_path / "synthetic"
+    repo.mkdir()
+    run = support.git
+    run(repo, "init", "-q", "-b", "fixture")
+    original = run(repo, "hash-object", "-w", "--stdin", data=b"original")
+    substitute = run(repo, "hash-object", "-w", "--stdin", data=b"other")
+    sub = run(repo, "mktree", data=f"100644 blob {original}\tsample\n".encode())
+    tree = run(repo, "mktree", data=f"040000 tree {sub}\thub\n".encode())
+    commit = run(repo, "commit-tree", tree, "-m", "sample")
+    run(repo, "update-ref", "refs/replace/" + original, substitute)
+    monkeypatch.setattr(support, "__file__", str(repo / "tests" / "support.py"))
+    monkeypatch.setattr(support, "P", commit)
+    monkeypatch.setattr(support, "TREE", tree)
+    dest = tmp_path / "export"
+    support.extract_p(dest)
+    assert (dest / "hub" / "sample").read_bytes() == b"original"

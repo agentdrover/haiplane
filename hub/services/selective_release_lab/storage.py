@@ -11,6 +11,7 @@ from .protocol import Denied, Doc, canonical, decode, digest, need, same
 
 FILES = (
     "latch",
+    "clock",
     "authority",
     "registrar",
     "gateway",
@@ -22,6 +23,7 @@ FILES = (
     "account.db",
 )
 STREAM = {
+    "tick": "clock",
     "live": "authority",
     "reserved": "registrar",
     "sent": "registrar",
@@ -95,7 +97,10 @@ class Ledger:
         need(all(next(it, None) is None for it in streams.values()), "unwitnessed")
 
     def write(self, event: str, data: Doc) -> None:
-        need(event in ("live", "renewed") or event not in self.current, "occupied")
+        need(
+            event in ("live", "renewed", "tick") or event not in self.current,
+            "occupied",
+        )
         name = STREAM[event]
         entry = {"event": event, "data": data}
         append_lab_event(name, entry)

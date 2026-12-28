@@ -200,7 +200,7 @@ def commit_evidence(book: Ledger, request: Doc) -> str:
 
     with transaction(book) as db:
         # Both locks are held before sampling any authority or observation deadlines.
-        sample(book.boot)
+        sample(book)
         append_lab_event("attempts", {"event": request["op"], "at": book.boot["now"]})
         current(book)
         proof = result(book, request)
@@ -246,10 +246,17 @@ FIELDS = {
 }
 
 
-def sample(boot: Doc) -> None:
+def sample(book: Ledger) -> None:
+    boot = book.boot
     ask, receive = boot["clock"]
     os.write(ask, b"?")
-    boot["now"] = integer(decode(os.read(receive, 128))["now"])
+    now = integer(decode(os.read(receive, 128))["now"])
+    # Even a rejected stale operation must not become fresh again on rollback.
+    previous = book.current.get("tick", {}).get("at", -1)
+    need(now >= previous, "clock")
+    if now > previous:
+        book.write("tick", {"at": now})
+    boot["now"] = now
 
 
 def handle(boot: Doc, req: Doc) -> Doc:
@@ -259,13 +266,12 @@ def handle(boot: Doc, req: Doc) -> Doc:
     expected = {"op", *FIELDS[op]}
     need(set(req) <= expected, "binding")
     need(set(req) == expected, "malformed")
-    if op == "matrix":
-        sample(boot)
-        return matrix.check(boot, req["facts"])
     with fenced(boot) as book:
         if op in ("account", "observe"):
             return {"status": commit_evidence(book, req)}
-        sample(boot)
+        sample(book)
+        if op == "matrix":
+            return matrix.check(boot, req["facts"])
         event = "inbox" if boot["inbox"] else op
         append_lab_event("attempts", {"event": event, "at": boot["now"]})
         if boot["inbox"]:
