@@ -30,6 +30,8 @@ class Transaction(Protocol):
 
 
 class Store(Protocol):
+    def withdraw(self) -> None: ...
+    def recovery(self) -> AbstractContextManager[Transaction]: ...
     def after_dispatch(self) -> None: ...
     def transaction(
         self, guard: Callable[[], None] | None = None
@@ -43,6 +45,9 @@ class Receiver:
         require(permit.pin.scope == SITE, "unsupported_site")
         self.store = store
         self.permit = permit
+
+    def withdraw(self) -> None:
+        self.store.withdraw()
 
     def preflight(self) -> tuple[str, Live]:
         with self.store.transaction() as tx:
@@ -110,7 +115,7 @@ class Receiver:
         return receipt
 
     def observe(self, slot: str, epoch: str) -> Receipt | None:
-        with self.store.transaction() as tx:
+        with self.store.recovery() as tx:
             require(
                 slot == SLOT and tx.owner() == (SLOT, epoch, self.permit.binding),
                 "unfenced",
@@ -118,7 +123,7 @@ class Receiver:
             return self._observed(tx)
 
     def account(self, receipt: Receipt, gate_sha: str, epoch: str) -> bool:
-        with self.store.transaction() as tx:
+        with self.store.recovery() as tx:
             owner = tx.owner()
             require(owner == (SLOT, epoch, self.permit.binding), "unfenced")
             require(

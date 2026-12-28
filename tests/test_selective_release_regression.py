@@ -413,3 +413,74 @@ def test_ignored_revocation_uses_other_veto(tmp_path):
         tx.db.execute("DROP TRIGGER stop")
         tx.db.execute("UPDATE deployment SET deployed_sha=?", (oid("S"),))
     assert lab.watch(j, ordinary_failure=True) == "unverified"
+
+
+@pytest.mark.parametrize("reader", ["reconcile", "submit"])
+@pytest.mark.parametrize(
+    "fault", ["journal", "fence", "state", "observation", "deployment", "authority"]
+)
+def test_recovery_cannot_hide_detected_loss(tmp_path, reader, fault):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    lab.disable()
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    if fault == "journal":
+        j.path.rename(tmp_path / "saved")
+    else:
+        with lab.transaction() as tx:
+            tx.db.execute(f"ALTER TABLE {fault} RENAME TO saved")
+    result = getattr(engine, reader)(j, lab.port, g)
+    if fault in ("journal", "fence", "state"):
+        assert result in (engine.Outcome.RECONCILE, engine.Outcome.BLOCKED)
+    if fault == "journal":
+        (tmp_path / "saved").rename(j.path)
+    else:
+        with lab.transaction() as tx:
+            tx.db.execute(f"ALTER TABLE saved RENAME TO {fault}")
+    assert lab.watch(j, ordinary_failure=True) == "unverified"
+    assert not lab.resume_ordinary(j, g.operator, oid("S"))
+    assert lab.calls() == 1
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+
+
+def test_backup_veto_outlives_observer_records(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    lab.disable()
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    with lab.transaction() as tx:
+        tx.db.execute("ALTER TABLE fence RENAME TO saved")
+        tx.db.execute(
+            "CREATE TRIGGER stop BEFORE UPDATE ON authority "
+            "BEGIN SELECT RAISE(ROLLBACK,'stand'); END"
+        )
+    assert not lab.attest_deployment(oid("other"))
+    with lab.transaction() as tx:
+        tx.db.execute("DROP TRIGGER stop")
+        tx.db.execute("ALTER TABLE saved RENAME TO fence")
+        tx.db.execute("DELETE FROM observation")
+        tx.db.execute("INSERT INTO observation VALUES(?)", (oid("S"),))
+        tx.db.execute("UPDATE deployment SET deployed_sha=?", (oid("S"),))
+    assert lab.watch(j, ordinary_failure=True) == "unverified"
+    assert not lab.resume_ordinary(j, g.operator, oid("S"))
+    assert lab.attest_deployment(oid("S"))
+    assert not lab.ordinary_writer("return")
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+
+
+def test_submit_detects_temporarily_reset_journal(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    ready = j.path.read_bytes()
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    lab.disable()
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    saved = j.path.read_bytes()
+    j.path.write_bytes(ready)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
+    j.path.write_bytes(saved)
+    assert lab.watch(j, ordinary_failure=True) == "unverified"
+    assert lab.calls() == 1

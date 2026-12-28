@@ -164,6 +164,7 @@ def prepare(root, grant):
         attested INTEGER NOT NULL CHECK(attested IN (0,1) AND resumed<=attested));
         CREATE UNIQUE INDEX single_authority ON authority((1));
         CREATE TABLE dispatch(slot TEXT PRIMARY KEY NOT NULL,binding TEXT NOT NULL);
+        CREATE TABLE suspension(id INTEGER PRIMARY KEY CHECK(id=1));
         CREATE TABLE observation(verified_sha TEXT NOT NULL);
         CREATE TABLE tip(branch TEXT PRIMARY KEY,sha TEXT);
         CREATE TABLE objects(sha TEXT PRIMARY KEY,parent TEXT,tree BLOB);
@@ -262,6 +263,21 @@ class Lab:
                     tx.revoke_observation()
                 yield tx, snapshot, state
 
+    def withdraw(self):
+        with self.transaction() as tx:
+            tx.revoke_observation()
+
+    @contextmanager
+    def recovery(self):
+        j = journal.Journal(self.root / "dispatch.db", "SIM-epoch")
+        try:
+            with self.checked(j) as (tx, _, _):
+                yield tx
+        except Exception:
+            # Rolling back accounting must not roll back detection of lost evidence.
+            self.withdraw()
+            raise
+
     def attest_deployment(self, sha):
         """Only an independent observation after confirmed accounting is eligible."""
         j = journal.Journal(self.root / "dispatch.db", "SIM-epoch")
@@ -338,35 +354,25 @@ class Tx:
         return rows[0]
 
     def revoke_observation(self):
-        # Stop after a verified veto. A second statement could roll back the first.
-        for update, check, args, expected in (
-            (
-                "UPDATE authority SET resumed=0,attested=0",
-                "SELECT resumed,attested FROM authority",
-                (),
-                [(0, 0)],
-            ),
-            ("DELETE FROM observation", "SELECT verified_sha FROM observation", (), []),
-            (
-                "UPDATE deployment SET deployed_sha=NULL WHERE site=? AND project=?",
-                "SELECT deployed_sha FROM deployment WHERE site=? AND project=?",
-                ("SIM-A11", policy.SITE),
-                [(None,)],
-            ),
-        ):
-            try:
-                # RAISE(ROLLBACK) can end the transaction without closing the connection.
-                if not self.db.in_transaction:
-                    self.db.execute("BEGIN IMMEDIATE")
-                self.db.execute(update, args)
-                if (
-                    self.db.in_transaction
-                    and self.db.execute(check, args).fetchall() == expected
-                ):
-                    return
-            except sqlite3.Error:
-                continue
-        raise manifest.Refused("revocation_unavailable")
+        # Both vetoes belong to the coordinator, independent of observer records.
+        try:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("UPDATE authority SET resumed=0,attested=0")
+            flags = self.db.execute("SELECT resumed,attested FROM authority").fetchall()
+            if self.db.in_transaction and flags == [(0, 0)]:
+                return
+        except sqlite3.Error:
+            pass
+        # RAISE(ROLLBACK) may have released the lock. Never reuse a stale result.
+        if not self.db.in_transaction:
+            self.db.execute("BEGIN IMMEDIATE")
+        self.db.execute("INSERT OR IGNORE INTO suspension VALUES(1)")
+        manifest.require(
+            self.db.in_transaction
+            and self.db.execute("SELECT id FROM suspension").fetchall() == [(1,)],
+            "revocation_unavailable",
+        )
 
     def observe(self, previous, snapshot, sha):
         changed = self.db.execute(
@@ -391,6 +397,12 @@ class Tx:
             == ([(sha,)] if installed else []),
             "observation_not_saved",
         )
+        if installed and not resumed:
+            self.db.execute("DELETE FROM suspension")
+            manifest.require(
+                not self.db.execute("SELECT 1 FROM suspension").fetchone(),
+                "veto_not_cleared",
+            )
         return True
 
     def status(self, epoch, snapshot):

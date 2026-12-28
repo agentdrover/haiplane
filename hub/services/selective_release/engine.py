@@ -37,6 +37,10 @@ class Receipt:
 class Ports(Protocol):
     """Only a trusted operator may supply these. No ambient credentials or discovery."""
 
+    def withdraw(self) -> None:
+        """Withdraw consent for ordinary writers, never alter the release record."""
+        ...
+
     def preflight(self) -> tuple[str, Live]:
         """Return independently authenticated permit binding and current facts."""
         ...
@@ -95,6 +99,15 @@ def validate_result(permit: Permit, receipt: Receipt) -> None:
     require(tree_digest(parse(receipt.tree)) == p.tree, "different_content")
 
 
+def _uncertain(port: Ports, outcome: Outcome) -> Outcome:
+    try:
+        port.withdraw()
+    except Exception:
+        # The coordinator could not acknowledge a veto. Stop for operator recovery.
+        return Outcome.BLOCKED
+    return outcome
+
+
 def reconcile(journal: Journal, port: Ports, permit: Permit) -> Outcome:
     """Recovery requires read and accounting authority, never a fresh write permit."""
     try:
@@ -102,38 +115,40 @@ def reconcile(journal: Journal, port: Ports, permit: Permit) -> Outcome:
         require(binding == permit.binding and phase != "ready", "no_matching_operation")
         receipt = port.observe(SLOT, journal.epoch)
         if receipt is None:
-            return Outcome.RECONCILE
+            return _uncertain(port, Outcome.RECONCILE)
         validate_result(permit, receipt)
         require(not stored or stored == receipt.result, "result_changed")
-        if port.account(receipt, permit.pin.anchors.gate, journal.epoch) is not True:
-            return Outcome.RECONCILE
+        require(
+            port.account(receipt, permit.pin.anchors.gate, journal.epoch) is True,
+            "unconfirmed_account",
+        )
         journal.confirm(binding, receipt.result)
         return Outcome.RECORDED
     except Exception:
         # Never echo potentially sensitive provider exceptions.
-        return Outcome.RECONCILE
+        return _uncertain(port, Outcome.RECONCILE)
 
 
 def submit(journal: Journal, port: Ports, permit: Permit) -> Outcome:
     """Only a successful first reservation can get to the one transport call."""
     try:
-        binding = permit.binding
         phase, owner, _ = journal.read()
+        binding = permit.binding
         if phase != "ready":
             if owner != binding:
-                return Outcome.BLOCKED
+                return _uncertain(port, Outcome.BLOCKED)
             return reconcile(journal, port, permit)
         verify(permit, *port.preflight())
         journal.seal(binding)
     except Exception:
-        return Outcome.BLOCKED
+        return _uncertain(port, Outcome.BLOCKED)
     try:
         if port.reserve(SLOT, journal.epoch, binding) is not True:
-            return Outcome.RECONCILE
+            return _uncertain(port, Outcome.RECONCILE)
         require(journal.read() == ("sealed", binding, ""), "lost_reservation")
         verify(permit, *port.pending(SLOT, journal.epoch, binding))
         port.commit_once(SLOT, journal, permit)
     except Exception:
         # Includes failures before the call. No automatic release of either fence.
-        return Outcome.RECONCILE
+        return _uncertain(port, Outcome.RECONCILE)
     return reconcile(journal, port, permit)

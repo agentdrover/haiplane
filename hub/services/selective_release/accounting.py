@@ -62,6 +62,8 @@ def installed(
     key = (SITE, 3664, 1588, permit.pin.anchors.gate)
     result = (permit.pin.pr, verified_deployed_sha)
     try:
+        if db.execute("SELECT 1 FROM suspension").fetchone():
+            return False
         current = db.execute("SELECT attested FROM authority").fetchall()
         proof = db.execute("SELECT verified_sha FROM observation").fetchall()
         deployment = db.execute(
