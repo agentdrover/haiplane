@@ -102,3 +102,45 @@ def test_ambiguous_history(tmp_path, sql, code):
     before = r.db.read_bytes()
     assert r.run(r.client.result("account")) == code
     assert r.db.read_bytes() == before
+
+
+@pytest.mark.parametrize("phase", ["before_account", "before_observe"])
+@pytest.mark.parametrize("damage", ["premature", "excluded", "historical", "untracked"])
+def test_reject_foreign_production_facts(tmp_path, phase, damage):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    if phase == "before_observe":
+        assert r.run(c.result("account")) == "recorded"
+        assert r.run(c.installation()) == "installed"
+    sql = {
+        "premature": "INSERT INTO releases(project_id,deployed_sha,ref,source) VALUES(1,?,'main','LAB/1')",
+        "excluded": "UPDATE pipeline_merges SET merge_sha=? WHERE task_id=1506",
+        "historical": "UPDATE pipeline_merges SET released_sha=? WHERE task_id=1505",
+        "untracked": "INSERT INTO pipeline_merges(project_id,task_id,pr_number,merge_sha) VALUES(1,9999,123,?)",
+    }
+    with closing(sqlite3.connect(r.db)) as db:
+        db.execute(sql[damage], (c.s,))
+        db.commit()
+    before = r.db.read_bytes()
+    answer = r.run(
+        c.result("account") if phase == "before_account" else c.observation()
+    )
+    assert answer in ("database", "conflict")
+    assert r.db.read_bytes() == before
+
+
+def test_preserve_authenticated_installation_on_retry(tmp_path):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    assert r.run(c.installation()) == "installed"
+    before = r.db.read_bytes()
+    assert r.run(c.observation()) == "observed"
+    assert r.run(c.result("account")) == "recorded"
+    assert r.run(c.observation()) == "observed"
+    r.db.write_bytes(before)
+    assert r.run(c.observation()) == "observed"
+    assert len(r.rows("SELECT * FROM releases")) == 2
+    assert r.events("observations") == ["observed"]
+    assert r.events("inbox") == ["accepted"]

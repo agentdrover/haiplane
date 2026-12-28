@@ -73,7 +73,9 @@ CREATE TRIGGER trg_delivery_reruns_delivered
 SHA256 = "3328b3d888ed0ff32601c181b420ede731d5d52c3aba8155575bf15d5db58c22"  # pragma: allowlist secret
 
 
-def validate(db: sqlite3.Connection, site: str, pin: Doc, s: str) -> None:
+def validate(
+    db: sqlite3.Connection, site: str, pin: Doc, s: str, witnessed: bool
+) -> None:
     need(db.execute("PRAGMA application_id").fetchone() == (3688,), "database")
     schema = db.execute("""SELECT sql FROM sqlite_master
     WHERE tbl_name IN ('pipeline_merges','release_merges','releases','delivery_reruns') AND sql IS NOT NULL
@@ -83,7 +85,11 @@ def validate(db: sqlite3.Connection, site: str, pin: Doc, s: str) -> None:
         "SELECT deployed_sha,source,status,ref FROM releases WHERE project_id=1 OR project_id IS NULL ORDER BY id"
     ).fetchall()
     seed = (pin["prior"], "LAB/1:" + site, "success", "main")
-    need(previous in ([seed], [seed, (s, "LAB/1", "success", "main")]), "database")
+    need(
+        previous == [seed]
+        or (witnessed and previous == [seed, (s, "LAB/1", "success", "main")]),
+        "database",
+    )
     need(
         not db.execute("SELECT 1 FROM releases WHERE project_id IS NULL").fetchone(),
         "database",

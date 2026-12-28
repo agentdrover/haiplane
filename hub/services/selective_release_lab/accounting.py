@@ -1,8 +1,9 @@
 """Apply only independently witnessed facts to the lab's synthetic P projection."""
 
 import sqlite3
-from contextlib import closing
-from .protocol import Doc, need, same
+from contextlib import closing, contextmanager
+from typing import Iterator
+from .protocol import Doc, need, same, verify
 from .schema import validate
 from .storage import Ledger, inventory
 
@@ -15,16 +16,26 @@ def credit(db: sqlite3.Connection, pin: Doc, s: str) -> None:
     need(len(rows) == 1, "ambiguous")
     row_id, project, pr, sha, old_pr, old_sha, reconciliation = rows[0]
     same([project, pr, sha, reconciliation], [1, 1588, pin["G"], ""], "source")
-    conflict = db.execute(
-        "SELECT 1 FROM pipeline_merges WHERE id<>? AND (project_id=1 OR project_id IS NULL) "
-        "AND (pr_number=1588 OR merge_sha=? OR released_pr=? OR released_sha=?)",
-        (row_id, pin["G"], pin["pr"], s),
-    ).fetchone()
-    need(not conflict, "conflict")
+    # P can infer delivery from a merge even if released_sha is empty. Close the
+    # complete synthetic membership, including NULL projects and the prior fact.
+    others = db.execute(
+        """SELECT project_id,task_id,pr_number,merge_sha,released_pr,released_sha,reconciliation
+       FROM pipeline_merges WHERE id<>? AND (project_id=1 OR project_id IS NULL
+       OR task_id IN (1505,1506)) ORDER BY task_id""",
+        (row_id,),
+    ).fetchall()
+    same(
+        others,
+        [
+            (1, 1505, 1580, pin["prior"], 1581, pin["prior"], ""),
+            (1, 1506, 1585, pin["excluded"], None, None, ""),
+        ],
+        "conflict",
+    )
     need(
         not db.execute(
-            "SELECT 1 FROM release_merges WHERE project_id=1 AND release_sha=? AND release_pr<>?",
-            (s, pin["pr"]),
+            "SELECT 1 FROM release_merges WHERE project_id=1 AND release_pr<>?",
+            (pin["pr"],),
         ).fetchone(),
         "conflict",
     )
@@ -60,14 +71,41 @@ def deployment(db: sqlite3.Connection, s: str) -> None:
     )
 
 
-def record(book: Ledger, proof: Doc, installed: bool) -> str:
+@contextmanager
+def transaction(book: Ledger) -> Iterator[sqlite3.Connection]:
     same(inventory(), book.boot["files"], "storage")
     with closing(sqlite3.connect("file:account.db?mode=rw", uri=True, timeout=1)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         with db:
             db.execute("BEGIN IMMEDIATE")
-            validate(db, book.boot["site"], proof["pin"], proof["S"])
-            credit(db, proof["pin"], proof["S"])
-            if installed:
-                deployment(db, proof["S"])
-    return "observed" if installed else "recorded"
+            same(inventory(), book.boot["files"], "storage")
+            yield db
+
+
+def checked_history(book: Ledger, s: str) -> bool:
+    packet = book.current.get("observed")
+    if packet is None:
+        return False
+    installed = book.current.get("installed")
+    need(installed is not None, "database")
+    evidence = verify(book.boot, "observer", packet)
+    same(evidence["installation"], installed, "database")
+    same(evidence["deployed"], s, "database")
+    return True
+
+
+def record(
+    db: sqlite3.Connection, book: Ledger, proof: Doc, observation: Doc | None
+) -> str:
+    s = proof["S"]
+    witnessed = checked_history(book, s)
+    validate(db, book.boot["site"], proof["pin"], s, witnessed)
+    credit(db, proof["pin"], s)
+    if observation is None:
+        return "recorded"
+    # Persist the signed evidence before making any deployment visible to P.
+    # A failed commit can be retried with this witness but never creates a second send.
+    if not witnessed:
+        book.write("observed", observation)
+    deployment(db, s)
+    return "observed"

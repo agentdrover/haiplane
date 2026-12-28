@@ -78,3 +78,53 @@ db.commit()
     assert r.run(r.client.result("account")) == "recorded"
     assert r.rows()[0][7] == r.client.s and r.rows()[1:] == before[1:]
     assert r.events("registrar") == ["reserved", "sent"]
+
+
+def test_sql_clock_after_contention(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import subprocess
+    import os
+    import select
+
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    assert r.run(c.installation()) == "installed"
+    q = c.observation()
+    c.now += 30
+    run = subprocess.run
+    reader, writer = os.pipe()
+    injector = """import sys,os,sqlite3
+sys.path.insert(0,sys.argv[1])
+del sys.argv[1]
+connect=sqlite3.connect
+def wrapped(*args,**kwargs):
+    db=connect(*args,**kwargs)
+    db.set_trace_callback(lambda sql: os.write(FD,b'?') if sql=='BEGIN IMMEDIATE' else None)
+    return db
+sqlite3.connect=wrapped
+from lab import worker
+worker.main()""".replace("FD", str(writer))
+
+    def trace(argv, **kwargs):
+        kwargs["pass_fds"] = (*kwargs["pass_fds"], writer)
+        return run([*argv[:3], "-c", injector, *argv[3:]], **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", trace)
+    try:
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            closing(sqlite3.connect(r.db)) as db,
+        ):
+            db.execute("BEGIN IMMEDIATE")
+            answer = pool.submit(r.run, q)
+            assert select.select([reader], [], [], 10)[0]
+            assert os.read(reader, 1) == b"?"
+            c.now += 1
+            db.rollback()
+            assert answer.result(timeout=20) == "stale"
+    finally:
+        os.close(reader)
+        os.close(writer)
+    assert len(r.rows("SELECT * FROM releases")) == 1
+    assert r.rows()[0][7] is None

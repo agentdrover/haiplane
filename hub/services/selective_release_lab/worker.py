@@ -138,16 +138,11 @@ def renew(book: Ledger, req: Doc) -> str:
     return "renewed"
 
 
-def release(book: Ledger, request: Doc) -> str:
+def acknowledge(book: Ledger, request: Doc) -> str:
     proof = result(book, request)
-    if request["op"] == "ack":
-        same(proof["epoch"], book.current["live"]["epoch"], "receipt")
-        book.write("merged", request["receipt"])
-        return "merged"
-    same(book.current.get("merged"), request["receipt"], "unconfirmed")
-    from .accounting import record
-
-    return record(book, proof, False)
+    same(proof["epoch"], book.current["live"]["epoch"], "receipt")
+    book.write("merged", request["receipt"])
+    return "merged"
 
 
 def install(book: Ledger, request: Doc, live: Doc) -> str:
@@ -178,9 +173,7 @@ def install(book: Ledger, request: Doc, live: Doc) -> str:
     return "installed"
 
 
-def observe(book: Ledger, request: Doc) -> str:
-    proof = result(book, request)
-    same(book.current.get("merged"), request["receipt"], "unconfirmed")
+def confirm_observation(book: Ledger, request: Doc, proof: Doc) -> Doc:
     installed = book.current.get("installed")
     if installed is None:
         raise Denied("not_installed")
@@ -199,9 +192,25 @@ def observe(book: Ledger, request: Doc) -> str:
             "epoch": epoch,
         },
     )
-    from .accounting import record
+    return request["observation"]
 
-    return record(book, proof, True)
+
+def commit_evidence(book: Ledger, request: Doc) -> str:
+    from .accounting import record, transaction
+
+    with transaction(book) as db:
+        # Both locks are held before sampling any authority or observation deadlines.
+        sample(book.boot)
+        append_lab_event("attempts", {"event": request["op"], "at": book.boot["now"]})
+        current(book)
+        proof = result(book, request)
+        same(book.current.get("merged"), request["receipt"], "unconfirmed")
+        observation = (
+            confirm_observation(book, request, proof)
+            if request["op"] == "observe"
+            else None
+        )
+        return record(db, book, proof, observation)
 
 
 def service(book: Ledger, req: Doc) -> str:
@@ -214,12 +223,10 @@ def service(book: Ledger, req: Doc) -> str:
         return transmit(book, op, req, live)
     if op == "renew":
         return renew(book, req)
-    if op in ("ack", "account"):
-        return release(book, req)
+    if op == "ack":
+        return acknowledge(book, req)
     if op == "install":
         return install(book, req, live)
-    if op == "observe":
-        return observe(book, req)
     raise Denied("unsupported")
 
 
@@ -256,6 +263,8 @@ def handle(boot: Doc, req: Doc) -> Doc:
         sample(boot)
         return matrix.check(boot, req["facts"])
     with fenced(boot) as book:
+        if op in ("account", "observe"):
+            return {"status": commit_evidence(book, req)}
         sample(boot)
         event = "inbox" if boot["inbox"] else op
         append_lab_event("attempts", {"event": event, "at": boot["now"]})
@@ -291,7 +300,14 @@ def main() -> None:
         answer = {"status": str(exc)}
     except InvalidSignature:
         answer = {"status": "signature"}
-    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+    except (
+        KeyError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ):
         answer = {"status": "malformed"}
     except Exception:
         answer = {"status": "unknown"}

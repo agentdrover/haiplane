@@ -48,6 +48,14 @@ def unique(pairs: list[tuple[str, Any]]) -> Doc:
 
 
 def decode(data: bytes) -> Doc:
+    # Bound container depth before entering the platform JSON decoder.
+    depth = 0
+    for b in re.sub(rb'"(?:[^"\\]|\\.)*"', b"", data):
+        if b in b"[{":
+            depth += 1
+            need(depth <= 16, "malformed")
+        if b in b"]}":
+            depth -= 1
     value = json.loads(data, object_pairs_hook=unique)
     need(isinstance(value, dict) and canonical(value) == data, "malformed")
     return value

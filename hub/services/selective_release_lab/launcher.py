@@ -103,11 +103,22 @@ class Station:
         self._anchor.close()
 
     def call(self, request: Doc) -> Doc:
-        return self.raw(canonical(request))
+        try:
+            return self.raw(canonical(request))
+        except (TypeError, ValueError, RecursionError):
+            return {"status": "malformed"}
 
     def raw(self, data: bytes) -> Doc:
+        if len(data) > 65536:
+            return {"status": "oversize"}
         try:
-            if self.uncertain and decode(data).get("op") not in (
+            op = decode(data).get("op")
+        except Denied as exc:
+            return {"status": str(exc)}
+        except (RecursionError, ValueError):
+            return {"status": "malformed"}
+        try:
+            if self.uncertain and op not in (
                 "publish",
                 "ack",
                 "account",
@@ -125,6 +136,8 @@ class Station:
                     self.uncertain = True
             if result["status"] != "unknown":
                 return result
+        except RecursionError:
+            return {"status": "malformed"}
         except (OSError, ValueError, subprocess.SubprocessError, Denied):
             self.uncertain = True
         self.uncertain = True

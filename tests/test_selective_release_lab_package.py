@@ -116,3 +116,27 @@ def test_extra_rpc_fields_fail_closed(tmp_path):
     ):
         assert r.run(dict(req, path="unexpected")) == "binding"
     assert not r.events("authority")
+
+
+def test_recursion_and_oversize_close_safely(tmp_path):
+    r = Rig(tmp_path)
+    nested = b'{"k":' + b"[" * 4096 + b"0" + b"]" * 4096 + b"}"
+    for uncertain in (False, True):
+        r.server.uncertain = uncertain
+        assert r.server.raw(nested)["status"] == "malformed"
+        assert r.server.raw(b"x" * 65537)["status"] == "oversize"
+        assert not r.events("registrar")
+
+
+def test_rpc_nesting_before_decoder(tmp_path):
+    r = Rig(tmp_path)
+    for n, expected in ((15, "unsupported"), (16, "unsupported"), (17, "malformed")):
+        data = (
+            b'{"op":"unknown","payload":'
+            + b"[" * (n - 1)
+            + b'"[{}]"'
+            + b"]" * (n - 1)
+            + b"}"
+        )
+        assert r.server.raw(data)["status"] == expected
+    assert not r.events("registrar")

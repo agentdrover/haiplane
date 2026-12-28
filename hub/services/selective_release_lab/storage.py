@@ -16,6 +16,7 @@ FILES = (
     "gateway",
     "inbox",
     "receiver",
+    "observations",
     "witness",
     "attempts",
     "account.db",
@@ -28,6 +29,7 @@ STREAM = {
     "renewed": "gateway",
     "accepted": "inbox",
     "installed": "receiver",
+    "observed": "observations",
 }
 
 
