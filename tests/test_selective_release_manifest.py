@@ -9,12 +9,14 @@ from tests.selective_release_support import entry, example, oid, raw
 def test_exact_tree():
     ref, snaps, expected = example()
     main, head = oid("M"), oid("H")
-    assert m.candidate(ref, snaps, main, head) == expected
+    assert m.candidate(ref, snaps, main, head, oid("D")) == expected
     # A newly approved M carrying an unrelated change preserves it byte for byte.
     other = {b"not-utf8-\xff\t\n": entry("other")}
     snaps[main] += raw(other)
     snaps[head] += raw(other)
-    assert m.candidate(ref, snaps, main, head) == m.tree_digest(m.parse(snaps[head]))
+    assert m.candidate(ref, snaps, main, head, oid("D")) == m.tree_digest(
+        m.parse(snaps[head])
+    )
     assert m.checksum({}, other, set(other)) != m.checksum(other, {}, set(other))
 
 
@@ -47,7 +49,7 @@ def test_substitution(side, path, change):
         tree[path] = before.replace(b"blob", b"tree")
     snaps[oid(side)] = raw(tree)
     with pytest.raises(m.Refused):
-        m.candidate(ref, snaps, oid("M"), oid("H"))
+        m.candidate(ref, snaps, oid("M"), oid("H"), oid("D"))
 
 
 def test_unavailable_and_wrong_source():
@@ -55,7 +57,11 @@ def test_unavailable_and_wrong_source():
     for key in snaps:
         with pytest.raises(m.Refused):
             m.candidate(
-                ref, {k: v for k, v in snaps.items() if k != key}, oid("M"), oid("H")
+                ref,
+                {k: v for k, v in snaps.items() if k != key},
+                oid("M"),
+                oid("H"),
+                oid("D"),
             )
     for bad in (
         replace(ref, allowed="1" * 64),
@@ -63,7 +69,7 @@ def test_unavailable_and_wrong_source():
         replace(ref, base=ref.gate),
     ):
         with pytest.raises(m.Refused):
-            m.candidate(bad, snaps, oid("M"), oid("H"))
+            m.candidate(bad, snaps, oid("M"), oid("H"), oid("D"))
 
 
 def test_invalid_git_metadata():
@@ -88,7 +94,7 @@ def test_injection(side, path):
     assert path not in m.parse(snaps[oid(side)])
     snaps[oid(side)] += raw({path: entry("injected")})
     with pytest.raises(m.Refused):
-        m.candidate(ref, snaps, oid("M"), oid("H"))
+        m.candidate(ref, snaps, oid("M"), oid("H"), oid("D"))
 
 
 def test_develop_advances_beyond_gate():
@@ -100,9 +106,9 @@ def test_develop_advances_beyond_gate():
     }
     snaps[oid("D")] = raw(m.parse(snaps[ref.gate]) | extras)
     main, head = oid("M"), oid("H")
-    assert m.candidate(ref, snaps, main, head) == expected
+    assert m.candidate(ref, snaps, main, head, oid("D")) == expected
     candidate = m.parse(snaps[head])
     for path, value in extras.items():
         snaps[head] = raw(candidate | {path: value})
         with pytest.raises(m.Refused):
-            m.candidate(ref, snaps, main, head)
+            m.candidate(ref, snaps, main, head, oid("D"))

@@ -11,14 +11,14 @@ from tests.selective_release_support import oid
 
 P = "git:edb0f86bb8d9dd191a5653b9ffdc2ce0f9361483".removeprefix("git:")
 # Independently pinned offline fixture. T labels the canonical source inventory.
-T = "git:ed5c5351dd3c64fbd4bdf284c5046e990ff6f226".removeprefix("git:")
-EXPECTED = "sha256:9d037c18b667176ed62e6f39b59154d2a53b2a2dc820218ed6d319ea03830367".removeprefix(
+T = "git:e82d96236294b18d28b469f4e4bbfc90ab6bf5c8".removeprefix("git:")
+EXPECTED = "sha256:0727983fbfc38c4b0b19de827a4fba7f726fb5f9941fa88c2b452ac4a32b421b".removeprefix(
     "sha256:"
 )
-APPROVED_BINDING = "sha256:2e7d7956a4d396df404b537c3d7b7ed32983b3f409b812c3b7981218333d02e6".removeprefix(
+APPROVED_BINDING = "sha256:a959239c5a290de6053a2d2c52f614d8b19e2a17a844c85d7cfd400215ff0f37".removeprefix(
     "sha256:"
 )
-LAB_DIGEST = "sha256:6d484341f1e57d3d3b2b63cd630e60321f7b7533901f7bc9ea73cf56a9488f65".removeprefix(
+LAB_DIGEST = "sha256:0d65fdfc652cec2d8de76ae210a7f36fbea7bafa2cd6885cbae3d3ec56278baf".removeprefix(
     "sha256:"
 )
 P_FILES = """100644 blob accc583c104d39c9dd01e25b9a9d96bb5ecbdcbb\thub/integrations/forge/github.py

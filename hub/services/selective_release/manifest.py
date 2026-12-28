@@ -91,12 +91,12 @@ def tree_digest(tree: Tree) -> str:
 
 
 def candidate(
-    ref: Anchors, snapshots: Mapping[str, bytes], main: str, head: str
+    ref: Anchors, snapshots: Mapping[str, bytes], main: str, head: str, develop: str
 ) -> str:
     """Never derive the allowed set from live develop (it can already contain T)."""
-    keys = (ref.original, ref.base, ref.gate, main, head)
+    keys = (ref.original, ref.base, ref.gate, main, head, develop)
     require(all(sha(k) and k in snapshots for k in keys), "missing_snapshot")
-    original, b, g, m, h = (parse(snapshots[k]) for k in keys)
+    original, b, g, m, h, d = (parse(snapshots[k]) for k in keys)
     include = changes(b, g)
     exclude = changes(original, b)
     require(
@@ -109,6 +109,7 @@ def candidate(
         and checksum(original, b, exclude) == ref.excluded,
         "wrong_manifest",
     )
+    require(all(d.get(k) == g[k] for k in include), "changed_gate")
     require(all(m.get(k) == b.get(k) for k in include), "wrong_preimage")
     require(all(m.get(k) == original.get(k) for k in exclude), "already_changed")
     require(h == m | {k: g[k] for k in include}, "outside_manifest")

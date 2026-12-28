@@ -67,6 +67,7 @@ def example():
         a.gate: raw(gate),
         oid("M"): raw(original),
         oid("H"): raw(target),
+        oid("D"): raw(gate | {b"extra": entry("independent")}),
     }
     return a, snapshots, manifest.tree_digest(target)
 
@@ -152,7 +153,8 @@ def prepare(root, grant):
         CREATE TABLE deployment(site TEXT,project TEXT,deployed_sha TEXT,PRIMARY KEY(site,project));
         CREATE TABLE authority(approval TEXT,live TEXT NOT NULL,
         disabled INTEGER NOT NULL CHECK(disabled IN (0,1)),
-        resumed INTEGER NOT NULL CHECK(resumed IN (0,1) AND resumed<=disabled));
+        resumed INTEGER NOT NULL CHECK(resumed IN (0,1) AND resumed<=disabled),
+        attested INTEGER NOT NULL CHECK(attested IN (0,1) AND resumed<=attested));
         CREATE UNIQUE INDEX single_authority ON authority((1));
         CREATE TABLE dispatch(slot TEXT PRIMARY KEY NOT NULL,binding TEXT NOT NULL);
         CREATE TABLE observation(verified_sha TEXT NOT NULL);
@@ -166,7 +168,7 @@ def prepare(root, grant):
               source_sha TEXT,release_pr INTEGER,released_sha TEXT);
         """)
         db.execute(
-            "INSERT INTO authority VALUES(?,?,0,0)",
+            "INSERT INTO authority VALUES(?,?,0,0,0)",
             (grant.binding, encode(snapshot(grant.pin))),
         )
         db.execute(
@@ -320,22 +322,19 @@ class Tx:
         return rows[0]
 
     def revoke_observation(self):
-        # Either independent veto blocks writers, even while its peer is lost.
+        # Invalidate the decision even if old observer records reappear.
+        # If authority itself is lost, keep an independent veto in the store.
         cleared = False
-        try:
-            self.db.execute("DELETE FROM observation")
-            cleared = True
-        except sqlite3.Error:
-            pass
-        try:
-            self.db.execute(
-                "UPDATE deployment SET deployed_sha=NULL "
-                "WHERE site=? AND project=? AND deployed_sha<>?",
-                ("SIM-A11", policy.SITE, oid("P")),
-            )
-        except sqlite3.Error:
-            if not cleared:
-                raise
+        for statement in (
+            "UPDATE authority SET resumed=0,attested=0",
+            "DELETE FROM observation",
+        ):
+            try:
+                self.db.execute(statement)
+                cleared = True
+            except sqlite3.Error:
+                continue
+        manifest.require(cleared, "revocation_unavailable")
 
     def observe(self, epoch, snapshot, sha):
         manifest.require(snapshot is not None and snapshot[0] == "confirmed", "early")
@@ -348,7 +347,9 @@ class Tx:
         manifest.require(changed.rowcount == 1, "deployment_source")
         self.db.execute("DELETE FROM observation")
         if sha != snapshot[2] or previous != "ordinary":
-            self.db.execute("UPDATE authority SET resumed=0")
+            self.db.execute(
+                "UPDATE authority SET resumed=0,attested=?", (int(sha == snapshot[2]),)
+            )
         if sha == snapshot[2]:
             self.db.execute("INSERT INTO observation VALUES(?)", (sha,))
         return True
@@ -362,6 +363,7 @@ class Tx:
             and self.owner() is None
             and self.dispatched() is None
             and not resumed
+            and self.optional_row("SELECT attested FROM authority") == (0,)
             and self.merged() is None
             and self.optional_row("SELECT sha FROM objects") is None
             and self.optional_row("SELECT verified_sha FROM observation") is None
@@ -393,7 +395,7 @@ class Tx:
         ).fetchone()
         binding, encoded, disabled, _ = self.authorization()
         view = decode(encoded)
-        actual = unique_fields(self.db.execute("SELECT branch,sha FROM tip").fetchall())
+        actual = self.tips()
         expected = {
             view.pin.base: view.pin.main,
             view.pin.integration: view.pin.develop,
@@ -426,10 +428,18 @@ class Tx:
     def enqueue(self, binding):
         self.db.execute("INSERT INTO dispatch VALUES(?,?)", (policy.SLOT, binding))
 
+    def tips(self):
+        tips = unique_fields(self.db.execute("SELECT branch,sha FROM tip").fetchall())
+        manifest.require(
+            set(tips) == {"main", "develop", "selective/3669"}
+            and all(manifest.sha(value) for value in tips.values()),
+            "invalid_refs",
+        )
+        return tips
+
     def actual(self):
-        tip = self.optional_row("SELECT sha FROM tip WHERE branch='main'")
         obj = self.optional_row("SELECT sha,parent,tree FROM objects")
-        return tip + obj if tip and obj else None
+        return (self.tips()["main"], *obj) if obj else None
 
     def acquire(self, *args):
         self.db.execute("INSERT INTO fence VALUES(?,?,?)", args)

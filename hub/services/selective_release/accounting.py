@@ -62,6 +62,7 @@ def installed(
     key = (SITE, 3664, 1588, permit.pin.anchors.gate)
     result = (permit.pin.pr, verified_deployed_sha)
     try:
+        current = db.execute("SELECT attested FROM authority").fetchall()
         proof = db.execute("SELECT verified_sha FROM observation").fetchall()
         deployment = db.execute(
             "SELECT deployed_sha FROM deployment WHERE site=? AND project=?",
@@ -80,7 +81,8 @@ def installed(
     except sqlite3.Error:
         return False
     return (
-        proof == deployment == [(verified_deployed_sha,)]
+        current == [(1,)]
+        and proof == deployment == [(verified_deployed_sha,)]
         and credit == [result]
         and watched == [(*key, *result)]
     )

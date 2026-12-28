@@ -196,6 +196,6 @@ def verify(grant: Permit, approved_binding: str, current: Live) -> None:
         "not_ready",
     )
     require(
-        candidate(p.anchors, current.snapshots, p.main, p.head) == p.tree,
+        candidate(p.anchors, current.snapshots, p.main, p.head, p.develop) == p.tree,
         "unexpected_tree",
     )

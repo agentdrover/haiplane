@@ -319,7 +319,7 @@ def test_ambiguous_authority(tmp_path, fault):
         if fault == "null":
             tx.db.execute("UPDATE authority SET disabled=NULL")
         elif fault == "duplicate":
-            tx.db.execute("INSERT INTO authority SELECT NULL,live,1,0 FROM saved")
+            tx.db.execute("INSERT INTO authority SELECT NULL,live,1,0,0 FROM saved")
         else:
             tx.db.execute("DELETE FROM authority")
     assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED

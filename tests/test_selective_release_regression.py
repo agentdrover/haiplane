@@ -282,3 +282,49 @@ def test_conflicting_second_credit_blocks_install(tmp_path, table):
         tx.db.execute(f"INSERT INTO {table} SELECT * FROM saved WHERE task=3664")
         assert not accounting.installed(tx.db, oid("S"), g)
     assert not lab.ordinary_writer("return")
+
+
+def test_restored_observation_cannot_replay_resume(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    lab.disable()
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    with lab.transaction() as tx:
+        tx.db.execute("ALTER TABLE fence RENAME TO saved")
+    assert not lab.attest_deployment(oid("other"))
+    with lab.transaction() as tx:
+        tx.db.execute("ALTER TABLE saved RENAME TO fence")
+        tx.db.execute("UPDATE deployment SET deployed_sha=?", (oid("S"),))
+        tx.db.execute("DELETE FROM observation")
+        tx.db.execute("INSERT INTO observation VALUES(?)", (oid("S"),))
+    assert lab.watch(j, ordinary_failure=True) == "unverified"
+    assert not lab.resume_ordinary(j, g.operator, oid("S"))
+    assert lab.attest_deployment(oid("S"))
+    assert not lab.ordinary_writer("return")
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+
+
+@pytest.mark.parametrize("branch", ["main", "develop", "selective/3669"])
+def test_ambiguous_single_branch_after_apply(tmp_path, branch):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    lab.disable()
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    with lab.transaction() as tx:
+        tx.db.execute("ALTER TABLE tip RENAME TO saved")
+        tx.db.execute("CREATE TABLE tip AS SELECT * FROM saved")
+        tx.db.execute("INSERT INTO tip VALUES(?,?)", (branch, oid("other")))
+    assert lab.delivery_status(j) == "unknown"
+    assert not lab.ordinary_writer("return")
+    assert engine.reconcile(j, lab.port, g) == engine.Outcome.RECONCILE
+
+
+def test_single_new_develop_after_apply(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    with lab.transaction() as tx:
+        tx.db.execute("UPDATE tip SET sha=? WHERE branch='develop'", (oid("later"),))
+    assert engine.reconcile(j, lab.port, g) == engine.Outcome.RECORDED
+    assert lab.calls() == 1

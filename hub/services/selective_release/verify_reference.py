@@ -27,7 +27,9 @@ def audit(original: bytes, base: bytes, gate: bytes) -> dict[str, int | str]:
         "overlap": len(added & excluded),
         "allow_sha256": checksum(b, g, added),
         "exclude_sha256": checksum(m, b, excluded),
-        "sim_tree": candidate(REFERENCE, snapshots, REFERENCE.original, h),
+        "sim_tree": candidate(
+            REFERENCE, snapshots, REFERENCE.original, h, REFERENCE.gate
+        ),
     }
 
 

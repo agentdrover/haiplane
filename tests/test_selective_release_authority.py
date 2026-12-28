@@ -152,9 +152,10 @@ def test_matching_replacement_reference(tmp_path):
         allowed=manifest.checksum(base, new_gate, manifest.changes(base, new_gate)),
     )
     snaps[changed.gate] = raw(new_gate)
+    snaps[g.pin.develop] = raw(new_gate)
     snaps[g.pin.head] = raw(target)
     assert len(manifest.changes(main, target)) == 26
-    tree = manifest.candidate(changed, snaps, g.pin.main, g.pin.head)
+    tree = manifest.candidate(changed, snaps, g.pin.main, g.pin.head, g.pin.develop)
     pin = replace(g.pin, anchors=changed, tree=tree)
     altered = replace(g, pin=pin)
     other = Lab(tmp_path, altered)
@@ -162,3 +163,19 @@ def test_matching_replacement_reference(tmp_path):
     other.approval = altered.binding
     assert engine.submit(j, other.port, altered) == engine.Outcome.BLOCKED
     assert other.calls() == 0
+
+
+@pytest.mark.parametrize("fault", ["absent", "malformed", "conflict"])
+def test_develop_tree_required(tmp_path, fault):
+    g, j, lab = setup_case(tmp_path)
+    live = lab.live
+    d = g.pin.develop
+    if fault == "absent":
+        live.snapshots.pop(d, None)
+    elif fault == "malformed":
+        live.snapshots[d] = b"invalid"
+    else:
+        live.snapshots[d] = live.snapshots[g.pin.anchors.base]
+    lab.live = live
+    assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
+    assert lab.calls() == 0
