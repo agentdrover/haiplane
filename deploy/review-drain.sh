@@ -73,7 +73,16 @@ LOCK="$SPOOL/.drain.lock"
 MARKER="$SPOOL/draining"
 BUDGET="${DRAIN_BUDGET_SECONDS:-1800}"
 TTL="${DRAIN_TTL_SECONDS:-2700}"
+# Match Hub's DRAIN_MARKER_MAX_AHEAD_SEC. A required drain may not
+# advertise a marker the running Hub would ignore. Release stays available.
+if [ "${DRAIN_REQUIRE_IDLE:-0}" = 1 ] && [ "${1:-}" != release ]; then
+  if ! [[ "$TTL" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$TTL" -gt 7200 ]; then
+    echo "drain degraded (срок проектного маркера должен быть от 1 до 7200 секунд)" >&2
+    exit 1
+  fi
+fi
 RENEW_EVERY="${DRAIN_RENEW_SECONDS:-$((TTL / 3))}"
+[ "$RENEW_EVERY" != 0 ] || RENEW_EVERY=0.25
 PROGRESS_EVERY="${DRAIN_PROGRESS_SECONDS:-30}"
 POLL="${DRAIN_POLL_SECONDS:-2}"
 REQUIRE_IDLE="${DRAIN_REQUIRE_IDLE:-0}"
@@ -155,18 +164,46 @@ foreign_fresh_marker() {
   echo "$owner"
 }
 
+# All checks of our marker are under the same job-admission lock as Hub.
+valid_expiry() {
+  local cutoff="$1" current
+  [[ "$cutoff" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+  current="$(now)" || return 1
+  [ "$cutoff" -gt "$current" ] && [ "$cutoff" -le "$((current + 7200))" ]
+}
+
+required_expiry() {
+  local expires
+  [ -f "$MARKER" ] && [ ! -L "$MARKER" ] || return 5
+  expires="$(marker_field expires)" || return 5
+  # Reject duplicate fields: Hub reads the last value, not the first.
+  [ "$(cat "$MARKER")" = "$(printf 'owner=%s\nexpires=%s' "$OWNER" "$expires")" ] || return 5
+  valid_expiry "$expires" || return 5
+  echo "$expires"
+}
+
 # Atomic: write beside the marker, then rename. Needs the lock.
 write_marker() {
-  local tmp="$SPOOL/draining.tmp.$$"
+  local tmp="$SPOOL/draining.tmp.$$" previous="${1:-}"
   printf 'owner=%s\nexpires=%s\n' "$OWNER" "$(($(now) + TTL))" >"$tmp" || {
     rm -f "$tmp"
     return 1
   }
   chmod 0660 "$tmp" 2>/dev/null || true
+  if [ -n "$previous" ] && ! valid_expiry "$previous"; then
+    rm -f "$tmp"
+    return 5
+  fi
   mv -f "$tmp" "$MARKER" || {
     rm -f "$tmp"
     return 1
   }
+  # A slow rename can itself span expiry. Invalidate the replacement before
+  # unlocking: another renewer must never revive a broken lease.
+  if [ -n "$previous" ] && ! valid_expiry "$previous"; then
+    remove_own_marker
+    return 5
+  fi
 }
 
 # Set our marker unless someone else's fresh one stands. rc 3 = foreign marker.
@@ -181,10 +218,13 @@ set_marker_unless_foreign() {
 
 # Renew our marker, but never take over a foreign one. rc 4 = not ours.
 renew_marker() {
-  local owner
+  local owner previous=""
   owner="$(marker_field owner || true)"
   if [ "$owner" = "$OWNER" ]; then
-    write_marker
+    if [ "$REQUIRE_IDLE" = 1 ]; then
+      previous="$(required_expiry)" || return 5
+    fi
+    write_marker "$previous"
     return $?
   fi
   return 4
@@ -196,12 +236,9 @@ remove_own_marker() {
 }
 
 active_jobs() {
-  local d name expires
+  local d name
   if [ "$REQUIRE_IDLE" = 1 ]; then
-    [ "$(marker_field owner || true)" = "$OWNER" ] || return 4
-    expires="$(marker_field expires || true)"
-    case "$expires" in '' | *[!0-9]*) return 4 ;; esac
-    [ "$expires" -gt "$(now)" ] || return 4
+    required_expiry >/dev/null || return 5
   fi
   for d in "$SPOOL"/job-*; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
@@ -212,6 +249,9 @@ active_jobs() {
       echo "$name"
     fi
   done
+  if [ "$REQUIRE_IDLE" = 1 ]; then
+    required_expiry >/dev/null || return 5
+  fi
 }
 
 emit() { echo "$*"; }
@@ -383,6 +423,7 @@ cmd_renew_loop() {
       rc=$?
       case "$rc" in
         0) owned=1; failed=0 ;;
+        5) emit "drain degraded (непрерывность проектного маркера потеряна)"; exit 1 ;;
         4) ;; # not ours (yet, or a foreign one stands): nothing to keep alive
         *)
           if [ "$owned" = 1 ] && [ "$failed" = 0 ]; then
@@ -422,10 +463,11 @@ main() {
   case "$cmd" in
     acquire) cmd_acquire ;;
     recheck) cmd_recheck ;;
+    verify) locked "$(lock_wait)" required_expiry >/dev/null ;;
     renew-loop) cmd_renew_loop ;;
     release) cmd_release ;;
     *)
-      echo "usage: review-drain.sh acquire|recheck|renew-loop|release" >&2
+      echo "usage: review-drain.sh acquire|recheck|verify|renew-loop|release" >&2
       return 2
       ;;
   esac

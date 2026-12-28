@@ -299,6 +299,19 @@ require_project_renewer() {
   fi
 }
 
+# A different spool may have consumed the wait budget after this one's
+# recheck. Verify every mandatory lease again without renewing any of them.
+verify_project_leases() {
+  local index
+  [ "$DRAIN_ON" = 1 ] || return 0
+  for index in "${!DRAIN_SPOOLS[@]}"; do
+    if [ "${DRAIN_REQUIRED[$index]}" = 1 ]; then
+      require_project_renewer "$index"
+      drain_step verify "${DRAIN_SPOOLS[$index]}" 1
+    fi
+  done
+}
+
 start_drain_renewer() {
   local index="$1" fifo="$LIVE_DIR/renew.$1"
   mkfifo "$fifo"
@@ -475,6 +488,7 @@ if [ "$DRAIN_ON" = 1 ]; then
     fi
   done
 fi
+verify_project_leases
 sudo rsync -a --delete "$STAGING/" "$DEST/" 4>&- 5>&- 6>&- 7>&- 8>&-
 sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$DEST" 4>&- 5>&- 6>&- 7>&- 8>&-
 # #1620: sets from the lock (wheels only, hashes, no resolution), then the app
@@ -501,6 +515,7 @@ if [ "$DRAIN_ON" = 1 ]; then
     drain_step recheck "${DRAIN_SPOOLS[$index]}" "${DRAIN_REQUIRED[$index]}"
   done
 fi
+verify_project_leases
 sudo systemctl restart haiplane-hub 4>&- 5>&- 6>&- 7>&- 8>&-
 
 # Readiness is polled, not slept for. The unit is Type=simple, so systemd calls
@@ -579,4 +594,5 @@ if [ "$code" != "200" ]; then
   exit 1
 fi
 
+verify_project_leases
 echo "deploy ok"

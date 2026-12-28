@@ -133,3 +133,111 @@ async def test_exact_finish_survives_consumer_cleanup(tmp_path, monkeypatch):
     assert not (job / local_reviewer.SPOOL_SNAPSHOT).exists()
     assert not (job / local_reviewer.SPOOL_JOB).exists()
     assert b"private result" not in (job / local_reviewer.SPOOL_RESULT).read_bytes()
+
+
+@pytest.mark.parametrize("stage", ["rsync", "restart"])
+def test_live_renewer_cannot_restore_an_expired_project_marker(tmp_path, stage):
+    from tests.test_remote_deploy_script import Sandbox
+
+    box = Sandbox(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    script = box.home / "haiplane-hub-src-staging/deploy/review-drain.sh"
+    # Expire the last lease while holding the real lock in the required recheck.
+    # The background process and its liveness pipe remain in place.
+    trigger = r"""
+    if [ "$REQUIRE_IDLE" = 1 ]; then
+        [ ! -e "$SPOOL/seen" ] && point=rsync || point=restart
+        : >"$SPOOL/seen"
+        if [ "$point" = STAGE ]; then
+            printf 'owner=%s\nexpires=1\n' "$OWNER" > "$MARKER"
+            : >"$SPOOL/expired"
+        fi
+    fi
+    renew_marker
+"""
+    original = script.read_text()
+    assert original.count('locked "$(lock_wait)" renew_marker') == 1
+    script.write_text(
+        original.replace(
+            "cmd_recheck() {",
+            "expire_before_recheck() {"
+            + trigger.replace("STAGE", stage)
+            + "}\ncmd_recheck() {",
+        ).replace(
+            'locked "$(lock_wait)" renew_marker',
+            'locked "$(lock_wait)" expire_before_recheck',
+        )
+    )
+    try:
+        proc = box.start(
+            PROC_PROJECT_SPOOL=str(project),
+            DRAIN_TTL_SECONDS="120",
+            DRAIN_RENEW_SECONDS="30",
+        )
+        out, _ = proc.communicate(timeout=60)
+        assert (project / "expired").exists()
+        assert proc.returncode != 0 and "drain degraded" in out
+        assert not any(x.startswith("restart ") for x in box.lines())
+        assert any(x.startswith("rsync ") for x in box.lines()) == (stage == "restart")
+    finally:
+        box.conn.close()
+
+
+@pytest.mark.parametrize("ttl", ["0", "7201", "7200", "60"])
+def test_required_lifetime_matches_hub(tmp_path, ttl):
+    from tests.test_review_drain import _run, install_flock
+
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    result = _run(
+        ["acquire"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1", DRAIN_TTL_SECONDS=ttl
+    )
+    accepted = int(ttl) in (60, 7200)
+    assert (result.returncode == 0) == accepted
+    assert (tmp_path / "draining").exists() == accepted
+    assert bool(local_reviewer._fresh_drain_marker(str(tmp_path))) == accepted
+
+
+@pytest.mark.parametrize("ahead", [-1, 7600])
+def test_renew_loop_cannot_overwrite_invalid_expiry(tmp_path, ahead):
+    from tests.test_review_drain import _run, install_flock
+
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    marker = tmp_path / "draining"
+    data = f"owner=deploy-test\nexpires={int(time.time()) + ahead}\n"
+    marker.write_text(data)
+    assert local_reviewer._fresh_drain_marker(str(tmp_path)) is None
+    _run(
+        ["renew-loop"],
+        tmp_path,
+        bin_dir,
+        DRAIN_REQUIRE_IDLE="1",
+        DRAIN_MAX_HOLD_SECONDS="2",
+        DRAIN_RENEW_SECONDS="1",
+    )
+    assert marker.read_text() == data
+
+
+def test_renewal_cannot_bridge_expiry_during_rename(tmp_path):
+    from tests.test_review_drain import _run, install_flock
+
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    marker = tmp_path / "draining"
+    marker.write_text("owner=deploy-test\nexpires=1002\n")
+    clock = tmp_path / "seconds"
+    clock.write_text("1000\n")
+    for name, body in (
+        ("date", 'cat "$CLOCK"'),
+        ("mv", 'echo 1003 > "$CLOCK"\nexec /bin/mv "$@"'),
+    ):
+        command = bin_dir / name
+        command.write_text("#!/bin/sh\n" + body + "\n")
+        command.chmod(0o700)
+    result = _run(
+        ["recheck"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1", CLOCK=str(clock)
+    )
+    assert clock.read_text().strip() == "1003"
+    assert result.returncode != 0 and not marker.exists()
