@@ -206,6 +206,30 @@ def _check_publication(path: Path, data: bytes) -> float | None:
     return metadata["start_before"]
 
 
+def _link_marker(scratch, path, deadline, before_link):
+    if deadline is None:  # A late result is still receivable after cancellation.
+        os.link(scratch, path, follow_symlinks=False)
+        return
+    # Start already holds the heartbeat lock. Always take it before the job
+    # lock, which also serializes cancellation and retirement of the inputs.
+    guarded_claim = (
+        path.name == spool_protocol.SPOOL_CLAIMED and before_link is not None
+    )
+    readiness = (
+        _sandbox_lock(path.parent.parent) if guarded_claim else contextlib.nullcontext()
+    )
+    with readiness, spool_protocol.locked_job(path.parent):
+        if before_link is not None:
+            before_link()
+        if _present(path.parent / spool_protocol.SPOOL_CANCEL) or _present(
+            path.parent / spool_protocol.SPOOL_RESULT
+        ):
+            raise OSError("spool order closed")
+        if time.time() >= deadline:
+            raise OSError("expired job deadline")
+        os.link(scratch, path, follow_symlinks=False)
+
+
 def _publish_once(
     path: Path, data: bytes, before_link: Callable[[], None] | None = None
 ) -> bool:
@@ -221,21 +245,7 @@ def _publish_once(
             os.fsync(stream.fileno())
         # Resolve every potentially blocking read before the last clock checks.
         deadline = _check_publication(path, data)
-        # Start already holds this lock. A guarded claim must serialize its
-        # final readiness check and link with the same heartbeat writers.
-        guarded_claim = (
-            path.name == spool_protocol.SPOOL_CLAIMED and before_link is not None
-        )
-        with (
-            _sandbox_lock(path.parent.parent)
-            if guarded_claim
-            else contextlib.nullcontext()
-        ):
-            if before_link is not None:
-                before_link()
-            if deadline is not None and time.time() >= deadline:
-                raise OSError("expired job deadline")
-            os.link(scratch, path, follow_symlinks=False)
+        _link_marker(scratch, path, deadline, before_link)
         parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(parent)

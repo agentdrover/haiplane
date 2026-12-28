@@ -1449,7 +1449,23 @@ def _result_to_run(result: dict[str, Any], started: float) -> LocalRun | None:
         return None
 
 
+@contextlib.contextmanager
+def locked_job(jobdir: str | Path):
+    """Serialize input retirement and cancellation with marker publication."""
+    fd = os.open(jobdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def _cancel_job(jobdir: str, *, withdraw: bool) -> None:
+    with contextlib.suppress(OSError), locked_job(jobdir):
+        _cancel_locked(jobdir, withdraw=withdraw)
+
+
+def _cancel_locked(jobdir: str, *, withdraw: bool) -> None:
     """Попросить службу снять прогон. ``withdraw`` — хаб уходит и не вернётся.
 
     Остановка хаба: служба должна и убить процесс, и убрать за хабом, а
@@ -1517,23 +1533,15 @@ def finish_receipt(data: bytes) -> bytes:
 
 def _retire_remote(jobdir: str) -> None:
     """Keep the holder and a digest for exact finish replay, never the input."""
-    with contextlib.suppress(OSError):
-        fd = os.open(jobdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            _cancel_job(jobdir, withdraw=True)
-            receipt = Path(jobdir) / SPOOL_RESULT
-            if (
-                receipt.is_file()
-                and (Path(jobdir) / SPOOL_SUBSCRIPTION_STARTED).is_file()
-            ):
-                with receipt.open("rb") as stream:
-                    data = stream.read(SPOOL_RESULT_MAX_BYTES + 1)
-                if len(data) <= SPOOL_RESULT_MAX_BYTES:
-                    _write_spool_file(jobdir, SPOOL_RESULT, finish_receipt(data))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    with contextlib.suppress(OSError), locked_job(jobdir) as fd:
+        _cancel_locked(jobdir, withdraw=True)
+        receipt = Path(jobdir) / SPOOL_RESULT
+        if receipt.is_file() and (Path(jobdir) / SPOOL_SUBSCRIPTION_STARTED).is_file():
+            with receipt.open("rb") as stream:
+                data = stream.read(SPOOL_RESULT_MAX_BYTES + 1)
+            if len(data) <= SPOOL_RESULT_MAX_BYTES:
+                _write_spool_file(jobdir, SPOOL_RESULT, finish_receipt(data))
+        os.fsync(fd)
 
 
 async def _await_remote_review(
@@ -1548,7 +1556,7 @@ async def _await_remote_review(
         if time.monotonic() >= deadline:
             return await _time_out(jobdir, started)
         if time.time() >= start_before and not os.path.exists(accepted):
-            _cancel_job(jobdir, withdraw=False)
+            await asyncio.to_thread(_cancel_job, jobdir, withdraw=False)
             log.info("cursor_review_expired job=%s", os.path.basename(jobdir))
             _REFUSAL.set("Cursor review start permission expired while waiting for k8")
             return None
@@ -1560,7 +1568,7 @@ async def _time_out(
     jobdir: str, started: float, *, cancelled: bool = False
 ) -> LocalRun:
     """Лимит истёк (или хаб просит снять): пишет снятие и ждёт подтверждения службы, но не вечно."""
-    _cancel_job(jobdir, withdraw=False)
+    await asyncio.to_thread(_cancel_job, jobdir, withdraw=False)
     end = time.monotonic() + RUNNER_GRACE_SEC
     answer = _read_result(jobdir)
     while answer is None and time.monotonic() < end:

@@ -671,3 +671,58 @@ def test_receipt_expires_during_final_metadata_read(tmp_path, monkeypatch):
         remote.start_with_sandbox(tmp_path, name, FIRST, TERMS, proof)
     assert clock[0] == NOW + 30
     assert not (tmp_path / name / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+
+@pytest.mark.parametrize("action", ["claim", "start"])
+@pytest.mark.parametrize("cancel_first", [True, False])
+def test_cancellation_and_link_are_serialized(
+    tmp_path, monkeypatch, action, cancel_first
+):
+    import fcntl
+    import os
+
+    name = submit(tmp_path, authority=b"fixture")
+    job = tmp_path / name
+    if action == "start":
+        assert remote.claim(tmp_path, name, FIRST, TERMS, NOW)
+    marker = (
+        local.SPOOL_CLAIMED if action == "claim" else local.SPOOL_SUBSCRIPTION_STARTED
+    )
+    check, link = remote._check_publication, os.link
+    observations = []
+
+    def after_sync(path, data):
+        deadline = check(path, data)
+        if cancel_first:
+            local._cancel_job(str(job), withdraw=False)
+            observations.append("cancel")
+        return deadline
+
+    def assert_exclusive():
+        fd = os.open(job, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    write = local._write_spool_file
+
+    def observe_cancel(folder, part, data):
+        assert part == local.SPOOL_CANCEL
+        assert_exclusive()
+        return write(folder, part, data)
+
+    def observe_link(source, target, **kwargs):
+        if target == job / marker:
+            assert_exclusive()
+            observations.append("link")
+        return link(source, target, **kwargs)
+
+    monkeypatch.setattr(local, "_write_spool_file", observe_cancel)
+    monkeypatch.setattr(remote, "_check_publication", after_sync)
+    monkeypatch.setattr(os, "link", observe_link)
+    operation = remote.claim if action == "claim" else remote.start
+    assert operation(tmp_path, name, FIRST, TERMS, NOW) is not cancel_first
+    assert observations == (["cancel"] if cancel_first else ["link"])
+    assert (job / marker).exists() is not cancel_first

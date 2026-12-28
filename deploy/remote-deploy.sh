@@ -233,30 +233,50 @@ add_drain_spool() {
   DRAIN_REQUIRED+=("$required")
 }
 
+project_source_failure() {
+  echo "drain degraded (не удалось проверить источник проектной очереди Cursor: $1)" >&2
+  return 1
+}
+
 discover_project_drain_spools() {
-  local key=HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR pid spool line file assignment
+  local key=HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR pid spool line file assignment files
   add_drain_spool "${!key:-}" 1
-  pid="$(systemctl show haiplane-hub -p MainPID --value 2>/dev/null || true)"
-  if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
-    spool="$(sudo -n cat "/proc/$pid/environ" 2>/dev/null | tr '\0' '\n' | env_value "$key" || true)"
+  if ! pid="$(systemctl show haiplane-hub -p MainPID --value 2>/dev/null)" ||
+      ! [[ "$pid" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    project_source_failure MainPID
+    return 1
+  fi
+  if [ "$pid" != 0 ]; then
+    if ! spool="$(sudo -n cat "/proc/$pid/environ" 2>/dev/null | tr '\0' '\n' | env_value "$key")"; then
+      project_source_failure environ
+      return 1
+    fi
     add_drain_spool "$spool" 1
   fi
-  spool="$(systemctl show haiplane-hub -p Environment --value 2>/dev/null |
-    tr ' ' '\n' | env_value "$key" || true)"
+  if ! spool="$(systemctl show haiplane-hub -p Environment --value 2>/dev/null |
+    tr ' ' '\n' | env_value "$key")"; then
+    project_source_failure Environment
+    return 1
+  fi
+  # Process substitution loses the exit status of systemctl. An empty,
+  # successfully read file list is distinct from an unavailable service.
+  if ! files="$(systemctl show haiplane-hub -p EnvironmentFiles --value 2>/dev/null)"; then
+    project_source_failure EnvironmentFiles
+    return 1
+  fi
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     file="${line%% (ignore_errors=*}"
     file="${file#-}"
-    if assignment="$(sudo -n cat "$file" 2>/dev/null |
+    if ! assignment="$(sudo -n cat "$file" 2>/dev/null |
       sed -n "/^[[:space:]]*$key=/s/^[[:space:]]*//p" | tail -n 1)"; then
-      if [ -n "$assignment" ]; then
-        spool="$(printf '%s\n' "$assignment" | env_value "$key")"
-      fi
-    elif [[ "$line" != *"(ignore_errors=yes)" ]] && [ -n "${DRAIN_SPOOLS[0]:-}$spool" ]; then
-      echo "drain degraded (не прочитан EnvironmentFile проектной очереди Cursor)" >&2
+      project_source_failure EnvironmentFile
       return 1
     fi
-  done < <(systemctl show haiplane-hub -p EnvironmentFiles --value 2>/dev/null || true)
+    if [ -n "$assignment" ]; then
+      spool="$(printf '%s\n' "$assignment" | env_value "$key")"
+    fi
+  done <<< "$files"
   add_drain_spool "$spool" 1
 }
 

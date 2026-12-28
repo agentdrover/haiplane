@@ -64,7 +64,7 @@ case "$1" in
         [ -z "${PROC_DB:-}" ] || printf 'HAIPLANE_HUB_DB=%s\0' "$PROC_DB"
         [ -z "${PROC_PROJECT_SPOOL:-}" ] || printf 'HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR=%s\0' "$PROC_PROJECT_SPOOL"
         ;;
-      *) cat "$2" ;;
+      *) exec cat "$2" ;;
     esac
     ;;
   /opt/haiplane-hub/venv/bin/pip)
@@ -99,6 +99,7 @@ exit 0
 
 _SYSTEMCTL = r"""#!/usr/bin/env bash
 if [ "$1" = show ]; then
+  [ "$4" != "${SHOW_FAIL:-}" ] || exit 1
   case "$*" in
     *MainPID*) echo "${MAINPID:-0}" ;;
     *EnvironmentFiles*) [ -z "${UNIT_ENVFILE:-}" ] || echo "$UNIT_ENVFILE (ignore_errors=no)" ;;
@@ -606,7 +607,8 @@ def test_failed_backup_blocks_the_restart(box, tmp_path) -> None:
         proc = box.start(**over)
         out, _ = proc.communicate(timeout=60)
         assert proc.returncode != 0, out
-        assert "backup: failed (" in out and "backup: skipped" not in out, out
+        reason = "drain degraded" if "PROC_ENV_FAIL" in over else "backup: failed ("
+        assert reason in out and "backup: skipped" not in out, out
         _no_restart(box)
 
     # --- сигнал во время снимка ---
@@ -765,3 +767,23 @@ def test_a_missing_or_broken_lock_export_stops_before_restart(box) -> None:
     assert "could not build editable" in out, out
     assert "deps: failed" in out and "restart not called" in out, out
     assert "пакетов (runtime" not in out
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["MainPID", "Environment", "EnvironmentFiles", "process", "file", "invalid_pid"],
+)
+def test_unknown_project_spool_stops_installation(box, source):
+    options = {
+        "process": {"PROC_ENV_FAIL": "1"},
+        "file": {"UNIT_ENVFILE": str(box.tmp / "unreadable.env")},
+        "invalid_pid": {"MAINPID": "unknown"},
+    }
+    proc = box.start(
+        DEPLOY_SKIP_BACKUP="1", **options.get(source, {"SHOW_FAIL": source})
+    )
+    out, _ = proc.communicate(timeout=60)
+    assert proc.returncode != 0 and "drain degraded" in out, out
+    assert not any(event.startswith(("rsync ", "restart ")) for event in box.lines())
+    assert not box.marker_file().exists()
+    assert "sekret-token-value" not in out
