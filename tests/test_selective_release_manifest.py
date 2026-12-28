@@ -89,3 +89,20 @@ def test_injection(side, path):
     snaps[oid(side)] += raw({path: entry("injected")})
     with pytest.raises(m.Refused):
         m.candidate(ref, snaps, oid("M"), oid("H"))
+
+
+def test_develop_advances_beyond_gate():
+    ref, snaps, expected = example()
+    extras = {
+        b"selective_release/engine.py": entry("tool"),
+        b"tests/fixture.py": entry("fixture"),
+        b"stable": entry("unrelated"),
+    }
+    snaps[oid("D")] = raw(m.parse(snaps[ref.gate]) | extras)
+    main, head = oid("M"), oid("H")
+    assert m.candidate(ref, snaps, main, head) == expected
+    candidate = m.parse(snaps[head])
+    for path, value in extras.items():
+        snaps[head] = raw(candidate | {path: value})
+        with pytest.raises(m.Refused):
+            m.candidate(ref, snaps, main, head)

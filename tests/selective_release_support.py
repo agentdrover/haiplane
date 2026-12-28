@@ -6,7 +6,7 @@ import dataclasses
 import hashlib
 import json
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 # Import from the standalone bundle when used by the isolated runner.
@@ -124,8 +124,14 @@ def encode(live):
     return json.dumps(fields)
 
 
+def unique_fields(pairs):
+    result = dict(pairs)
+    manifest.require(len(pairs) == len(result), "ambiguous_fields")
+    return result
+
+
 def decode(raw):
-    fields = json.loads(raw)
+    fields = json.loads(raw, object_pairs_hook=unique_fields)
     pin = fields["pin"]
     pin["anchors"] = manifest.Anchors(**pin["anchors"])
     for key in ("required_checks", "server_copies"):
@@ -148,7 +154,8 @@ def prepare(root, grant):
         disabled INTEGER NOT NULL CHECK(disabled IN (0,1)),
         resumed INTEGER NOT NULL CHECK(resumed IN (0,1) AND resumed<=disabled));
         CREATE UNIQUE INDEX single_authority ON authority((1));
-        CREATE TABLE dispatch(slot TEXT PRIMARY KEY,binding TEXT);
+        CREATE TABLE dispatch(slot TEXT PRIMARY KEY NOT NULL,binding TEXT NOT NULL);
+        CREATE TABLE observation(verified_sha TEXT NOT NULL);
         CREATE TABLE tip(branch TEXT PRIMARY KEY,sha TEXT);
         CREATE TABLE objects(sha TEXT PRIMARY KEY,parent TEXT,tree BLOB);
         CREATE TABLE fence(slot TEXT PRIMARY KEY,epoch TEXT,binding TEXT);
@@ -232,19 +239,19 @@ class Lab:
     def attest_deployment(self, sha):
         """Only an independent observation after confirmed accounting is eligible."""
         j = journal.Journal(self.root / "dispatch.db", "SIM-epoch")
-        with j.snapshot() as status, self.transaction() as tx:
-            if status[0] != "confirmed" or tx.status(j.epoch, status) == "unknown":
-                return False
-            if sha != status[2]:
-                # Loss of confirmation cancels the old decision to resume.
-                tx.db.execute("UPDATE authority SET resumed=0")
-            return (
-                tx.db.execute(
-                    "UPDATE deployment SET deployed_sha=? WHERE site=? AND project=?",
-                    (sha, "SIM-A11", policy.SITE),
-                ).rowcount
-                == 1
-            )
+        # Keep journal-before-store lock order. Its loss must not erase a revocation.
+        with ExitStack() as stack:
+            try:
+                status = stack.enter_context(j.snapshot())
+            except (sqlite3.Error, OSError, manifest.Refused):
+                status = None
+            with self.transaction() as tx:
+                try:
+                    return tx.observe(j.epoch, status, sha)
+                except (sqlite3.Error, manifest.Refused, TypeError, ValueError):
+                    # A restored deployment row alone cannot restore permission.
+                    tx.revoke_observation()
+                    return False
 
     def delivery_status(self, j):
         try:
@@ -312,6 +319,40 @@ class Tx:
         )
         return rows[0]
 
+    def revoke_observation(self):
+        # Either independent veto blocks writers, even while its peer is lost.
+        cleared = False
+        try:
+            self.db.execute("DELETE FROM observation")
+            cleared = True
+        except sqlite3.Error:
+            pass
+        try:
+            self.db.execute(
+                "UPDATE deployment SET deployed_sha=NULL "
+                "WHERE site=? AND project=? AND deployed_sha<>?",
+                ("SIM-A11", policy.SITE, oid("P")),
+            )
+        except sqlite3.Error:
+            if not cleared:
+                raise
+
+    def observe(self, epoch, snapshot, sha):
+        manifest.require(snapshot is not None and snapshot[0] == "confirmed", "early")
+        previous = self.status(epoch, snapshot)
+        manifest.require(previous != "unknown", "unknown_proof")
+        changed = self.db.execute(
+            "UPDATE deployment SET deployed_sha=? WHERE site=? AND project=?",
+            (sha, "SIM-A11", policy.SITE),
+        )
+        manifest.require(changed.rowcount == 1, "deployment_source")
+        self.db.execute("DELETE FROM observation")
+        if sha != snapshot[2] or previous != "ordinary":
+            self.db.execute("UPDATE authority SET resumed=0")
+        if sha == snapshot[2]:
+            self.db.execute("INSERT INTO observation VALUES(?)", (sha,))
+        return True
+
     def status(self, epoch, snapshot):
         disabled, resumed = self.authorization()[2:]
         phase, binding, sha = snapshot
@@ -322,6 +363,9 @@ class Tx:
             and self.dispatched() is None
             and not resumed
             and self.merged() is None
+            and self.optional_row("SELECT sha FROM objects") is None
+            and self.optional_row("SELECT verified_sha FROM observation") is None
+            and self.optional_row("SELECT slot FROM release_watch") is None
         ):
             return "ordinary"
         if (
@@ -349,7 +393,7 @@ class Tx:
         ).fetchone()
         binding, encoded, disabled, _ = self.authorization()
         view = decode(encoded)
-        actual = dict(self.db.execute("SELECT branch,sha FROM tip"))
+        actual = unique_fields(self.db.execute("SELECT branch,sha FROM tip").fetchall())
         expected = {
             view.pin.base: view.pin.main,
             view.pin.integration: view.pin.develop,
@@ -361,28 +405,37 @@ class Tx:
         ).fetchall()
         if deployment != [(oid("P"),)]:
             view = dataclasses.replace(view, receiver_closed=False)
+        if self.dispatched() is not None and self.owner() is None:
+            raise manifest.Refused("orphan_dispatch")
         if active or actual != expected:
             view = dataclasses.replace(view, exclusive=False)
         return None if disabled else binding, view
 
+    def optional_row(self, query):
+        rows = self.db.execute(query).fetchmany(2)
+        manifest.require(len(rows) <= 1, "ambiguous_proof")
+        return rows[0] if rows else None
+
     def dispatched(self):
-        row = self.db.execute(
-            "SELECT binding FROM dispatch WHERE slot=?", (policy.SLOT,)
-        ).fetchone()
-        return row[0] if row else None
+        row = self.optional_row("SELECT slot,binding FROM dispatch")
+        if row is None:
+            return None
+        manifest.require(row[0] == policy.SLOT and bool(row[1]), "invalid_dispatch")
+        return row[1]
 
     def enqueue(self, binding):
         self.db.execute("INSERT INTO dispatch VALUES(?,?)", (policy.SLOT, binding))
 
     def actual(self):
-        return self.db.execute("""SELECT t.sha,o.sha,o.parent,o.tree FROM tip t
-          JOIN objects o ON o.sha=t.sha WHERE t.branch='main'""").fetchone()
+        tip = self.optional_row("SELECT sha FROM tip WHERE branch='main'")
+        obj = self.optional_row("SELECT sha,parent,tree FROM objects")
+        return tip + obj if tip and obj else None
 
     def acquire(self, *args):
         self.db.execute("INSERT INTO fence VALUES(?,?,?)", args)
 
     def owner(self):
-        return self.db.execute("SELECT slot,epoch,binding FROM fence").fetchone()
+        return self.optional_row("SELECT slot,epoch,binding FROM fence")
 
     def apply(self, permit):
         assert permit == self.lab.grant
@@ -412,13 +465,18 @@ class Tx:
         self.db.execute("INSERT INTO state VALUES('receipt',?)", (json.dumps(obs),))
 
     def merged(self):
-        row = self.db.execute("SELECT val FROM state WHERE kind='receipt'").fetchone()
+        row = self.optional_row("SELECT val FROM state WHERE kind='receipt'")
         if row is None:
             return None
-        r = json.loads(row[0])
-        r["parents"] = tuple(r["parents"])
-        r["tree"] = bytes.fromhex(r["tree"])
-        return self.lab.mutate(engine.Receipt(**r))
+        try:
+            r = json.loads(row[0], object_pairs_hook=unique_fields)
+            manifest.require(isinstance(r["parents"], list), "invalid_parents")
+            r["parents"] = tuple(r["parents"])
+            r["tree"] = bytes.fromhex(r["tree"])
+            receipt = engine.Receipt(**r)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise manifest.Refused("invalid_receipt") from None
+        return self.lab.mutate(receipt)
 
     def credit(self, grant, receipt):
         accounting.record(self.db, grant, receipt)

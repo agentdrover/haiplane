@@ -59,19 +59,28 @@ def installed(
         or permit.pin.anchors != SIM_REFERENCE
     ):
         return False
+    key = (SITE, 3664, 1588, permit.pin.anchors.gate)
+    result = (permit.pin.pr, verified_deployed_sha)
     try:
-        observation = db.execute(
+        proof = db.execute("SELECT verified_sha FROM observation").fetchall()
+        deployment = db.execute(
             "SELECT deployed_sha FROM deployment WHERE site=? AND project=?",
             ("SIM-A11", SITE),
         ).fetchall()
+        credit = db.execute(
+            "SELECT release_pr,released_sha FROM selection WHERE "
+            "project=? AND task=? AND source_pr=? AND source_sha=?",
+            key,
+        ).fetchall()
+        watched = db.execute(
+            "SELECT project,task,source_pr,source_sha,release_pr,released_sha "
+            "FROM release_watch WHERE slot=?",
+            (SLOT,),
+        ).fetchall()
     except sqlite3.Error:
         return False
-    if observation != [(verified_deployed_sha,)]:
-        return False
-    return db.execute(
-        """SELECT 1 FROM release_watch w JOIN selection s
-      USING(project,task,source_pr,source_sha,release_pr,released_sha)
-      WHERE w.slot=? AND w.project=? AND w.task=3664 AND w.source_pr=1588
-      AND w.released_sha=? AND w.source_sha=? AND w.release_pr=?""",
-        (SLOT, SITE, verified_deployed_sha, permit.pin.anchors.gate, permit.pin.pr),
-    ).fetchall() == [(1,)]
+    return (
+        proof == deployment == [(verified_deployed_sha,)]
+        and credit == [result]
+        and watched == [(*key, *result)]
+    )

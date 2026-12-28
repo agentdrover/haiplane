@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from hub.services.selective_release import engine
+from hub.services.selective_release import accounting, engine, policy
 from tests.selective_release_support import Lab, setup_case, oid
 
 
@@ -141,3 +141,144 @@ def test_observer_can_revoke_after_resume(tmp_path, observation):
     assert not lab.ordinary_writer("normal-release")
     assert lab.resume_ordinary(j, g.operator, oid("S"))
     assert lab.watch(j, ordinary_failure=True) == "return"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["epoch", "journal", "receipt", "deployment", "authority", "fence", "observation"],
+)
+def test_revoke_while_proof_unavailable(tmp_path, fault):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    lab.disable()
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    table = "state" if fault == "receipt" else fault
+    if fault == "journal":
+        j.path.rename(tmp_path / "saved")
+    else:
+        with lab.transaction() as tx:
+            if fault == "epoch":
+                tx.db.execute("UPDATE fence SET epoch='other'")
+            else:
+                tx.db.execute(f"ALTER TABLE {table} RENAME TO saved")
+    assert not lab.attest_deployment(oid("other"))
+    if fault == "journal":
+        (tmp_path / "saved").rename(j.path)
+    else:
+        with lab.transaction() as tx:
+            if fault == "epoch":
+                tx.db.execute("UPDATE fence SET epoch=?", (j.epoch,))
+            else:
+                tx.db.execute(f"ALTER TABLE saved RENAME TO {table}")
+    assert lab.watch(j, ordinary_failure=True) == "unverified"
+    assert not lab.ordinary_writer("normal-release")
+    assert not lab.resume_ordinary(j, g.operator, oid("S"))
+    with lab.transaction() as tx:
+        assert not accounting.installed(tx.db, oid("S"), g)
+    assert lab.attest_deployment(oid("S"))
+    assert lab.delivery_status(j) == "installed"
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+
+
+def test_null_dispatch_is_not_an_empty_slot(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    with lab.transaction() as tx:
+        tx.db.execute("ALTER TABLE dispatch RENAME TO saved")
+        tx.db.execute("CREATE TABLE dispatch AS SELECT * FROM saved")
+        tx.db.execute("INSERT INTO dispatch VALUES(?,NULL)", (policy.SLOT,))
+    assert lab.watch(j, ordinary_failure=True) == "unknown"
+    assert not lab.ordinary_writer("normal-release")
+    assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
+    assert lab.calls() == 1
+
+
+@pytest.mark.parametrize("table", ["fence", "dispatch", "state", "objects", "tip"])
+def test_duplicate_proof_is_ambiguous(tmp_path, table):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    with lab.transaction() as tx:
+        tx.db.execute(f"ALTER TABLE {table} RENAME TO saved")
+        tx.db.execute(f"CREATE TABLE {table} AS SELECT * FROM saved")
+        tx.db.execute(f"INSERT INTO {table} SELECT * FROM saved")
+    assert lab.delivery_status(j) == "unknown"
+    assert engine.reconcile(j, lab.port, g) == engine.Outcome.RECONCILE
+
+
+def test_duplicate_develop_before_send(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    with lab.transaction() as tx:
+        tx.db.execute("ALTER TABLE tip RENAME TO saved")
+        tx.db.execute("CREATE TABLE tip(branch TEXT, sha TEXT)")
+        tx.db.execute("INSERT INTO tip VALUES('develop','other')")
+        tx.db.execute("INSERT INTO tip SELECT * FROM saved")
+    assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
+    assert lab.calls() == 0
+
+
+@pytest.mark.parametrize("value", ["{}", '{"parents":[]}', '{"parents":[],"tree":""}'])
+def test_broken_receipt_blocks_watch(tmp_path, value):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    with lab.transaction() as tx:
+        tx.db.execute("UPDATE state SET val=? WHERE kind='receipt'", (value,))
+    assert lab.watch(j, ordinary_failure=True) == "unknown"
+    assert not lab.ordinary_writer("normal-release")
+    assert engine.reconcile(j, lab.port, g) == engine.Outcome.RECONCILE
+
+
+def test_ambiguous_json_receipt(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    with lab.transaction() as tx:
+        tx.db.execute(
+            """UPDATE state SET val='{"merged":false,' || substr(val,2)
+               WHERE kind='receipt'"""
+        )
+    assert lab.delivery_status(j) == "unknown"
+    assert engine.reconcile(j, lab.port, g) == engine.Outcome.RECONCILE
+
+
+def test_reattestation_aborts_after_deployment_update(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    lab.disable()
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    with lab.transaction() as tx:
+        tx.db.execute(
+            "CREATE TRIGGER stop BEFORE INSERT ON observation "
+            "BEGIN SELECT RAISE(ABORT,'stand'); END"
+        )
+    assert not lab.attest_deployment(oid("S"))
+    assert lab.watch(j, ordinary_failure=True) == "unverified"
+    assert not lab.resume_ordinary(j, g.operator, oid("S"))
+
+
+def test_ready_cannot_hide_other_evidence(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    initial = j.path.read_bytes()
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    j.path.write_bytes(initial)
+    with lab.transaction() as tx:
+        tx.db.execute("DELETE FROM dispatch")
+        tx.db.execute("DELETE FROM fence")
+        tx.db.execute("DELETE FROM state")
+    assert lab.watch(j, ordinary_failure=True) == "unknown"
+    assert not lab.ordinary_writer("normal-release")
+
+
+@pytest.mark.parametrize("table", ["selection", "release_watch"])
+def test_conflicting_second_credit_blocks_install(tmp_path, table):
+    g, j, lab = setup_case(tmp_path)
+    assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+    lab.disable()
+    assert lab.attest_deployment(oid("S"))
+    assert lab.resume_ordinary(j, g.operator, oid("S"))
+    with lab.transaction() as tx:
+        tx.db.execute(f"ALTER TABLE {table} RENAME TO saved")
+        tx.db.execute(f"CREATE TABLE {table} AS SELECT * FROM saved")
+        tx.db.execute(f"UPDATE {table} SET released_sha='other' WHERE task=3664")
+        tx.db.execute(f"INSERT INTO {table} SELECT * FROM saved WHERE task=3664")
+        assert not accounting.installed(tx.db, oid("S"), g)
+    assert not lab.ordinary_writer("return")
