@@ -24,6 +24,7 @@
 # Commands (state comes from the environment):
 #   acquire       set the marker, wait for unfinished jobs, print the outcome
 #   recheck       renew, then wait again for jobs within the REMAINING budget
+#   verify        check our live marker under lock without renewing it
 #   renew-loop    renew the marker every DRAIN_RENEW_SECONDS until stopped;
 #                 prints "drain degraded (...)" if the marker could not be kept
 #                 alive
@@ -36,7 +37,11 @@
 # which the death of the caller causes under ANY uid, makes acquire/recheck
 # stop (acquire takes its own marker back) and renew-loop remove its marker.
 #
-# Outcomes, one line each, always exit 0 (a drain must never fail a deploy):
+# In ordinary mode acquire/recheck report a degraded drain without blocking
+# deploy. DRAIN_REQUIRE_IDLE=1 makes missing, expired or invalid leases,
+# timeouts and failed checks fatal. Verify always fails on loss of the marker.
+# Release is best effort. A required renewer must not revive an expired lease.
+# Outcomes:
 #   drain ok (...)          no unfinished job (or all finished in time)
 #   drain timeout (jobs)    budget spent, listed jobs still running
 #   drain degraded (why)    drain impossible or not guaranteed (no spool, no
@@ -52,7 +57,7 @@
 #   DRAIN_BUDGET_SECONDS    one budget for every wait, lock included (1800)
 #   DRAIN_DEADLINE          epoch end of that budget; set by the caller so that
 #                           acquire and recheck share ONE budget
-#   DRAIN_TTL_SECONDS       marker lifetime (2700)
+#   DRAIN_TTL_SECONDS       marker lifetime (2700, required mode 1..7200)
 #   DRAIN_RENEW_SECONDS     renewal period (TTL / 3)
 #   DRAIN_MAX_HOLD_SECONDS  the renew loop stops after this (budget + 3600)
 #   DRAIN_RENEW_LOCK_WAIT   lock wait of one renewal (20)

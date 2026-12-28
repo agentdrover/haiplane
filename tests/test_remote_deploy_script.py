@@ -313,7 +313,11 @@ def test_the_drain_runs_as_the_hub_user_with_the_deploy_state(box) -> None:
     assert proc.returncode == 0, out
     text = DEPLOY.read_text()
     assert 'sudo -n -u "$SERVICE_USER" env' in text
-    assert 'bash -c "$(cat "$REVIEW_DRAIN_SCRIPT")" review-drain' in text
+    assert 'DRAIN_PROGRAM="$(cat "$REVIEW_DRAIN_SCRIPT")" || return 1' in text
+    assert 'bash -c "$DRAIN_PROGRAM" review-drain' in text
+    assert text.index("elif load_drain_program") < text.index(
+        'start_drain_renewer "$index"'
+    )
     assert text.index("drain_step acquire") < text.index("sudo rsync")
     assert text.index("drain_step recheck") < text.index("sudo systemctl restart")
 

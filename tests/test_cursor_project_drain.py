@@ -241,3 +241,63 @@ def test_renewal_cannot_bridge_expiry_during_rename(tmp_path):
     )
     assert clock.read_text().strip() == "1003"
     assert result.returncode != 0 and not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "failure", ["empty", "unreadable", "after_acquire", "after_rsync"]
+)
+def test_required_drain_uses_one_checked_program(tmp_path, failure):
+    from tests.test_remote_deploy_script import Sandbox
+
+    box = Sandbox(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    script = box.home / "haiplane-hub-src-staging/deploy/review-drain.sh"
+    if failure == "empty":
+        script.write_text("  \n")
+    elif failure == "unreadable":
+        script.rename(script.with_suffix(".saved"))
+        script.mkdir()
+    else:
+        # Replace the staged path and create work after the successful acquisition.
+        # Each later mandatory check must still run the originally read program.
+        injection = """
+        mv "$PROC_PROJECT_SPOOL/../home/haiplane-hub-src-staging/deploy/review-drain.sh" "$PROC_PROJECT_SPOOL/saved"
+        mkdir "$PROC_PROJECT_SPOOL/job-eeeeeeeeeeeeeeee"
+        touch "$PROC_PROJECT_SPOOL/job-eeeeeeeeeeeeeeee/claimed"
+        """
+        if failure == "after_acquire":
+            script.write_text(
+                script.read_text().replace(
+                    "  KEEP_MARKER=1",
+                    '  KEEP_MARKER=1\n  if [ "$REQUIRE_IDLE" = 1 ]; then\n'
+                    + injection
+                    + "  fi",
+                )
+            )
+        else:
+            sudo = box.bin / "sudo"
+            sudo.write_text(
+                sudo.read_text().replace(
+                    "rsync) snap rsync ;;", "rsync) snap rsync\n" + injection + "  ;;"
+                )
+            )
+    try:
+        proc = box.start(
+            PROC_PROJECT_SPOOL=str(project),
+            DRAIN_BUDGET_SECONDS="2",
+            DRAIN_TTL_SECONDS="120",
+        )
+        out, _ = proc.communicate(timeout=60)
+        assert proc.returncode != 0
+        assert not any(e.startswith("restart ") for e in box.lines())
+        assert any(e.startswith("rsync ") for e in box.lines()) == (
+            failure == "after_rsync"
+        )
+        assert not (project / "draining").exists()
+        if failure.startswith("after"):
+            assert (project / "saved").is_file() and "drain timeout" in out
+        else:
+            assert "drain degraded" in out
+    finally:
+        box.conn.close()

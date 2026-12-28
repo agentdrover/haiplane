@@ -108,6 +108,16 @@ DRAIN_BUDGET_SECONDS="${DRAIN_BUDGET_SECONDS:-1800}"
 DRAIN_OWNER="${DRAIN_OWNER:-deploy-$(date +%s)-$$}"
 # ONE budget for every wait of the drain, the lock included.
 DRAIN_DEADLINE="${DRAIN_DEADLINE:-$(($(date +%s) + DRAIN_BUDGET_SECONDS))}"
+# Read once before starting any renewer. All steps, including cleanup,
+# must run the same checked program even if staging is replaced later.
+load_drain_program() {
+  [ -f "$REVIEW_DRAIN_SCRIPT" ] && [ -r "$REVIEW_DRAIN_SCRIPT" ] || return 1
+  DRAIN_PROGRAM="$(cat "$REVIEW_DRAIN_SCRIPT")" || return 1
+  [[ "$DRAIN_PROGRAM" =~ [^[:space:]] ]] || return 1
+  bash -n -c "$DRAIN_PROGRAM" 2>/dev/null || return 1
+  readonly DRAIN_PROGRAM
+}
+
 DRAIN_ON=0
 DRAIN_CHILD=""
 DRAIN_SPOOLS=()
@@ -140,7 +150,7 @@ drain_run() {
       envs+=("$name=${!name}")
     fi
   done
-  sudo -n -u "$SERVICE_USER" env "${envs[@]}" bash -c "$(cat "$REVIEW_DRAIN_SCRIPT")" review-drain "$@"
+  sudo -n -u "$SERVICE_USER" env "${envs[@]}" bash -c "$DRAIN_PROGRAM" review-drain "$@"
 }
 
 # One drain command in the BACKGROUND and a `wait`: a signal reaches the trap
@@ -345,7 +355,7 @@ add_drain_spool "$HAIPLANE_LOCAL_REVIEW_SPOOL_DIR" 0
 
 if [ -z "${DRAIN_SPOOLS[0]:-}" ]; then
   echo "drain degraded (каталог очереди не задан: нет HAIPLANE_LOCAL_REVIEW_SPOOL_DIR ни в окружении, ни в юните haiplane-hub; локальный путь, видимо, не включён)"
-elif [ -r "$REVIEW_DRAIN_SCRIPT" ]; then
+elif load_drain_program; then
   DRAIN_ON=1
   RENEW_LOG="$(mktemp)"
   LIVE_DIR="$(mktemp -d)"
@@ -357,7 +367,7 @@ elif [ -r "$REVIEW_DRAIN_SCRIPT" ]; then
     drain_step acquire "${DRAIN_SPOOLS[$index]}" "${DRAIN_REQUIRED[$index]}"
   done
 else
-  echo "drain degraded (скрипт $REVIEW_DRAIN_SCRIPT недоступен)"
+  echo "drain degraded (скрипт $REVIEW_DRAIN_SCRIPT недоступен или повреждён)"
   for required in "${DRAIN_REQUIRED[@]}"; do
     [ "$required" = 0 ] || exit 1
   done
