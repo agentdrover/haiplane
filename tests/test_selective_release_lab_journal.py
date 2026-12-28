@@ -65,7 +65,10 @@ worker.main()""".replace("EVENT", json.dumps(event))
 
     def crash(argv, **kwargs):
         p = run([*argv[:3], "-c", injector, *argv[3:]], **kwargs)
-        assert p.returncode == 48, p.stdout
+        if event == "accepted" and p.returncode == 0:
+            assert json.loads(p.stdout)["status"] == "dispatch"
+        else:
+            assert p.returncode == 48, p.stdout
         return p
 
     with monkeypatch.context() as patch:

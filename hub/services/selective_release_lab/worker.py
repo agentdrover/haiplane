@@ -2,13 +2,14 @@
 
 import os
 import sys
-import time
+import secrets
 from cryptography.exceptions import InvalidSignature
 from . import matrix
 from .protocol import (
     Doc,
     digest,
     WRITERS,
+    PROFILE,
     Denied,
     canonical,
     decode,
@@ -69,23 +70,72 @@ def transmit(book: Ledger, op: str, request: Doc, live: Doc) -> str:
         return "reserved"
     need("reserved" in book.current, "unreserved")
     same(request["permit"], book.current["reserved"])
-    book.write("sent", {"permit": request["permit"], "at": book.boot["now"]})
-    # Crash between these commits consumes the operation. No retry can enter the inbox.
-    book.write("accepted", {"request": digest(canonical(request["permit"]))})
+    book.write(
+        "sent", {"permit": request["permit"], "at": book.boot["now"], "writer": op}
+    )
+    return "dispatch"
+
+
+def receive_once(book: Ledger, request: Doc) -> str:
+    live = current(book)
+    authorized(book.boot, request, live)
+    sent = book.current["sent"]
+    same(request["permit"], sent["permit"])
+    same(request["op"], sent["writer"])
+    need(sent["at"] <= book.boot["now"], "clock")
+    book.write(
+        "accepted",
+        {
+            "request": digest(canonical(sent)),
+            "id": secrets.token_hex(16),
+            "at": book.boot["now"],
+        },
+    )
     return "sent"
 
 
 def result(book: Ledger, request: Doc) -> Doc:
     need("sent" in book.current, "unsent")
-    same(
-        book.current.get("accepted"),
-        {"request": digest(canonical(book.current["sent"]["permit"]))},
-        "unconfirmed",
-    )
+    accepted = book.current.get("accepted")
+    if accepted is None:
+        raise Denied("unconfirmed")
+    same(accepted["request"], digest(canonical(book.current["sent"])), "unconfirmed")
     proof = receipt(book.boot, request["receipt"])
-    need(proof["at"] >= book.current["sent"]["at"], "receipt")
+    same(proof["inbox_id"], accepted["id"], "receipt")
+    need(proof["at"] >= accepted["at"], "receipt")
     same(proof["epoch"], book.current["sent"]["permit"]["body"]["epoch"], "receipt")
+    if request["op"] == "renew":
+        if "merged" in book.current:
+            same(book.current["merged"], request["receipt"], "unconfirmed")
+        return proof
+    renewal = book.current.get("renewed", {})
+    if renewal.get("epoch") == book.current["live"]["epoch"] and request[
+        "receipt"
+    ] == book.current.get("merged"):
+        fresh(book.boot, renewal["at"], PROFILE["recovery"])
+    else:
+        fresh(book.boot, proof["at"], PROFILE["recovery"])
     return proof
+
+
+def renew(book: Ledger, req: Doc) -> str:
+    proof = result(book, req)
+    body = verify(book.boot, "gate", req["confirmation"])
+    fresh(book.boot, body["at"])
+    same(
+        body,
+        {
+            "event": "reconfirm",
+            "epoch": book.current["live"]["epoch"],
+            "original": digest(canonical(req["receipt"])),
+            "at": body["at"],
+        },
+    )
+    need(body["at"] > book.current.get("renewed", proof)["at"], "stale")
+    if "merged" not in book.current:
+        book.write("merged", req["receipt"])
+    book.write("renewed", body)
+    return "renewed"
 
 
 def release(book: Ledger, request: Doc) -> str:
@@ -120,10 +170,11 @@ def install(book: Ledger, request: Doc, live: Doc) -> str:
         dict(
             target,
             start=proof["at"],
+            receipt_digest=digest(canonical(request["receipt"])),
             **{"from": grant["from"], "until": grant["until"]},
         ),
     )
-    book.write("installed", dict(target, at=boot["now"]))
+    book.write("installed", dict(target, at=boot["now"], nonce=secrets.token_hex(16)))
     return "installed"
 
 
@@ -133,13 +184,20 @@ def observe(book: Ledger, request: Doc) -> str:
     installed = book.current.get("installed")
     if installed is None:
         raise Denied("not_installed")
-    same(installed["epoch"], book.current["live"]["epoch"], "revoked")
+    epoch = book.current["live"]["epoch"]
+    if installed["epoch"] != epoch:
+        same(book.current.get("renewed", {}).get("epoch"), epoch, "revoked")
     observed = verify(book.boot, "observer", request["observation"])
     fresh(book.boot, observed["at"])
     need(observed["at"] >= installed["at"], "observation")
     same(
         observed,
-        {"installation": installed, "at": observed["at"], "deployed": proof["S"]},
+        {
+            "installation": installed,
+            "at": observed["at"],
+            "deployed": proof["S"],
+            "epoch": epoch,
+        },
     )
     from .accounting import record
 
@@ -152,8 +210,10 @@ def service(book: Ledger, req: Doc) -> str:
         publish(book, req["state"])
         return "published"
     live = current(book)
-    if op in ("check", "reserve", "send"):
+    if op in ("check", "reserve", "send", *WRITERS):
         return transmit(book, op, req, live)
+    if op == "renew":
+        return renew(book, req)
     if op in ("ack", "account"):
         return release(book, req)
     if op == "install":
@@ -163,29 +223,51 @@ def service(book: Ledger, req: Doc) -> str:
     raise Denied("unsupported")
 
 
+FIELDS = {
+    **{
+        op: ("artifact", "origin", "permit")
+        for op in ("check", "reserve", "send", *WRITERS)
+    },
+    "inspect": (),
+    "matrix": ("facts",),
+    "publish": ("state",),
+    "ack": ("receipt",),
+    "renew": ("receipt", "confirmation"),
+    "account": ("receipt",),
+    "install": ("receipt", "signal", "grant"),
+    "observe": ("receipt", "observation"),
+}
+
+
+def sample(boot: Doc) -> None:
+    ask, receive = boot["clock"]
+    os.write(ask, b"?")
+    boot["now"] = integer(decode(os.read(receive, 128))["now"])
+
+
 def handle(boot: Doc, req: Doc) -> Doc:
     validate_boot(boot)
-    if req.get("op") == "matrix":
+    op = req["op"]
+    need(op in FIELDS, "unsupported")
+    expected = {"op", *FIELDS[op]}
+    need(set(req) <= expected, "binding")
+    need(set(req) == expected, "malformed")
+    if op == "matrix":
+        sample(boot)
         return matrix.check(boot, req["facts"])
     with fenced(boot) as book:
-        # Real time is sampled again inside the writer exclusion boundary.
-        if boot["system_clock"]:
-            boot["now"] = int(time.time())
-        op = req.get("op")
-        known = (
-            *WRITERS,
-            "publish",
-            "check",
-            "reserve",
-            "send",
-            "ack",
-            "account",
-            "install",
-            "observe",
-        )
-        append_lab_event(
-            "attempts", {"event": op if op in known else "invalid", "at": boot["now"]}
-        )
+        sample(boot)
+        event = "inbox" if boot["inbox"] else op
+        append_lab_event("attempts", {"event": event, "at": boot["now"]})
+        if boot["inbox"]:
+            return {"status": receive_once(book, req)}
+        if op == "inspect":
+            current(book)
+            return {
+                "status": "snapshot",
+                "inbox_id": book.current.get("accepted", {}).get("id"),
+                "installation": book.current.get("installed"),
+            }
         return {"status": service(book, req)}
 
 

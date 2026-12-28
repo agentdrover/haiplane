@@ -25,6 +25,7 @@ STREAM = {
     "reserved": "registrar",
     "sent": "registrar",
     "merged": "gateway",
+    "renewed": "gateway",
     "accepted": "inbox",
     "installed": "receiver",
 }
@@ -92,7 +93,7 @@ class Ledger:
         need(all(next(it, None) is None for it in streams.values()), "unwitnessed")
 
     def write(self, event: str, data: Doc) -> None:
-        need(event == "live" or event not in self.current, "occupied")
+        need(event in ("live", "renewed") or event not in self.current, "occupied")
         name = STREAM[event]
         entry = {"event": event, "data": data}
         append_lab_event(name, entry)

@@ -31,6 +31,7 @@ def selection():
     return dict(
         M=oid("M"),
         D=oid("D"),
+        excluded=oid("excluded"),
         H=oid("H"),
         G=oid("G"),
         tree=oid("tree"),
@@ -60,7 +61,8 @@ def selection():
 
 
 class Client:
-    def __init__(self, site, keys, pin, s):
+    def __init__(self, site, keys, pin, s, snapshot):
+        self.snapshot = snapshot
         self.site = site
         self.keys = keys
         self.pin = pin
@@ -107,6 +109,7 @@ class Client:
         proof = dict(
             pin=self.pin,
             S=self.s,
+            inbox_id=self.snapshot().get("inbox_id"),
             epoch=1,
             push=self.push(),
             actor="lab-gate",
@@ -115,6 +118,19 @@ class Client:
             at=BASE,
         )
         return dict(op=op, receipt=self.sign("gate", dict(proof, **changes)))
+
+    def renew(self, **changes):
+        q = self.result("renew", **changes)
+        q["confirmation"] = self.sign(
+            "gate",
+            dict(
+                event="reconfirm",
+                epoch=self.epoch,
+                original=hashlib.sha256(wire(q["receipt"])).hexdigest(),
+                at=self.now,
+            ),
+        )
+        return q
 
     def push(self):
         return dict(
@@ -141,13 +157,21 @@ class Client:
         q["signal"] = self.target()
         q["grant"] = self.sign(
             "installer",
-            dict(self.target(), start=BASE, **{"from": BASE - 5, "until": BASE + 295}),
+            dict(
+                self.target(),
+                start=BASE,
+                receipt_digest=hashlib.sha256(wire(q["receipt"])).hexdigest(),
+                **{"from": BASE - 5, "until": BASE + 295},
+            ),
         )
         return q
 
     def observation(self, **changes):
         data = dict(
-            installation=dict(self.target(), at=BASE), at=self.now, deployed=self.s
+            installation=self.snapshot().get("installation"),
+            epoch=self.epoch,
+            at=self.now,
+            deployed=self.s,
         )
         return dict(
             self.result("observe"),
@@ -167,7 +191,13 @@ class Rig:
         self.server = Station(
             tmp_path, public, pin, clock=lambda: self.client.now, error=error
         )
-        self.client = Client(self.server.site, keys, pin, s or oid("S"))
+        self.client = Client(
+            self.server.site,
+            keys,
+            pin,
+            s or oid("S"),
+            lambda: self.server.call({"op": "inspect"}),
+        )
         self.storage = self.server.storage
         self.db = self.storage / "account.db"
 
@@ -235,14 +265,16 @@ def graph(work):
     pin = selection()
     pin["prior"] = commit("prior")
     pin["M"] = commit("main", pin["prior"])
-    pin["D"] = commit("excluded", pin["M"])
-    pin["G"] = commit("source", pin["D"])
+    pin["excluded"] = commit("excluded", pin["M"])
+    pin["G"] = commit("source", pin["excluded"])
+    pin["D"] = commit("develop", pin["G"])
     pin["H"] = commit("select", pin["M"])
     pin["tree"] = git(work, "rev-parse", pin["H"] + "^{tree}")
     pin.update(ci_head=pin["H"], copies=[pin["H"]] * 2)
     s = commit("landed", pin["M"], pin["tree"])
-    git(work, "update-ref", "refs/heads/develop", pin["G"])
-    git(work, "update-ref", "refs/heads/main", s)
+    for branch, key in zip(pin["branches"], ("M", "D", "H"), strict=True):
+        git(work, "update-ref", "refs/heads/" + branch, pin[key])
+        assert git(work, "rev-parse", branch) == pin[key]
     return pin, s
 
 
@@ -325,7 +357,14 @@ def compare_p(root):
 
     old = ["in_prod", "not_in_prod", "not_in_prod"]
     assert probe("init") == old
-    rig.merge()
+    assert rig.run(c.state()) == "published"
+    assert rig.run(c.request("reserve")) == "reserved"
+    assert rig.run(c.request("send")) == "sent"
+    git(work, "update-ref", "refs/heads/main", s, pin["M"])
+    assert git(work, "rev-parse", "main") == s
+    assert git(work, "rev-parse", "main^") == pin["M"]
+    assert git(work, "rev-parse", "main^{tree}") == pin["tree"]
+    assert rig.run(c.result()) == "merged"
     assert rig.run(c.result("account")) == "recorded"
     assert probe("release") == old
     assert rig.run(c.installation()) == "installed"
@@ -374,7 +413,7 @@ async def read_p(phase, folder):
             await db.execute(
                 "UPDATE pipeline_merges SET released_pr=NULL,released_sha=NULL WHERE task_id IN (3664,1506)"
             )
-            g = git(root / "history", "rev-parse", "develop")
+            g = git(root / "history", "rev-parse", "develop^")
             sha = (
                 g
                 if phase == "ancestor"

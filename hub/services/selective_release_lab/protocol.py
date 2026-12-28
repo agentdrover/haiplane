@@ -86,7 +86,7 @@ def validate_boot(boot: Doc) -> None:
     }
     same({k: pin[k] for k in fixed}, fixed)
     counters = ("run", "attempt", "generation", "revision", "pr")
-    hashes = ("M", "D", "H", "tree", "G", "prior", "manifest")
+    hashes = ("excluded", "M", "D", "H", "tree", "G", "prior", "manifest")
     same(
         sorted(pin), sorted([*fixed, *counters, *hashes, "ci_head", "copies", "checks"])
     )
@@ -162,7 +162,8 @@ def receipt(boot: Doc, packet: Doc) -> Doc:
     pin = boot["pin"]
     need(
         re.fullmatch("[a-f0-9]{40}", body["S"])
-        and body["S"] not in [pin[k] for k in ("M", "D", "H", "prior", "G")],
+        and body["S"]
+        not in [pin[k] for k in ("M", "D", "H", "excluded", "prior", "G")],
         "receipt",
     )
     push = body["push"]
@@ -176,6 +177,7 @@ def receipt(boot: Doc, packet: Doc) -> Doc:
     same(
         body,
         {
+            "inbox_id": body["inbox_id"],
             "epoch": body["epoch"],
             "push": {
                 "repo": pin["repo"],
@@ -195,5 +197,5 @@ def receipt(boot: Doc, packet: Doc) -> Doc:
         },
         "receipt",
     )
-    fresh(boot, body["at"], PROFILE["recovery"])
+    integer(body["at"])
     return body

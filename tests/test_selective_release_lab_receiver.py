@@ -59,3 +59,58 @@ def test_ci_head_cannot_substitute_for_push(tmp_path):
         q["signal"]["push"][field] -= 1
         assert r.run(q) == "signal"
     assert r.events("receiver") == []
+
+
+def test_pre_signed_observation_cannot_be_replayed(tmp_path):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    before = c.observation()
+    assert r.run(before) == "not_installed"
+    assert r.run(c.installation()) == "installed"
+    assert r.run(before) == "binding"
+    assert len(r.rows("SELECT * FROM releases")) == 1
+    assert r.run(c.observation()) == "observed"
+
+
+def test_refresh_only_the_exact_result(tmp_path):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    c.now += 121
+    c.epoch += 1
+    assert r.run(c.state()) == "published"
+    assert r.run(c.result("account")) == "stale"
+    assert (
+        r.run(c.renew(S=oid("other"), push=dict(c.push(), sha=oid("other"))))
+        == "unconfirmed"
+    )
+    assert r.run(c.renew()) == "renewed"
+    assert r.run(c.result("account")) == "recorded"
+    assert r.events("registrar") == ["reserved", "sent"]
+    assert r.events("gateway") == ["merged", "renewed"]
+
+
+def test_recover_after_lost_ack_and_delayed_observer(tmp_path):
+    r = Rig(tmp_path)
+    c = r.client
+    assert r.run(c.state()) == "published"
+    assert r.run(c.request("reserve")) == "reserved"
+    assert r.run(c.request("send")) == "sent"
+    c.now += 121
+    c.epoch += 1
+    assert r.run(c.state()) == "published"
+    assert r.run(c.result()) == "stale"
+    assert r.run(c.renew()) == "renewed"
+    assert r.run(c.installation()) == "installed"
+    previous = c.observation()
+    c.now += 121
+    c.epoch += 1
+    assert r.run(c.state()) == "published"
+    assert r.run(c.observation()) == "stale"
+    assert r.run(c.renew()) == "renewed"
+    assert r.run(previous) == "stale"
+    assert r.run(c.observation()) == "observed"
+    assert r.events("registrar") == ["reserved", "sent"]
+    assert r.events("receiver") == ["installed"]
+    assert r.events("gateway") == ["merged", "renewed", "renewed"]

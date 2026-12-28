@@ -99,7 +99,7 @@ def create(db: sqlite3.Connection, pin: Doc, site: str) -> None:
             "INSERT INTO pipeline_merges(project_id,pr_number,task_id,merge_sha) VALUES(?,?,?,?)",
             [
                 (1, 1588, 3664, pin["G"]),
-                (1, 1585, 1506, pin["D"]),
+                (1, 1585, 1506, pin["excluded"]),
                 (1, 1580, 1505, pin["prior"]),
                 (2, 1588, 9300, pin["G"]),
             ],

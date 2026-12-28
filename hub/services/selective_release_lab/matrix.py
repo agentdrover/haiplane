@@ -12,7 +12,55 @@ CONTRACTS = {
 }
 
 
+def requirements(boot: Doc) -> Doc:
+    from .protocol import WRITERS, PROFILE
+    from .schema import SHA256
+
+    pin = boot["pin"]
+    return {
+        "versions": {
+            "bundle_sha256": boot["bundle"],
+            "ddl_sha256": SHA256,
+            "commit": "edb0f86bb8d9dd191a5653b9ffdc2ce0f9361483",  # pragma: allowlist secret
+        },
+        "isolation": {
+            "site": boot["site"],
+            "transport": "private-pipe",
+            "outbound": 0,
+            "key_count": 7,
+            "marker_leaks": 0,
+        },
+        "forge": {
+            "heads": [pin["M"], pin["D"], pin["H"]],
+            "tree": pin["tree"],
+            "ci": [pin["run"], pin["attempt"]],
+            "review": pin["review"],
+            "force": False,
+        },
+        "writers": {
+            "paths": WRITERS,
+            "registry": "single-use",
+            "clock": "lab-utc",
+            "limits": PROFILE,
+            "duplicate_acceptances": 0,
+        },
+        "receiver": {
+            "standalone_grant": True,
+            "automatic_installs": 0,
+            "observer": "separate-key",
+            "accepted_target": "lab-receiver",
+        },
+        "accounting": {
+            "changes": [[1, 3664, 1588, pin["G"]]],
+            "excluded": pin["excluded"],
+            "early_production": 0,
+            "extra_rows": 0,
+        },
+    }
+
+
 def check(boot: Doc, supplied: Doc) -> Doc:
+    specs = requirements(boot)
     rows = []
     for name, expected in CONTRACTS.items():
         observed = "absent"
@@ -29,9 +77,10 @@ def check(boot: Doc, supplied: Doc) -> Doc:
                         "contract": name,
                         "version": expected,
                         "pin": boot["pin"],
+                        "measurements": specs[name],
                     },
                 )
-                observed = expected
+                observed = fact["version"]
         except (Denied, KeyError, TypeError, ValueError):
             pass
         except Exception:
@@ -45,6 +94,8 @@ def check(boot: Doc, supplied: Doc) -> Doc:
                 "decision": "local_only" if observed == expected else "deny",
                 "expected": expected,
                 "observed": observed,
+                "required_fields": sorted(specs[name]),
+                "verified_fields": sorted(specs[name]) if observed == expected else [],
                 "ok": observed == expected,
             }
         )

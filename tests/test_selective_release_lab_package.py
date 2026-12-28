@@ -101,3 +101,18 @@ def test_closed_rpc_and_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", expire)
     assert r.run(r.client.state()) == "unknown"
     assert not r.events("registrar")
+
+
+def test_extra_rpc_fields_fail_closed(tmp_path):
+    r = Rig(tmp_path)
+    c = r.client
+    for req in (
+        c.state(),
+        c.result(),
+        c.result("account"),
+        c.installation(),
+        c.observation(),
+        dict(op="matrix", facts={}),
+    ):
+        assert r.run(dict(req, path="unexpected")) == "binding"
+    assert not r.events("authority")

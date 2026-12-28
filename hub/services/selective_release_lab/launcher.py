@@ -10,7 +10,11 @@ import subprocess  # nosec B404
 import sys
 import tempfile
 import time
-from typing import Callable
+import os
+from threading import Thread
+from contextlib import contextmanager
+from typing import Callable, Iterator
+
 
 from .bundle import build
 from .protocol import (
@@ -25,6 +29,31 @@ from .protocol import (
 )
 from .storage import FILES, identity
 from .schema import create
+
+
+@contextmanager
+def clock_channel(clock: Callable[[], float]) -> Iterator[tuple[int, int]]:
+    """Answer the child's one time query only after it acquires the writer lock."""
+    reader, ask = os.pipe()
+    receive, writer = os.pipe()
+
+    def supply() -> None:
+        try:
+            if os.read(reader, 1) == b"?":
+                value = int(time.time()) if clock is time.time else clock()
+                os.write(writer, canonical({"now": value}))
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    thread = Thread(target=supply, daemon=True)
+    thread.start()
+    try:
+        yield ask, receive
+    finally:
+        os.close(ask)
+        os.close(receive)
+        thread.join(timeout=1)
 
 
 class Station:
@@ -83,49 +112,62 @@ class Station:
                 "ack",
                 "account",
                 "observe",
+                "renew",
+                "inspect",
                 "matrix",
             ):
                 return {"status": "unknown"}
-            need(
-                not self.executable.is_symlink()
-                and digest(self.executable.read_bytes()) == self.bundle_hash,
-                "bundle",
-            )
-            with tempfile.TemporaryFile(dir=self.root) as channel:
-                channel.write(
-                    canonical(
-                        dict(
-                            decode(self._settings),
-                            now=int(time.time())
-                            if self.clock is time.time
-                            else self.clock(),
-                            system_clock=self.clock is time.time,
-                        )
-                    )
-                )
-                channel.seek(0)
-                # Fixed interpreter and bundle, RPC only via stdin.
-                proc = subprocess.run(  # nosec B603
-                    [
-                        sys.executable,
-                        "-I",
-                        "-B",
-                        str(self.executable),
-                        str(channel.fileno()),
-                    ],
-                    cwd=self.storage,
-                    env={},
-                    pass_fds=(channel.fileno(), self._anchor.fileno()),
-                    input=data,
-                    capture_output=True,
-                    timeout=PROFILE["timeout"],
-                    check=False,
-                )
-            if not proc.returncode and not proc.stderr:
-                result = decode(proc.stdout)
-                if result.get("status") != "unknown":
-                    return result
+            result = self._invoke_lab(data, inbox=False)
+            if result["status"] == "dispatch":
+                # A second worker alone can persist reception. Never repeat a lost transfer.
+                result = self._invoke_lab(data, inbox=True)
+                if result["status"] != "sent":
+                    self.uncertain = True
+            if result["status"] != "unknown":
+                return result
         except (OSError, ValueError, subprocess.SubprocessError, Denied):
             self.uncertain = True
         self.uncertain = True
         return {"status": "unknown"}
+
+    def _invoke_lab(self, data: bytes, *, inbox: bool) -> Doc:
+        need(
+            not self.executable.is_symlink()
+            and digest(self.executable.read_bytes()) == self.bundle_hash,
+            "bundle",
+        )
+        with (
+            tempfile.TemporaryFile(dir=self.root) as channel,
+            clock_channel(self.clock) as clock,
+        ):
+            channel.write(
+                canonical(
+                    dict(
+                        decode(self._settings),
+                        now=0,
+                        clock=clock,
+                        inbox=inbox,
+                        bundle=self.bundle_hash,
+                    )
+                )
+            )
+            channel.seek(0)
+            # Fixed interpreter and bundle, RPC only via stdin.
+            proc = subprocess.run(  # nosec B603
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(self.executable),
+                    str(channel.fileno()),
+                ],
+                cwd=self.storage,
+                env={},
+                pass_fds=(channel.fileno(), self._anchor.fileno(), *clock),
+                input=data,
+                capture_output=True,
+                timeout=PROFILE["timeout"],
+                check=False,
+            )
+        need(not proc.returncode and not proc.stderr, "unknown")
+        return decode(proc.stdout)
