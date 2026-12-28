@@ -47,6 +47,8 @@ def publish(book: Ledger, packet: Doc) -> None:
         dict(
             epoch=epoch + 1,
             last_revocation=last_revocation,
+            published_at=boot["now"],
+            challenge=secrets.token_hex(16),
             at=body["at"],
             enabled=body["enabled"] is True,
             origin_valid=body["origin_valid"] is True,
@@ -133,12 +135,13 @@ def renew(book: Ledger, req: Doc) -> str:
         body,
         {
             "event": "reconfirm",
+            "challenge": book.current["live"]["challenge"],
             "epoch": book.current["live"]["epoch"],
             "original": digest(canonical(req["receipt"])),
             "at": body["at"],
         },
     )
-    need(body["at"] >= book.current["live"]["at"], "stale")
+    need(body["at"] >= book.current["live"]["published_at"], "stale")
     need(body["at"] > book.current.get("renewed", proof)["at"], "stale")
     if "merged" not in book.current:
         book.write("merged", req["receipt"])
@@ -288,6 +291,7 @@ def handle(boot: Doc, req: Doc) -> Doc:
             current(book)
             return {
                 "status": "snapshot",
+                "challenge": book.current["live"]["challenge"],
                 "inbox_id": book.current.get("accepted", {}).get("id"),
                 "installation": book.current.get("installed"),
             }

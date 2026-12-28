@@ -216,3 +216,42 @@ def test_reconfirmation_cannot_predate_reactivation(tmp_path):
     assert r.run(too_early) == "stale"
     assert r.events("gateway") == ["merged"]
     assert r.run(c.renew()) == "renewed"
+
+
+@pytest.mark.parametrize("field", ["enabled", "origin_valid"])
+def test_delayed_reactivation_needs_new_gate_witness(tmp_path, field):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    account = c.result("account")
+    c.epoch, c.now = 2, BASE + 1
+    revoke = c.state(**{field: False})
+    c.epoch, c.now = 3, BASE + 2
+    restore = c.state()
+    c.now += 1
+    earlier = c.renew()
+    c.now = BASE + 5
+    assert r.run(revoke) == "published"
+    c.now += 1
+    before = unchanged_effects(r)
+    assert r.run(restore) == "published"
+    assert r.run(earlier) in ("binding", "stale")
+    # Even if timestamps coincide, a prior publication cannot supply this challenge.
+    wrong = c.renew()
+    wrong["confirmation"] = c.sign(
+        "gate", dict(earlier["confirmation"]["body"], at=c.now)
+    )
+    assert r.run(wrong) == "binding"
+    early = c.renew()
+    early["confirmation"] = c.sign(
+        "gate", dict(early["confirmation"]["body"], at=c.now - 1)
+    )
+    assert r.run(early) == "stale"
+    assert r.run(account) == "revoked"
+    assert r.run(c.installation()) == "revoked"
+    assert unchanged_effects(r) == before
+    assert r.run(c.renew()) == "renewed"
+    assert r.run(account) == "recorded"
+    assert r.run(c.installation()) == "installed"
+    assert r.events("registrar") == ["reserved", "sent"]
+    assert r.events("receiver") == ["installed"]

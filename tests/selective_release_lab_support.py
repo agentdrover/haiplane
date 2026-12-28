@@ -125,6 +125,7 @@ class Client:
             "gate",
             dict(
                 event="reconfirm",
+                challenge=self.snapshot().get("challenge"),
                 epoch=self.epoch,
                 original=hashlib.sha256(wire(q["receipt"])).hexdigest(),
                 at=self.now,
