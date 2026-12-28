@@ -823,7 +823,11 @@ def main() -> int:
     cfg = runner.load_config(os.environ)
     if not cfg.subscription_terms_fingerprint or cfg.scratch != SCRATCH:
         raise ValueError("dedicated Cursor terms and scratch directory are required")
-    validator = _snapshot_validator(runner, cfg) if args.public_snapshot else None
+    validator = (
+        _snapshot_validator(runner, cfg)
+        if args.project_review or args.public_snapshot
+        else None
+    )
     hub = Hub(_credential(args.credential), public_snapshot=validator)
     worker = Worker(
         args.state,

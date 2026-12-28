@@ -580,3 +580,74 @@ async def signed_worker_with_lost_finish(
     assert len(outcomes) == 2 and outcomes[0] == outcomes[1]
     assert len(runner.calls) == 1
     assert (state / folder.name / "terminal").read_text() == "delivered"
+
+
+@pytest.mark.parametrize("edge", ["claim", "input", "publication", "response"])
+async def test_sandbox_withdrawn_after_offer(wire, issue, opened, monkeypatch, edge):
+    from hub.services import epic_plan_cursor_remote as remote
+
+    job = await issue()
+    assert (await wire("next")).json() == {"job": job.name}
+    claimed = edge in ("input", "response")
+    if claimed:
+        assert (await wire("claim", job.name)).status_code == 200
+    losses = []
+
+    def withdraw():
+        losses.append(edge)
+        assert remote.heartbeat(
+            job.parent,
+            TERMS,
+            time.time(),
+            sandbox_failure="cursor_sandbox_preflight_failed",
+        )
+
+    if edge == "publication":
+        check = remote._check_publication
+
+        def withdraw_after_sync(path, data):
+            deadline = check(path, data)
+            withdraw()
+            return deadline
+
+        monkeypatch.setattr(remote, "_check_publication", withdraw_after_sync)
+    elif edge == "response":
+        read = remote.read_input
+
+        def withdraw_after_read(*args):
+            data = read(*args)
+            withdraw()
+            return data
+
+        monkeypatch.setattr(remote, "read_input", withdraw_after_read)
+    else:
+        withdraw()
+    opened.clear()
+    result = (
+        await wire("input", job.name, part="prompt")
+        if claimed
+        else await wire("claim", job.name)
+    )
+    assert losses == [edge]
+    assert result.status_code == 409 and b"prompt 1" not in result.content
+    if edge in ("claim", "input"):
+        assert not opened
+    assert (job / local.SPOOL_CLAIMED).exists() == claimed
+    assert not (job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+
+async def check_project_withdrawal(heartbeat, wire, attempt, opened, part=None):
+    from tests.cursor_sandbox_wire_support import sandbox_payload
+
+    assert (
+        await heartbeat(None, failure="cursor_sandbox_preflight_failed")
+    ).status_code == 200
+    opened.clear()
+    response = (
+        await wire("input", **attempt, part=part)
+        if part
+        else await wire("claim", **attempt)
+    )
+    assert response.status_code == 409
+    assert not opened
+    assert (await heartbeat(sandbox_payload())).status_code == 200

@@ -10,7 +10,8 @@ import json
 import logging
 import sqlite3
 import stat
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 
@@ -40,6 +41,7 @@ class Seal:
     folder: Path
     authority: bytes
     files: dict
+    ready: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
 
     def matches(self):
         try:
@@ -77,6 +79,9 @@ class Seal:
             info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
             if _regular_identity(info) != expected:
                 raise OSError("spool input changed")
+            # A heartbeat may have been withdrawn while waiting for the directory lock.
+            if self.ready is not None and not self.ready():
+                raise OSError("worker no longer ready")
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream:
                 if (

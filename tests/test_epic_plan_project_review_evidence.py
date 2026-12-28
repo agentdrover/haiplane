@@ -4,6 +4,7 @@ import sqlite3
 from dataclasses import replace
 
 import pytest
+from tests.test_cursor_queue_binding import opened  # noqa: F401
 
 from hub import config, mcp_server, repository as repo
 from hub.db import connect, fetchall
@@ -549,8 +550,15 @@ async def test_late_previous_report_prevents_new_publication(
 
 
 async def test_project_dispatch_reaches_one_canonical_report_over_the_worker_api(
-    client, db, project_review_case, tmp_path, monkeypatch
+    client,
+    db,
+    project_review_case,
+    tmp_path,
+    monkeypatch,
+    opened,  # noqa: F811
 ):
+    from tests.test_cursor_queue_binding import check_project_withdrawal
+
     case, _, _, consent = project_review_case
     await _expire_failed_code(db)
     local_spool = tmp_path / "project-spool"
@@ -666,7 +674,10 @@ async def test_project_dispatch_reaches_one_canonical_report_over_the_worker_api
     attempt = {"job": job, "nonce": "f" * 32}
     receipt = sandbox_payload(attempt=attempt)
     assert (await wire("next")).json() == {"job": job}
+    await check_project_withdrawal(heartbeat, wire, attempt, opened)
+    assert not (directory / local_reviewer.SPOOL_CLAIMED).exists()
     assert (await wire("claim", **attempt)).status_code == 200
+    await check_project_withdrawal(heartbeat, wire, attempt, opened, part="job")
     assert (await wire("input", part="snapshot", **attempt)).status_code == 409
     descriptor = await wire(
         "input",

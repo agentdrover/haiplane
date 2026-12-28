@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import hashlib
 import hmac
 import json
@@ -473,13 +474,33 @@ async def _lookup(db, path, job, project, snapshot=None):
     return await queue.lookup(db, path, job, eligible)
 
 
-async def _offer(db, path, terms, project):
-    ready = (
-        project_transport.ready_route() == project
-        if project is not None
-        else spool.sandbox_receipt(path, time.time()) is not None
+def _ready(path, terms, project):
+    if project is not None:
+        return (
+            config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT") == "1"
+            and project_transport.ready_route() == project
+        )
+    capabilities = local_reviewer.runner_capabilities(str(path))
+    return bool(
+        capabilities
+        and capabilities.subscription_remote
+        and capabilities.subscription_terms_fingerprint == terms
+        and local_reviewer.JOB_VERSION_SUBSCRIPTION in capabilities.job_versions
+        and spool.sandbox_receipt(path, time.time()) is not None
     )
-    if not ready:
+
+
+def _require_ready(path, terms, project):
+    if not _ready(path, terms, project):
+        raise _failure(409, "cursor_worker_sandbox_preflight_failed")
+
+
+def _bound(seal, path, terms, project):
+    return spool.bound(replace(seal, ready=lambda: _ready(path, terms, project)))
+
+
+async def _offer(db, path, terms, project):
+    if not _ready(path, terms, project):
         return None
     for name in await queue.candidates(db, path):
         seal = await _lookup(db, path, name, project)
@@ -487,7 +508,7 @@ async def _offer(db, path, terms, project):
             project is None and not await cursor.ordinary.may_offer(db, seal.authority)
         ):
             continue
-        with spool.bound(seal):
+        with _bound(seal, path, terms, project):
             refused = await run_in_threadpool(
                 spool._next_refusal, path / name, terms, time.time(), True
             )
@@ -499,6 +520,7 @@ async def _offer(db, path, terms, project):
                 or await cursor.ordinary.may_offer(db, seal.authority)
             )
             and await queue.offered(db, name)
+            and _ready(path, terms, project)
         ):
             return name
     return None
@@ -510,6 +532,7 @@ def _publish_claim(path, terms, op, authority, project):
             cursor.ordinary.recheck_evidence(authority)
         else:
             _project_binding(authority, project)
+        _require_ready(path, terms, project)
 
     if spool.authority_binding(path, op.job) != authority:
         raise _failure(409, "cursor_worker_approval_unavailable")
@@ -562,6 +585,9 @@ async def _input(db, path, terms, project, op, seal, public):
             _same_holder, path, op, authority
         ) or not await run_in_threadpool(seal.intact):
             raise _failure(409, "cursor_worker_input_refused")
+        _require_ready(path, terms, project)
+    # A concurrent heartbeat during commit can still veto delivery.
+    _require_ready(path, terms, project)
     return reply
 
 
@@ -570,6 +596,7 @@ async def _admit_operation(request, path, terms, project, op):
     if isinstance(op, _Next):
         job = await _offer(db, path, terms, project)
         return JSONResponse({"job": job}, headers=_NO_STORE)
+    _require_ready(path, terms, project)
     snapshot = (
         op
         if (
@@ -583,7 +610,7 @@ async def _admit_operation(request, path, terms, project, op):
     seal = await _lookup(db, path, op.job, project, snapshot)
     if seal is None:
         raise _failure(409, "cursor_worker_approval_unavailable")
-    with spool.bound(seal):
+    with _bound(seal, path, terms, project):
         if isinstance(op, _Claim):
             return await _claim(db, path, terms, project, op, seal)
         if project is None and not await cursor.ordinary.may_read_input(

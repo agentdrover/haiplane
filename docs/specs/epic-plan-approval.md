@@ -55,7 +55,10 @@ env-токены и chat-pair права решения не дают. Без я
 Для проектного воркера задаются отдельные
 `HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR` и
 `HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_WORKER_KEY`. Запускайте этот
-воркер с `--project-review`.
+воркер с `--project-review`. Этот режим автоматически включает проверку
+публичного снимка. На Hub для выдачи нужен
+`HAIPLANE_EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT=1`. Отрицательная или просроченная
+квитанция готовности блокирует новое предложение, захват и выдачу входов.
 Сначала в `HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_RUNTIME` задаются
 `hub_release_sha` и `cursor_worker_sha256`. Это режим офлайн-приёмки,
 в котором Hub принимает heartbeat и удерживает очередь закрытой для выдачи

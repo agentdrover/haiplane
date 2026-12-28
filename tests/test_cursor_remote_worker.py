@@ -508,3 +508,50 @@ async def test_monitor_refreshes_real_project_heartbeat(tmp_path, monkeypatch, s
     assert observed[-1].checked_at == now[0] and observed[-1].attempt is None
     if started:
         assert receipt["attempt"] == identity and receipt["checked_at"] == now[0] - 35
+
+
+@pytest.mark.parametrize(
+    "project,public,expected",
+    [
+        (True, False, True),
+        (True, True, True),
+        (False, True, True),
+        (False, False, False),
+    ],
+)
+def test_project_mode_enables_public_snapshot(
+    tmp_path, monkeypatch, project, public, expected
+):
+    module = worker_module
+    args = [
+        "worker",
+        "--credential",
+        "fixture",
+        "--state",
+        str(tmp_path),
+        "--account-fingerprint",
+        "a" * 64,
+    ]
+    if project:
+        args.append("--project-review")
+    if public:
+        args.append("--public-snapshot")
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(module, "_assert_de", lambda: None)
+    monkeypatch.setattr(module, "_credential", lambda p: "b" * 64)
+    cfg = SimpleNamespace(
+        subscription_terms_fingerprint="c" * 64, scratch=module.SCRATCH
+    )
+    monkeypatch.setattr(
+        module, "_runner", lambda: SimpleNamespace(load_config=lambda env: cfg)
+    )
+    sentinel = object()
+    monkeypatch.setattr(module, "_snapshot_validator", lambda *args: sentinel)
+    observed = []
+
+    async def inspect_worker(worker):
+        observed.append((worker.project_review, worker.hub.public_snapshot))
+
+    monkeypatch.setattr(module, "_serve", inspect_worker)
+    assert module.main() == 0
+    assert observed == [(project, sentinel if expected else None)]

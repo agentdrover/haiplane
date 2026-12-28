@@ -14,7 +14,7 @@ from hub.integrations import local_reviewer as local
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_cursor_remote as remote
 from hub.services.epic_plan_cursor_sandbox import SandboxReceipt
-from tests.cursor_sandbox_wire_support import sandbox_payload
+from tests.cursor_sandbox_wire_support import sandbox_payload, seed_sandbox_heartbeat
 
 NOW = 1795959600
 TERMS = "a" * 64
@@ -421,6 +421,7 @@ async def test_snapshot_reference_is_opt_in_bound_and_compatible(
     eligibility = AsyncMock(side_effect=["a" * 40, None, cursor.PublicSnapshotRefused])
     monkeypatch.setattr(cursor, "public_snapshot_commit", eligibility)
     job = await fixture_job(db, tmp_path, monkeypatch, b"fixture authority", 1)
+    seed_sandbox_heartbeat(tmp_path, TERMS, {"job": job, "nonce": FIRST})
     assert remote.claim(tmp_path, job, FIRST, TERMS, NOW)
     payload = {"action": "input", "part": "snapshot", "job": job, "nonce": FIRST}
     offered = {**headers, "Accept": cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE}
