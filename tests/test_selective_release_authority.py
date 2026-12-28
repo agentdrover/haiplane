@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import pytest
 
@@ -177,5 +177,18 @@ def test_develop_tree_required(tmp_path, fault):
     else:
         live.snapshots[d] = live.snapshots[g.pin.anchors.base]
     lab.live = live
+    assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
+    assert lab.calls() == 0
+
+
+@pytest.mark.parametrize("field", [f.name for f in fields(policy.Pin)])
+def test_missing_serialized_pin_field(tmp_path, field):
+    import json
+
+    g, j, lab = setup_case(tmp_path)
+    with lab.transaction() as tx:
+        data = json.loads(tx.authorization()[1])
+        del data["pin"][field]
+        tx.db.execute("UPDATE authority SET live=?", (json.dumps(data),))
     assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
     assert lab.calls() == 0

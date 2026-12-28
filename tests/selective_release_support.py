@@ -134,6 +134,11 @@ def unique_fields(pairs):
 def decode(raw):
     fields = json.loads(raw, object_pairs_hook=unique_fields)
     pin = fields["pin"]
+    # Pin defaults are for construction only, never for evidence on the wire.
+    manifest.require(
+        set(pin) == {field.name for field in dataclasses.fields(policy.Pin)},
+        "incomplete_pin",
+    )
     pin["anchors"] = manifest.Anchors(**pin["anchors"])
     for key in ("required_checks", "server_copies"):
         pin[key] = tuple(pin[key])
@@ -142,7 +147,9 @@ def decode(raw):
     fields["server_bytes"] = tuple(bytes.fromhex(b) for b in fields["server_bytes"])
     for key in ("parents", "checks", "completed_checks"):
         fields[key] = tuple(fields[key])
-    return policy.Live(**fields)
+    live = policy.Live(**fields)
+    manifest.require(encode(live) == raw, "noncanonical_live")
+    return live
 
 
 def prepare(root, grant):
@@ -238,27 +245,39 @@ class Lab:
         with self.transaction() as tx:
             tx.db.execute("UPDATE authority SET approval=?", (value,))
 
+    @contextmanager
+    def checked(self, j):
+        """Lock journal before store. A read that detects loss also withdraws consent."""
+        with ExitStack() as stack:
+            try:
+                snapshot = stack.enter_context(j.snapshot())
+            except (sqlite3.Error, OSError, manifest.Refused):
+                snapshot = None
+            with self.transaction() as tx:
+                try:
+                    state = tx.status(j.epoch, snapshot) if snapshot else "unknown"
+                except (sqlite3.Error, manifest.Refused, TypeError, ValueError):
+                    state = "unknown"
+                if state in ("unknown", "unverified"):
+                    tx.revoke_observation()
+                yield tx, snapshot, state
+
     def attest_deployment(self, sha):
         """Only an independent observation after confirmed accounting is eligible."""
         j = journal.Journal(self.root / "dispatch.db", "SIM-epoch")
-        # Keep journal-before-store lock order. Its loss must not erase a revocation.
-        with ExitStack() as stack:
+        with self.checked(j) as (tx, snapshot, state):
+            if state == "unknown" or snapshot[0] != "confirmed":
+                return False
             try:
-                status = stack.enter_context(j.snapshot())
-            except (sqlite3.Error, OSError, manifest.Refused):
-                status = None
-            with self.transaction() as tx:
-                try:
-                    return tx.observe(j.epoch, status, sha)
-                except (sqlite3.Error, manifest.Refused, TypeError, ValueError):
-                    # A restored deployment row alone cannot restore permission.
-                    tx.revoke_observation()
-                    return False
+                return tx.observe(state, snapshot, sha)
+            except (sqlite3.Error, manifest.Refused, TypeError, ValueError):
+                tx.revoke_observation()
+                return False
 
     def delivery_status(self, j):
         try:
-            with j.snapshot() as status, self.transaction() as tx:
-                return tx.status(j.epoch, status)
+            with self.checked(j) as (_, _, state):
+                return state
         except (sqlite3.Error, OSError, manifest.Refused, ValueError, TypeError):
             return "unknown"
 
@@ -275,13 +294,10 @@ class Lab:
 
     def resume_ordinary(self, j, operator, installed_sha):
         try:
-            with j.snapshot() as status, self.transaction() as tx:
-                if tx.authorization()[2:] != (1, 0) or operator != "SIM-operator":
+            with self.checked(j) as (tx, snapshot, state):
+                if state != "installed" or snapshot[2] != installed_sha:
                     return False
-                if (
-                    tx.status(j.epoch, status) != "installed"
-                    or status[2] != installed_sha
-                ):
+                if tx.authorization()[2:] != (1, 0) or operator != "SIM-operator":
                     return False
                 return tx.db.execute("UPDATE authority SET resumed=1").rowcount == 1
         except (sqlite3.Error, OSError, manifest.Refused, ValueError, TypeError):
@@ -290,8 +306,8 @@ class Lab:
     def ordinary_writer(self, kind):
         j = journal.Journal(self.root / "dispatch.db", "SIM-epoch")
         try:
-            with j.snapshot() as status, self.transaction() as tx:
-                if tx.status(j.epoch, status) != "ordinary":
+            with self.checked(j) as (tx, _, state):
+                if state != "ordinary":
                     return False
                 tx.db.execute("INSERT INTO state VALUES(?,?)", (kind, "active"))
             return True
@@ -322,36 +338,59 @@ class Tx:
         return rows[0]
 
     def revoke_observation(self):
-        # Invalidate the decision even if old observer records reappear.
-        # If authority itself is lost, keep an independent veto in the store.
-        cleared = False
-        for statement in (
-            "UPDATE authority SET resumed=0,attested=0",
-            "DELETE FROM observation",
+        # Stop after a verified veto. A second statement could roll back the first.
+        for update, check, args, expected in (
+            (
+                "UPDATE authority SET resumed=0,attested=0",
+                "SELECT resumed,attested FROM authority",
+                (),
+                [(0, 0)],
+            ),
+            ("DELETE FROM observation", "SELECT verified_sha FROM observation", (), []),
+            (
+                "UPDATE deployment SET deployed_sha=NULL WHERE site=? AND project=?",
+                "SELECT deployed_sha FROM deployment WHERE site=? AND project=?",
+                ("SIM-A11", policy.SITE),
+                [(None,)],
+            ),
         ):
             try:
-                self.db.execute(statement)
-                cleared = True
+                # RAISE(ROLLBACK) can end the transaction without closing the connection.
+                if not self.db.in_transaction:
+                    self.db.execute("BEGIN IMMEDIATE")
+                self.db.execute(update, args)
+                if (
+                    self.db.in_transaction
+                    and self.db.execute(check, args).fetchall() == expected
+                ):
+                    return
             except sqlite3.Error:
                 continue
-        manifest.require(cleared, "revocation_unavailable")
+        raise manifest.Refused("revocation_unavailable")
 
-    def observe(self, epoch, snapshot, sha):
-        manifest.require(snapshot is not None and snapshot[0] == "confirmed", "early")
-        previous = self.status(epoch, snapshot)
-        manifest.require(previous != "unknown", "unknown_proof")
+    def observe(self, previous, snapshot, sha):
         changed = self.db.execute(
             "UPDATE deployment SET deployed_sha=? WHERE site=? AND project=?",
             (sha, "SIM-A11", policy.SITE),
         )
         manifest.require(changed.rowcount == 1, "deployment_source")
         self.db.execute("DELETE FROM observation")
-        if sha != snapshot[2] or previous != "ordinary":
+        installed = sha == snapshot[2]
+        resumed = installed and previous == "ordinary"
+        if not resumed:
             self.db.execute(
-                "UPDATE authority SET resumed=0,attested=?", (int(sha == snapshot[2]),)
+                "UPDATE authority SET resumed=0,attested=?", (int(installed),)
             )
-        if sha == snapshot[2]:
+        if installed:
             self.db.execute("INSERT INTO observation VALUES(?)", (sha,))
+        manifest.require(
+            self.db.in_transaction
+            and self.db.execute("SELECT resumed,attested FROM authority").fetchall()
+            == [(int(resumed), int(installed))]
+            and self.db.execute("SELECT verified_sha FROM observation").fetchall()
+            == ([(sha,)] if installed else []),
+            "observation_not_saved",
+        )
         return True
 
     def status(self, epoch, snapshot):
