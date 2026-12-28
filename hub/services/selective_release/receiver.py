@@ -106,6 +106,7 @@ class Receiver:
     def _observed(self, tx: Transaction) -> Receipt | None:
         receipt = tx.merged()
         if receipt is not None:
+            validate_result(self.permit, receipt)
             require(tx.dispatched() == self.permit.binding, "unsent")
             require(
                 tx.actual()
@@ -126,11 +127,14 @@ class Receiver:
         with self.store.recovery() as tx:
             owner = tx.owner()
             require(owner == (SLOT, epoch, self.permit.binding), "unfenced")
+            # Python equality alone conflates booleans, integers and floats.
+            validate_result(self.permit, receipt)
+            fresh = self._observed(tx)
+            if fresh is None:
+                return False
             require(
-                receipt == self._observed(tx)
-                and gate_sha == self.permit.pin.anchors.gate,
+                fresh == receipt and gate_sha == self.permit.pin.anchors.gate,
                 "changed",
             )
-            validate_result(self.permit, receipt)
-            tx.credit(self.permit, receipt)
+            tx.credit(self.permit, fresh)
         return True

@@ -155,3 +155,35 @@ def test_concurrent_reconciliation(tmp_path):
         assert tx.db.execute("SELECT * FROM release_watch").fetchall() == [
             (policy.SLOT, *KEY, g.pin.pr, oid("S"))
         ]
+
+
+@pytest.mark.parametrize("field,value", [("merged", 1), ("pr", 17001.0)])
+def test_strict_reread_before_credit(tmp_path, field, value):
+    import json
+
+    g, j, lab = setup_case(tmp_path)
+    read = lab.port.observe
+    observed = []
+
+    def changed(*args):
+        original = read(*args)
+        with lab.transaction() as tx:
+            raw = tx.db.execute("SELECT val FROM state WHERE kind='receipt'").fetchone()
+            data = json.loads(raw[0])
+            observed.append(
+                (data[field] == value, type(data[field]) is not type(value))
+            )
+            data[field] = value
+            tx.db.execute(
+                "UPDATE state SET val=? WHERE kind='receipt'", (json.dumps(data),)
+            )
+        return original
+
+    lab.port.observe = changed
+    result = engine.submit(j, lab.port, g)
+    assert observed == [(True, True)]
+    assert result == engine.Outcome.RECONCILE
+    assert lab.calls() == 1 and j.read() == ("sealed", g.binding, "")
+    with lab.transaction() as tx:
+        assert rows(tx.db)[KEY] == (None, None)
+        assert tx.db.execute("SELECT * FROM release_watch").fetchall() == []

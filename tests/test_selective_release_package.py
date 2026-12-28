@@ -11,11 +11,11 @@ from tests.selective_release_support import oid
 
 P = "git:edb0f86bb8d9dd191a5653b9ffdc2ce0f9361483".removeprefix("git:")
 # Independently pinned offline fixture. T labels the canonical source inventory.
-T = "git:84bb46db73d6f10fd4f6ea65af3976e500a860d0".removeprefix("git:")
-EXPECTED = "sha256:1dd7268f846b522a3a2673b7714db6e523c07c06b7f94322cb6a3f153ad1016a".removeprefix(
+T = "git:90f6a0c856b4c63a583a58f7083c682349362cf5".removeprefix("git:")
+EXPECTED = "sha256:c8345a2c31f3ac66b78e13605ca37e686dfea04dca92603fd1cb946bec075344".removeprefix(
     "sha256:"
 )
-APPROVED_BINDING = "sha256:31086d298252e66c10a37fe2560d5b4d3b24b35e534b0632c43b7ac14bad4722".removeprefix(
+APPROVED_BINDING = "sha256:51f9b49f5aff5e275a827e7ee8669220561c8c28d11b1cd871432f942daee49c".removeprefix(
     "sha256:"
 )
 LAB_DIGEST = "sha256:b242be3f3d553b9927f6349444782835553ffecdd1faa21a353dff3988f994a5".removeprefix(
