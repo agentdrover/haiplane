@@ -341,14 +341,21 @@ def test_rollback_during_revocation(tmp_path, trigger):
         "DELETE ON observation" if trigger == "observation" else "UPDATE ON authority"
     )
     with lab.transaction() as tx:
-        tx.db.execute("ALTER TABLE fence RENAME TO saved")
+        if trigger == "authority":
+            tx.db.execute("ALTER TABLE fence RENAME TO saved")
         tx.db.execute(
             f"CREATE TRIGGER stop BEFORE {action} BEGIN SELECT RAISE(ROLLBACK,'stand'); END"
         )
     assert not lab.attest_deployment(oid("other"))
     with lab.transaction() as tx:
         tx.db.execute("DROP TRIGGER stop")
-        tx.db.execute("ALTER TABLE saved RENAME TO fence")
+        if trigger == "authority":
+            tx.db.execute("ALTER TABLE saved RENAME TO fence")
+            assert tx.db.execute("SELECT id FROM suspension").fetchall() == [(1,)]
+        else:
+            assert tx.db.execute("SELECT deployed_sha FROM deployment").fetchall() == [
+                (oid("S"),)
+            ]
     assert lab.watch(j, ordinary_failure=True) == "unverified"
     assert not lab.resume_ordinary(j, g.operator, oid("S"))
 
@@ -484,3 +491,23 @@ def test_submit_detects_temporarily_reset_journal(tmp_path):
     j.path.write_bytes(saved)
     assert lab.watch(j, ordinary_failure=True) == "unverified"
     assert lab.calls() == 1
+
+
+def test_unknown_writer_kind_blocks_send(tmp_path):
+    g, j, lab = setup_case(tmp_path)
+    assert lab.ordinary_writer("normal-release")
+    with lab.transaction() as tx:
+        tx.db.execute("ALTER TABLE state RENAME TO saved")
+        tx.db.execute("CREATE TABLE state AS SELECT * FROM saved")
+        tx.db.execute("UPDATE state SET kind=NULL")
+    assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
+    assert lab.calls() == 0
+    assert not lab.ordinary_writer("return")
+
+
+@pytest.mark.parametrize("kind", [None, "", "receipt", "unknown"])
+def test_invalid_ordinary_writer(tmp_path, kind):
+    _, _, lab = setup_case(tmp_path)
+    assert not lab.ordinary_writer(kind)
+    with lab.transaction() as tx:
+        assert tx.db.execute("SELECT * FROM state").fetchall() == []

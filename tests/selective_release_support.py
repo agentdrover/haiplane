@@ -72,6 +72,7 @@ def example():
     return a, snapshots, manifest.tree_digest(target)
 
 
+WRITERS = ("normal-release", "return", "other")
 COPIES = (b"first SIM policy", b"second SIM policy")
 
 
@@ -169,7 +170,7 @@ def prepare(root, grant):
         CREATE TABLE tip(branch TEXT PRIMARY KEY,sha TEXT);
         CREATE TABLE objects(sha TEXT PRIMARY KEY,parent TEXT,tree BLOB);
         CREATE TABLE fence(slot TEXT PRIMARY KEY,epoch TEXT,binding TEXT);
-        CREATE TABLE state(kind TEXT PRIMARY KEY,val TEXT);
+        CREATE TABLE state(kind TEXT PRIMARY KEY NOT NULL,val TEXT NOT NULL);
         CREATE TABLE selection(project TEXT,task INTEGER,source_pr INTEGER,source_sha TEXT,
               release_pr INTEGER,released_sha TEXT,PRIMARY KEY(project,task,source_pr,source_sha));
         CREATE TABLE release_watch(slot TEXT PRIMARY KEY,project TEXT,task INTEGER,source_pr INTEGER,
@@ -320,6 +321,8 @@ class Lab:
             return False
 
     def ordinary_writer(self, kind):
+        if kind not in WRITERS:
+            return False
         j = journal.Journal(self.root / "dispatch.db", "SIM-epoch")
         try:
             with self.checked(j) as (tx, _, state):
@@ -406,6 +409,7 @@ class Tx:
         return True
 
     def status(self, epoch, snapshot):
+        self.active_writers()
         disabled, resumed = self.authorization()[2:]
         phase, binding, sha = snapshot
         grant = self.lab.grant
@@ -440,10 +444,20 @@ class Tx:
             return "unverified"
         return "ordinary" if disabled and resumed else "installed"
 
+    def active_writers(self):
+        # A damaged kind (including NULL) must not disappear in a SQL predicate.
+        records = unique_fields(
+            self.db.execute("SELECT kind,val FROM state").fetchall()
+        )
+        records.pop("receipt", None)
+        manifest.require(
+            all(k in WRITERS and v == "active" for k, v in records.items()),
+            "unknown_writer",
+        )
+        return bool(records)
+
     def credentials(self):
-        active = self.db.execute(
-            "SELECT 1 FROM state WHERE kind != 'receipt'"
-        ).fetchone()
+        active = self.active_writers()
         binding, encoded, disabled, _ = self.authorization()
         view = decode(encoded)
         actual = self.tips()
