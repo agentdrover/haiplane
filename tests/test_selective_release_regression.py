@@ -418,6 +418,9 @@ def test_ignored_revocation_uses_other_veto(tmp_path):
     assert not lab.attest_deployment(oid("other"))
     with lab.transaction() as tx:
         tx.db.execute("DROP TRIGGER stop")
+        assert tx.db.execute("SELECT id FROM suspension").fetchall() == [(1,)]
+        tx.db.execute("DELETE FROM observation")
+        tx.db.execute("INSERT INTO observation VALUES(?)", (oid("S"),))
         tx.db.execute("UPDATE deployment SET deployed_sha=?", (oid("S"),))
     assert lab.watch(j, ordinary_failure=True) == "unverified"
 

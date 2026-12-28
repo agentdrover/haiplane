@@ -171,3 +171,37 @@ def test_rotated_and_rolled_back(tmp_path):
             tx.db.execute("UPDATE tip SET sha=? WHERE branch='main'", (oid("S"),))
         assert not other.ordinary_writer("return")
         assert other.calls() == 1
+
+
+@pytest.mark.parametrize("fault", ["null", "epoch", "foreign"])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_ambiguous_journal(tmp_path, fault, resumed):
+    import sqlite3
+    from contextlib import closing
+
+    g, j, lab = setup_case(tmp_path)
+    if resumed:
+        assert engine.submit(j, lab.port, g) == engine.Outcome.RECORDED
+        lab.disable()
+        assert lab.attest_deployment(oid("S"))
+        assert lab.resume_ordinary(j, g.operator, oid("S"))
+    with closing(sqlite3.connect(j.path)) as db, db:
+        db.execute("ALTER TABLE dispatch RENAME TO saved")
+        db.execute("CREATE TABLE dispatch AS SELECT * FROM saved")
+        slot, epoch = db.execute("SELECT slot,epoch FROM saved").fetchone()
+        db.execute(
+            "INSERT INTO dispatch VALUES(?,?,?,'sealed','')",
+            (
+                {"null": None, "epoch": slot, "foreign": "other"}[fault],
+                "old" if fault == "epoch" else epoch,
+                g.binding,
+            ),
+        )
+    assert lab.watch(j, ordinary_failure=True) == "unknown"
+    assert not lab.ordinary_writer("normal-release")
+    assert engine.submit(j, lab.port, g) == engine.Outcome.BLOCKED
+    assert lab.calls() == int(resumed)
+    if resumed:
+        with closing(sqlite3.connect(j.path)) as db, db:
+            db.execute("DELETE FROM dispatch WHERE phase='sealed'")
+        assert lab.watch(j, ordinary_failure=True) == "unverified"

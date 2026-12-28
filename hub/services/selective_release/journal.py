@@ -27,7 +27,7 @@ class Journal:
             pass
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("""CREATE TABLE dispatch(
-              slot TEXT PRIMARY KEY, epoch TEXT NOT NULL, binding TEXT NOT NULL,
+              slot TEXT PRIMARY KEY NOT NULL, epoch TEXT NOT NULL, binding TEXT NOT NULL,
               phase TEXT NOT NULL CHECK(phase IN ('ready','sealed','confirmed')),
               result TEXT NOT NULL)""")
             db.execute(
@@ -50,11 +50,11 @@ class Journal:
 
     def _read(self, db: sqlite3.Connection) -> tuple[str, str, str]:
         rows = db.execute(
-            "SELECT phase,binding,result FROM dispatch WHERE slot=? AND epoch=?",
-            (SLOT, self.epoch),
-        ).fetchall()
-        require(len(rows) == 1, "unknown_epoch")
-        phase, binding, result = rows[0]
+            "SELECT slot,epoch,phase,binding,result FROM dispatch"
+        ).fetchmany(2)
+        require(len(rows) == 1 and rows[0][:2] == (SLOT, self.epoch), "unknown_epoch")
+        _, _, phase, binding, result = rows[0]
+        require(all(isinstance(v, str) for v in rows[0]), "invalid_journal")
         require(phase in ("ready", "sealed", "confirmed"), "unknown_state")
         require(
             (phase == "ready") == (binding == "")
@@ -100,7 +100,10 @@ class Journal:
                 "UPDATE dispatch SET binding=?,phase='sealed' WHERE slot=? AND phase='ready'",
                 (binding, SLOT),
             )
-            require(n.rowcount == 1, "seal_conflict")
+            require(
+                n.rowcount == 1 and self._read(db) == ("sealed", binding, ""),
+                "seal_conflict",
+            )
 
     def confirm(self, binding: str, sha: str) -> None:
         with self._locked() as db:
@@ -112,4 +115,7 @@ class Journal:
                 "UPDATE dispatch SET phase='confirmed',result=? WHERE slot=? AND binding=? AND phase='sealed'",
                 (sha, SLOT, binding),
             )
-            require(n.rowcount == 1, "confirm_conflict")
+            require(
+                n.rowcount == 1 and self._read(db) == ("confirmed", binding, sha),
+                "confirm_conflict",
+            )
