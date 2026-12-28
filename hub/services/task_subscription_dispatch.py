@@ -140,7 +140,7 @@ async def reserve(db, proof, order):
     async with write_transaction(db):
         live, task = await _unused(db, proof.task_id)
         if (
-            live != proof
+            live.version != proof.version
             or order.model != proof.model
             or order.snapshot.sha != proof.sha
         ):

@@ -507,7 +507,9 @@ async def test_same_hub_review_waits_for_de_and_then_accepts_receipt(
 async def test_sandbox_drift_before_atomic_start_refuses_publication(
     tmp_path, monkeypatch, at, db
 ):
-    job = submit(tmp_path, deadline=NOW + 60, authority=b"fixture")
+    job = await fixture_job(db, tmp_path, monkeypatch, b"fixture", 1)
+    seal = await epic_plan_cursor_api._lookup(db, tmp_path, job, None)
+    assert seal
     proof = SandboxReceipt.model_validate(
         sandbox_payload(NOW, attempt={"job": job, "nonce": FIRST})
     )
@@ -549,7 +551,7 @@ async def test_sandbox_drift_before_atomic_start_refuses_publication(
         action="start", job=job, nonce=FIRST, sandbox=proof
     )
     with pytest.raises(epic_plan_cursor_api.HTTPException) as refused:
-        await epic_plan_cursor_api._start(request, tmp_path, TERMS, op)
+        await epic_plan_cursor_api._start(request, tmp_path, TERMS, op, seal)
     assert refused.value.detail == {"reason": "cursor_worker_sandbox_preflight_failed"}
     assert not (tmp_path / job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
     confirm.assert_not_awaited()

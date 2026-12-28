@@ -69,7 +69,9 @@ class Seal:
         """Pin the trusted directory and compare the opened inode before reading."""
         directory = os.open(self.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(directory, fcntl.LOCK_SH)
+            # A DB writer guards admission. Never queue behind retirement
+            # with that writer held or resume a stale read after contention.
+            fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
             parent = os.fstat(directory)
             if [parent.st_dev, parent.st_ino] != self.files[
                 "folder"
@@ -79,7 +81,7 @@ class Seal:
             info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
             if _regular_identity(info) != expected:
                 raise OSError("spool input changed")
-            # A heartbeat may have been withdrawn while waiting for the directory lock.
+            # Check the live heartbeat again immediately before open.
             if self.ready is not None and not self.ready():
                 raise OSError("worker no longer ready")
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK

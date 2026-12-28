@@ -9,6 +9,7 @@ import pytest
 from hub import epic_plan_cursor_api as api
 from hub.integrations import local_reviewer as local
 from hub.services import task_subscription_review as policy
+from tests.test_cursor_queue_binding import opened as file_events  # noqa: F401
 from tests.test_task_subscription_review import case  # noqa: F401
 from tests.test_task_subscription_review_dispatch import setup_review, wire_job
 
@@ -44,20 +45,19 @@ async def test_mixed_queue(ready, client, monkeypatch):
 @pytest.mark.parametrize("part", ["job", "prompt", "snapshot"])
 async def test_withdraw_after_read(ready, client, monkeypatch, part):
     _, call, job = await wire_job(ready, client, monkeypatch)
-    original = api.run_in_threadpool
+    original = api._read_authorized
     changes = []
 
-    async def withdraw(f, *args, **kwargs):
-        out = await original(f, *args, **kwargs)
-        if f is api._read_part:
-            assert out[0]
-            await policy.decide(
-                ready.db, ready.tid, ready.identity, "revoke", ready.proof.version
-            )
-            changes.append(True)
+    async def withdraw(*args, **kwargs):
+        out = await original(*args, **kwargs)
+        assert out[0] and not args[0].in_transaction
+        await policy.decide(
+            ready.db, ready.tid, ready.identity, "revoke", ready.proof.version
+        )
+        changes.append(True)
         return out
 
-    monkeypatch.setattr(api, "run_in_threadpool", withdraw)
+    monkeypatch.setattr(api, "_read_authorized", withdraw)
     reply = await call("input", part=part)
     assert changes == [True] and reply.status_code == 409
     assert reply.json() == {"detail": {"reason": "cursor_worker_input_refused"}}
@@ -352,3 +352,74 @@ async def test_external_evidence_lost_during_marker_fsync(
     assert bool(row["started_at"]) == (action == "start")
     assert not row["published_at"]
     ready.cloud.assert_not_awaited()
+
+
+@pytest.mark.parametrize("operation", ["next", "input", "start"])
+async def test_revoke_at_busy_input_directory(
+    ready,
+    db_dsn,
+    client,
+    monkeypatch,
+    operation,
+    file_events,  # noqa: F811
+):
+    import fcntl
+    import os
+    from hub import db as hub_db
+
+    _, call, job = await wire_job(ready, client, monkeypatch, claim=operation != "next")
+    if operation == "start":
+        for part in ("job", "prompt", "snapshot"):
+            assert (await call("input", part=part)).status_code == 200
+    other = await hub_db.connect(db_dsn)
+    fd = os.open(job, os.O_RDONLY | os.O_DIRECTORY)
+    lock = fcntl.flock
+    lock(fd, fcntl.LOCK_EX)
+    loop = asyncio.get_running_loop()
+    attempted = asyncio.Event()
+
+    def observe(target, flags):
+        if flags & fcntl.LOCK_SH and os.fstat(target).st_ino == os.fstat(fd).st_ino:
+            loop.call_soon_threadsafe(attempted.set)
+        return lock(target, flags)
+
+    monkeypatch.setattr(fcntl, "flock", observe)
+    file_events.clear()
+    pending = asyncio.create_task(
+        call(operation, **({"part": "prompt"} if operation == "input" else {}))
+    )
+    try:
+        await asyncio.wait_for(attempted.wait(), timeout=10)
+        await policy.decide(
+            other, ready.tid, ready.identity, "revoke", ready.proof.version
+        )
+    finally:
+        lock(fd, fcntl.LOCK_UN)
+        await other.close()
+        reply = await pending
+        os.close(fd)
+    assert not file_events
+    if operation == "next":
+        assert reply.json() == {"job": None}
+    else:
+        assert reply.status_code == 409
+    assert not (job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+
+@pytest.mark.parametrize("field", ["checked_at", "expires_at"])
+async def test_offset_change_invalidates_signed_version_before_submission(case, field):  # noqa: F811
+    from datetime import datetime, timezone, timedelta
+    from fastapi import HTTPException
+
+    c = case
+    proof = await policy.preview(c.db, c.tid, c.identity)
+    await policy.decide(c.db, c.tid, c.identity, "approve", proof.version)
+    await policy.check_submission(c.db, c.tid, proof.sha, proof.pr)
+    instant = datetime.fromisoformat(c.data[field])
+    c.data[field] = instant.astimezone(timezone(timedelta(hours=3))).isoformat()
+    assert policy.observation(c.tid).version != proof.version
+    with pytest.raises(HTTPException):
+        await policy.check_submission(c.db, c.tid, proof.sha, proof.pr)
+    with pytest.raises(HTTPException):
+        policy.recheck(proof)
+    assert (await policy.record(c.db, c.tid))["dispatch_id"] is None

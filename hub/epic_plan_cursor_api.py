@@ -357,17 +357,16 @@ async def _start(
     path: Path,
     terms: str,
     op: _Start,
+    seal,
     project: project_transport.ProjectRoute | None = None,
 ) -> Response:
     receipt = await _validate_sandbox(path, project, op)
     authority = await run_in_threadpool(spool.authority_binding, path, op.job)
     if not authority or not await run_in_threadpool(_same_holder, path, op, authority):
         raise _failure(409, "cursor_worker_approval_unavailable")
-    if not await run_in_threadpool(
-        spool.may_start, path, op.job, op.nonce, terms, time.time()
-    ):
-        raise _failure(409, "cursor_worker_operation_refused")
     db = getattr(request.state, "db", None) or request.app.state.db
+    if not await _read_authorized(db, path, project, seal, op, terms):
+        raise _failure(409, "cursor_worker_operation_refused")
     bound = _project_binding(authority, project) if project is not None else None
     if not await run_in_threadpool(_same_holder, path, op, authority):
         raise _failure(409, "cursor_worker_approval_unavailable")
@@ -499,6 +498,38 @@ def _bound(seal, path, terms, project):
     return spool.bound(replace(seal, ready=lambda: _ready(path, terms, project)))
 
 
+async def _read_authorized(db, path, project, seal, op, terms):
+    """Order the last grant check and input opens against committed revocation.
+
+    This short local read has no network handoff. Release the reservation on
+    SQLite's writer before generating a descriptor or consuming a start grant.
+    """
+    if db.in_transaction:
+        raise _failure(409, "cursor_worker_approval_unavailable")
+    async with write_transaction(db):
+        job = seal.folder.name
+        if await _lookup(db, path, job, project) != seal:
+            return None
+        if op is None:
+            if project is None and not await cursor.ordinary.may_offer(
+                db, seal.authority
+            ):
+                return None
+            refusal = await run_in_threadpool(
+                spool._next_refusal, seal.folder, terms, time.time(), True
+            )
+            return not refusal
+        if project is None and not await cursor.ordinary.may_read_input(
+            db, seal.authority, job, op.nonce, start=isinstance(op, _Start)
+        ):
+            return None
+        if isinstance(op, _Input):
+            return await run_in_threadpool(_read_part, path, op, terms, seal.authority)
+        return await run_in_threadpool(
+            spool.may_start, path, job, op.nonce, terms, time.time()
+        )
+
+
 async def _offer(db, path, terms, project):
     if not _ready(path, terms, project):
         return None
@@ -509,11 +540,9 @@ async def _offer(db, path, terms, project):
         ):
             continue
         with _bound(seal, path, terms, project):
-            refused = await run_in_threadpool(
-                spool._next_refusal, path / name, terms, time.time(), True
-            )
+            eligible = await _read_authorized(db, path, project, seal, None, terms)
         if (
-            not refused
+            eligible
             and await _lookup(db, path, name, project) == seal
             and (
                 project is not None
@@ -567,7 +596,10 @@ async def _input(db, path, terms, project, op, seal, public):
         and (project is not None or cursor.needs_public_snapshot(authority))
     ):
         raise _failure(409, "cursor_worker_public_snapshot_refused")
-    raw, digest = await run_in_threadpool(_read_part, path, op, terms, authority)
+    part = await _read_authorized(db, path, project, seal, op, terms)
+    if part is None:
+        raise _failure(409, "cursor_worker_input_refused")
+    raw, digest = part
     reply = (
         await _snapshot_offer(db, raw, digest, authority, project)
         if public
@@ -613,15 +645,11 @@ async def _admit_operation(request, path, terms, project, op):
     with _bound(seal, path, terms, project):
         if isinstance(op, _Claim):
             return await _claim(db, path, terms, project, op, seal)
-        if project is None and not await cursor.ordinary.may_read_input(
-            db, seal.authority, op.job, op.nonce, start=isinstance(op, _Start)
-        ):
-            raise _failure(409, "cursor_worker_input_refused")
         if isinstance(op, _Input):
             return await _input(
                 db, path, terms, project, op, seal, snapshot is not None
             )
-        reply = await _start(request, path, terms, op, project)
+        reply = await _start(request, path, terms, op, seal, project)
     if not await run_in_threadpool(seal.intact):
         raise _failure(409, "cursor_worker_operation_refused")
     return reply

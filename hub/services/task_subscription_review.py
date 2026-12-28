@@ -299,7 +299,7 @@ async def validate(db, proof, *, submitted, computed=None):
 def recheck(proof):
     """No await between this recheck and the decision it protects."""
     route_for(proof)
-    if observation(proof.task_id) != proof:
+    if observation(proof.task_id).version != proof.version:
         refuse("changed")
 
 
@@ -378,7 +378,7 @@ async def current(db, row, *, submitted, computed=None):
     if row["revoked_at"]:
         refuse("revoked")
     proof = observation(row["task_id"])
-    if proof != signed(row):
+    if proof.version != signed(row).version:
         refuse("changed")
     task = await validate(db, proof, submitted=submitted, computed=computed)
     deadline(proof, row["approved_until"])
