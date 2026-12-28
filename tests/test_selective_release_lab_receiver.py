@@ -114,3 +114,105 @@ def test_recover_after_lost_ack_and_delayed_observer(tmp_path):
     assert r.events("registrar") == ["reserved", "sent"]
     assert r.events("receiver") == ["installed"]
     assert r.events("gateway") == ["merged", "renewed", "renewed"]
+
+
+def advance_control(r, age, **changes):
+    c = r.client
+    c.now = BASE + age
+    c.epoch += 1
+    assert r.run(c.state(**changes)) == "published"
+
+
+def unchanged_effects(r):
+    return tuple(
+        (r.storage / name).read_bytes()
+        for name in ("account.db", "receiver", "observations", "registrar", "inbox")
+    )
+
+
+@pytest.mark.parametrize("field", ["enabled", "origin_valid"])
+@pytest.mark.parametrize("age", [3, 120, 121])
+def test_effects_require_current_renewal_after_revocation(tmp_path, age, field):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    account = c.result("account")
+    first = c.installation()
+    before = unchanged_effects(r)
+    advance_control(r, 1, **{field: False})
+    assert r.run(account) == "revoked"
+    assert r.run(first) == "revoked"
+    advance_control(r, age)
+    # A fresh installer grant must not revive a revoked gate receipt.
+    grant = c.installation()
+    assert r.run(account) in ("revoked", "stale")
+    assert r.run(grant) in ("revoked", "stale")
+    assert unchanged_effects(r) == before
+    assert r.events("gateway") == ["merged"]
+
+    saved = c.renew()
+    assert r.run(saved) == "renewed"
+    assert r.run(saved) == "stale"
+    assert r.run(first) == "signal"
+    assert r.run(account) == "recorded"
+    assert r.run(grant) == "installed"
+    old_observation = c.observation()
+    advance_control(r, age + 1, **{field: False})
+    assert r.run(old_observation) == "revoked"
+    advance_control(r, age + 2)
+    before = unchanged_effects(r)
+    assert r.run(saved) in ("binding", "stale")
+    assert r.run(c.observation()) in ("revoked", "stale")
+    assert r.run(account) in ("revoked", "stale")
+    assert unchanged_effects(r) == before
+    assert r.run(c.renew()) == "renewed"
+    assert r.run(old_observation) == "binding"
+    assert r.run(c.observation()) == "observed"
+    assert r.events("registrar") == ["reserved", "sent"]
+    assert r.events("receiver") == ["installed"]
+    assert r.events("observations") == ["observed"]
+
+
+@pytest.mark.parametrize("field", ["enabled", "origin_valid"])
+def test_restore_after_reactivation_cannot_drop_revocation(tmp_path, field):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    account = c.result("account")
+    empty = r.db.read_bytes()
+    assert r.run(account) == "recorded"
+    assert r.run(c.installation()) == "installed"
+    assert r.run(c.observation()) == "observed"
+    history_sql = "SELECT project_id,deployed_sha,ref,source FROM releases ORDER BY id"
+    history = r.rows(history_sql)
+    advance_control(r, 1, **{field: False})
+    advance_control(r, 2, **{field: False})
+    advance_control(r, 3)
+    assert r.run(c.renew()) == "renewed"
+    assert r.rows(history_sql) == history
+    advance_control(r, 4)
+    r.db.write_bytes(empty)
+    before = unchanged_effects(r)
+    assert r.run(account) == "revoked"
+    assert r.run(c.observation()) == "revoked"
+    assert unchanged_effects(r) == before
+    assert r.run(c.renew()) == "renewed"
+    assert r.run(account) == "recorded"
+    assert r.run(c.observation()) == "observed"
+    assert r.rows(history_sql) == history
+    assert r.events("registrar") == ["reserved", "sent"]
+    assert r.events("receiver") == ["installed"]
+
+
+def test_reconfirmation_cannot_predate_reactivation(tmp_path):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    advance_control(r, 1, origin_valid=False)
+    advance_control(r, 3)
+    too_early = c.renew()
+    body = dict(too_early["confirmation"]["body"], at=BASE + 2)
+    too_early["confirmation"] = c.sign("gate", body)
+    assert r.run(too_early) == "stale"
+    assert r.events("gateway") == ["merged"]
+    assert r.run(c.renew()) == "renewed"

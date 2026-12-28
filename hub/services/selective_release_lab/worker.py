@@ -36,11 +36,17 @@ def publish(book: Ledger, packet: Doc) -> None:
     if last is not None:
         need(last["at"] <= body["at"], "clock")
     need(integer(body["epoch"]) == epoch + 1, "generation")
+    # A routine refresh does not revoke a receipt. A later reactivation must
+    # not erase the last explicit revocation from the witnessed history.
+    last_revocation = last["last_revocation"] if last else 0
+    if body["enabled"] is not True or body["origin_valid"] is not True:
+        last_revocation = epoch + 1
     # Persist only closed values. A signed drift disables the previous approval.
     book.write(
         "live",
         dict(
             epoch=epoch + 1,
+            last_revocation=last_revocation,
             at=body["at"],
             enabled=body["enabled"] is True,
             origin_valid=body["origin_valid"] is True,
@@ -115,6 +121,7 @@ def result(book: Ledger, request: Doc) -> Doc:
         fresh(book.boot, renewal["at"], PROFILE["recovery"])
     else:
         fresh(book.boot, proof["at"], PROFILE["recovery"])
+        need(proof["epoch"] > book.current["live"]["last_revocation"], "revoked")
     return proof
 
 
@@ -131,6 +138,7 @@ def renew(book: Ledger, req: Doc) -> str:
             "at": body["at"],
         },
     )
+    need(body["at"] >= book.current["live"]["at"], "stale")
     need(body["at"] > book.current.get("renewed", proof)["at"], "stale")
     if "merged" not in book.current:
         book.write("merged", req["receipt"])
