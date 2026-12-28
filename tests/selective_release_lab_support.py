@@ -69,6 +69,7 @@ class Client:
         self.s = s
         self.now = BASE
         self.epoch = 1
+        self.challenge = None
 
     def sign(self, role, body):
         msg = wire(["LAB/1", self.site, role, body])
@@ -89,11 +90,13 @@ class Client:
         grant = {
             "pin": self.pin,
             "epoch": self.epoch,
+            "challenge": self.challenge,
             "from": BASE - 5,
             "until": BASE + 295,
         }
         origin = dict(
             version="control/1",
+            challenge=self.challenge,
             digest=self.pin["artifact"],
             epoch=self.epoch,
             at=self.now,
@@ -160,6 +163,7 @@ class Client:
             "installer",
             dict(
                 self.target(),
+                challenge=self.challenge,
                 start=BASE,
                 receipt_digest=hashlib.sha256(wire(q["receipt"])).hexdigest(),
                 **{"from": BASE - 5, "until": BASE + 295},
@@ -170,6 +174,7 @@ class Client:
     def observation(self, **changes):
         data = dict(
             installation=self.snapshot().get("installation"),
+            challenge=self.challenge,
             epoch=self.epoch,
             at=self.now,
             deployed=self.s,
@@ -203,7 +208,10 @@ class Rig:
         self.db = self.storage / "account.db"
 
     def run(self, q):
-        return self.server.call(q)["status"]
+        answer = self.server.call(q)
+        if answer["status"] == "published":
+            self.client.challenge = answer["challenge"]
+        return answer["status"]
 
     def events(self, name):
         return [

@@ -145,6 +145,7 @@ def authorized(boot: Doc, req: Doc, live: Doc) -> None:
         {
             "pin": boot["pin"],
             "epoch": live["epoch"],
+            "challenge": live["challenge"],
             "from": grant["from"],
             "until": grant["until"],
         },
@@ -158,10 +159,12 @@ def authorized(boot: Doc, req: Doc, live: Doc) -> None:
             "version": "control/1",
             "digest": digest(artifact),
             "epoch": live["epoch"],
+            "challenge": live["challenge"],
             "at": proof["at"],
         },
     )
     fresh(boot, proof["at"])
+    need(proof["at"] >= live["published_at"], "stale")
     need(live["origin_valid"] is True, "revoked")
 
 

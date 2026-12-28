@@ -255,3 +255,44 @@ def test_delayed_reactivation_needs_new_gate_witness(tmp_path, field):
     assert r.run(c.installation()) == "installed"
     assert r.events("registrar") == ["reserved", "sent"]
     assert r.events("receiver") == ["installed"]
+
+
+@pytest.mark.parametrize("field", ["enabled", "origin_valid"])
+def test_future_epoch_signatures_cannot_precede_publication(tmp_path, field):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    assert r.run(c.installation()) == "installed"
+    # Reuse the same second for signing, revoking, restoring and reconfirming.
+    c.now = BASE + 3
+    premature = c.observation(epoch=3)
+    advance_control(r, 3, **{field: False})
+    advance_control(r, 3)
+    assert r.run(c.renew()) == "renewed"
+    before = unchanged_effects(r)
+    assert r.run(premature) == "binding"
+    assert r.run(c.observation(at=BASE + 2)) == "stale"
+    assert unchanged_effects(r) == before
+    assert r.run(c.observation()) == "observed"
+    assert r.events("observations") == ["observed"]
+
+
+def test_grants_and_origin_bound_to_publication(tmp_path):
+    r = Rig(tmp_path)
+    r.merge()
+    c = r.client
+    c.now = BASE + 3
+    c.epoch = 3
+    early = c.installation()
+    early_check = c.request()
+    c.epoch = 1
+    advance_control(r, 3, enabled=False)
+    advance_control(r, 3)
+    assert r.run(c.renew()) == "renewed"
+    assert r.run(early) == "binding"
+    current = c.request()
+    for field in ("permit", "origin"):
+        assert r.run(dict(current, **{field: early_check[field]})) == "binding"
+    assert r.run(current) == "verified"
+    assert not r.events("receiver")
+    assert r.run(c.installation()) == "installed"

@@ -175,6 +175,7 @@ def install(book: Ledger, request: Doc, live: Doc) -> str:
         grant,
         dict(
             target,
+            challenge=live["challenge"],
             start=proof["at"],
             receipt_digest=digest(canonical(request["receipt"])),
             **{"from": grant["from"], "until": grant["until"]},
@@ -198,11 +199,13 @@ def confirm_observation(book: Ledger, request: Doc, proof: Doc) -> Doc:
         observed,
         {
             "installation": installed,
+            "challenge": book.current["live"]["challenge"],
             "at": observed["at"],
             "deployed": proof["S"],
             "epoch": epoch,
         },
     )
+    need(observed["at"] >= book.current["live"]["published_at"], "stale")
     return request["observation"]
 
 
@@ -295,7 +298,10 @@ def handle(boot: Doc, req: Doc) -> Doc:
                 "inbox_id": book.current.get("accepted", {}).get("id"),
                 "installation": book.current.get("installed"),
             }
-        return {"status": service(book, req)}
+        status = service(book, req)
+        if status == "published":
+            return {"status": status, "challenge": book.current["live"]["challenge"]}
+        return {"status": status}
 
 
 def restrict(event: str, args: tuple) -> None:
