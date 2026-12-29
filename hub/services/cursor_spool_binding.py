@@ -11,7 +11,7 @@ import logging
 import sqlite3
 import stat
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -42,6 +42,18 @@ class Seal:
     authority: bytes
     files: dict
     ready: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+
+    expected_nonce: str | None = field(default=None, compare=False, repr=False)
+
+    def holder_matches(self):
+        marker = self.folder / local.SPOOL_CLAIMED
+        if self.expected_nonce is not None:
+            return remote._owned(self.folder, local.SPOOL_CLAIMED, self.expected_nonce)
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return True
+        return False
 
     def matches(self):
         try:
@@ -95,13 +107,15 @@ class Seal:
                 )
             ):
                 raise OSError("spool order closed")
-            if not self.live():
-                raise OSError("spool deadline elapsed")
+            if not self.holder_matches() or not self.live():
+                raise OSError("spool attempt changed or expired")
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream:
                 if (
                     _regular_identity(os.fstat(stream.fileno())) != expected
                     or not self.intact()
+                    or not self.holder_matches()
+                    or not self.live()
                 ):
                     raise OSError("spool descriptor changed")
                 yield stream
@@ -350,7 +364,11 @@ async def lookup(db, root, name, eligible, op=None):
         return None
     if not await eligible(db, seal.authority, rows[0]):
         return None
-    return seal if await asyncio.to_thread(seal.intact) else None
+    if not await asyncio.to_thread(seal.intact):
+        return None
+    # Derive expectation from the independent record after validating the
+    # caller, never from a marker re-read after waiting in the thread pool.
+    return replace(seal, expected_nonce=op.nonce if rows[0]["holder"] else None)
 
 
 async def candidates(db, root):

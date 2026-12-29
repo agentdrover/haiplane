@@ -531,3 +531,48 @@ async def test_cancel_before_start_confirmation(ready, client, monkeypatch):
     assert (job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
     assert (await call("start")).status_code == 409
     assert len(attempted) == 1
+
+
+@pytest.mark.parametrize(
+    "operation", ["next", "claim", "renew", "input", "snapshot", "start"]
+)
+async def test_holder_replaced_before_open(
+    ready,
+    client,
+    monkeypatch,
+    operation,
+    file_events,  # noqa: F811
+):
+    _, call, job = await wire_job(
+        ready, client, monkeypatch, claim=operation not in ("next", "claim")
+    )
+    if operation == "start":
+        for part in ("job", "prompt", "snapshot"):
+            assert (await call("input", part=part)).status_code == 200
+    target = {"input": local.SPOOL_PROMPT, "snapshot": local.SPOOL_SNAPSHOT}.get(
+        operation, local.SPOOL_JOB
+    )
+    old = api.spool._open_input
+    changed = []
+
+    def replace(path, protected):
+        if path.name == target and not changed:
+            changed.append(True)
+            (job / local.SPOOL_CLAIMED).write_text("e" * 32)
+        return old(path, protected)
+
+    monkeypatch.setattr(api.spool, "_open_input", replace)
+    file_events.clear()
+    if operation in ("input", "snapshot"):
+        response = await call(
+            "input", part="prompt" if operation == "input" else "snapshot"
+        )
+    else:
+        response = await call("claim" if operation == "renew" else operation)
+    assert changed and target not in list(file_events)
+    if operation == "next":
+        assert response.json() == {"job": None}
+    else:
+        assert response.status_code == 409
+    assert (job / local.SPOOL_CLAIMED).read_text() == "e" * 32
+    assert not (job / local.SPOOL_SUBSCRIPTION_STARTED).exists()

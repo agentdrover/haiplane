@@ -508,3 +508,40 @@ def test_finish_survives_concurrent_retirement(tmp_path, monkeypatch):
     assert remote.finish(tmp_path, name, FIRST, result)
     assert raced
     assert not remote.finish(tmp_path, name, FIRST, dict(result, rc=1))
+
+
+@pytest.mark.parametrize("style", ["quoted-pair", "quoted-value", "ambiguous"])
+def test_systemd_project_target_with_spaces(tmp_path, style):
+    from tests.test_remote_deploy_script import Sandbox, _job
+
+    box = Sandbox(tmp_path)
+    current = tmp_path / "current"
+    target = tmp_path / "next cursor"
+    for name in (current, target, tmp_path / "next"):
+        name.mkdir()
+    active = _job(target)
+    key = "HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR"
+    pair = {
+        "quoted-pair": f'"{key}={target}"',
+        "quoted-value": f'{key}="{target}"',
+        "ambiguous": f"{key}={target}",
+    }[style]
+    shim = box.bin / "systemctl"
+    shim.write_text(
+        shim.read_text().replace('echo "$out"', 'echo "$out $DIRECT_ASSIGNMENT"')
+    )
+    try:
+        proc = box.start(
+            DIRECT_ASSIGNMENT=pair,
+            PROC_PROJECT_SPOOL=str(current),
+            DRAIN_BUDGET_SECONDS="2",
+        )
+        out, _ = proc.communicate(timeout=45)
+        assert proc.returncode != 0 and not box.lines()
+        assert "sekret-token-value" not in out
+        if style != "ambiguous":
+            assert "drain timeout" in out and active.name in out
+        else:
+            assert "Environment" in out
+    finally:
+        box.conn.close()

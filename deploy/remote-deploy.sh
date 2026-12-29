@@ -248,6 +248,34 @@ project_source_failure() {
   return 1
 }
 
+# Never eval unit data. Keep assignment boundaries and reject uncertain
+# encodings or a path split across unquoted words before touching any spool.
+unit_project_spool() {
+  "${BACKUP_PYTHON:-/opt/haiplane-hub/venv/bin/python}" -I -B -c '
+import re, shlex, sys
+key = sys.argv[1]
+raw = sys.stdin.read()
+if key not in raw:
+    sys.exit(0)
+if "\\" in raw or len(raw.splitlines()) != 1:
+    sys.exit(1)
+try:
+    words = shlex.split(raw, comments=False, posix=True)
+except ValueError:
+    sys.exit(1)
+values = []
+for word in words:
+    name, eq, value = word.partition("=")
+    if not eq or not re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*", name):
+        sys.exit(1)
+    if name == key:
+        values.append(value)
+if len(values) != 1 or any(ord(c) < 32 for c in values[0]):
+    sys.exit(1)
+sys.stdout.write(values[0])
+' "$1" 2>/dev/null
+}
+
 discover_project_drain_spools() {
   local key=HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR pid spool line file assignment files
   add_drain_spool "${!key:-}" 1
@@ -264,7 +292,7 @@ discover_project_drain_spools() {
     add_drain_spool "$spool" 1
   fi
   if ! spool="$(systemctl show haiplane-hub -p Environment --value 2>/dev/null |
-    tr ' ' '\n' | env_value "$key")"; then
+    unit_project_spool "$key")"; then
     project_source_failure Environment
     return 1
   fi
