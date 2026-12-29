@@ -304,6 +304,20 @@ def test_separation():
         "operator": ["contract_mismatch"],
     }
 
+    # Unlike author and platform admin, the controller has its own evidence.
+    for field in ("subject", "issuer", "checker"):
+        doc = example()
+        admin = doc["records"][0]
+        actor = admin[field]
+        admin[field] = admin["controller"]
+        for assignment in doc["records"][:3]:
+            assignment["controller"] = actor
+        if field == "checker":
+            for row in doc["records"][1:]:
+                row["checker"] = "other-checker"
+        affected = IDS if field == "checker" else IDS[:3]
+        assert reasons(read(doc)) == {key: ["contract_mismatch"] for key in affected}
+
     # Whitespace disqualifies a binding, but must not implicate another role.
     for field, actor in (
         ("subject", "service-1"),

@@ -308,7 +308,8 @@ def conflicts(ref, groups):
     bad = set()
     # Global participants have no row of their own. Attribute a collision
     # to the positions carrying the conflicting role, not all appointments.
-    for name in PARTIES:
+    # Each set supplies its own controller through the appointment rows.
+    for name in PARTIES - {"controller"}:
         roles[ref[name]].setdefault(name, set())
     for key in SOURCES:
         for row in groups.get(key, ()):
