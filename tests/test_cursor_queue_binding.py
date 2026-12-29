@@ -152,6 +152,7 @@ def legacy(root):
 
 async def test_order_identity(tmp_path, wire, opened):
     path = legacy(tmp_path)
+    seed_sandbox_heartbeat(tmp_path, TERMS, {"job": path.name, "nonce": NONCE})
     opened.clear()
     os.close(os.open(path / INPUTS[0], os.O_RDONLY))
     with open(path / INPUTS[1], "rb") as stream:
@@ -159,6 +160,7 @@ async def test_order_identity(tmp_path, wire, opened):
     assert (path / INPUTS[2]).read_bytes()
     assert sorted(opened) == sorted(INPUTS)
     opened.clear()
+    assert (await wire("next")).json() == {"job": None}
     reply = await wire("claim", path.name)
     assert (reply.status_code, opened, (path / local.SPOOL_CLAIMED).exists()) == (
         409,
@@ -268,10 +270,19 @@ async def test_publish_boundary(issue, wire, db, tmp_path, monkeypatch):
     from hub.db import fetchall
 
     saved = binding._persist
+    discover = binding.candidates
+    observed = []
+
+    async def trace(conn, root):
+        observed.append(root)
+        return await discover(conn, root)
+
+    monkeypatch.setattr(binding, "candidates", trace)
     sequence = []
 
     async def pause(path, connection, values):
         folder = tmp_path / values[0]
+        seed_sandbox_heartbeat(tmp_path, TERMS, {"job": folder.name, "nonce": NONCE})
         assert not (folder / local.SPOOL_JOB).exists()
         assert (await wire("next")).json() == {"job": None}
         if not sequence:
@@ -289,6 +300,7 @@ async def test_publish_boundary(issue, wire, db, tmp_path, monkeypatch):
             with pytest.raises(OSError):
                 await issue()
     assert sequence == ["before", "after"]
+    assert observed == [tmp_path] * 3
     with pytest.raises(OSError):
         await issue(2, identity=1)
     with pytest.raises(OSError):
@@ -651,3 +663,65 @@ async def check_project_withdrawal(heartbeat, wire, attempt, opened, part=None):
     assert response.status_code == 409
     assert not opened
     assert (await heartbeat(sandbox_payload())).status_code == 200
+
+
+@pytest.mark.parametrize("action", ["next", "claim", "input", "start"])
+async def test_service_file_cannot_open_another_input(
+    issue, wire, opened, action, monkeypatch
+):
+    a, b = await issue(1), await issue(2)
+    auth, foreign = a / local.SPOOL_SUBSCRIPTION_AUTHORITY, b / local.SPOOL_JOB
+    auth.unlink()
+    os.link(foreign, auth)
+    hits = []
+    original = os.open
+
+    def observe(path, *args, **kwargs):
+        if path == auth:
+            hits.append(auth)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", observe)
+    opened.clear()
+    if action == "next":
+        assert (await wire(action)).json() == {"job": None}
+    else:
+        fields = {"part": "job"} if action == "input" else {}
+        assert (await wire(action, a.name, **fields)).status_code == 409
+    assert not hits and not opened
+    assert not (a / local.SPOOL_CLAIMED).exists()
+    assert not (a / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+
+@pytest.mark.parametrize("action", ["claim", "start"])
+async def test_fence_after_marker_lock(issue, wire, monkeypatch, action):
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock
+
+    folder = await issue()
+    marker = local.SPOOL_CLAIMED
+    if action == "start":
+        assert (await wire("claim", folder.name)).status_code == 200
+        monkeypatch.setattr(cursor, "publication_current", AsyncMock(return_value=True))
+        monkeypatch.setattr(
+            cursor, "authorize_remote_send", AsyncMock(return_value=True)
+        )
+        marker = local.SPOOL_SUBSCRIPTION_STARTED
+    original = local.locked_job
+    changed = []
+
+    @contextmanager
+    def change_before_lock(path):
+        with original(path) as fd:
+            if not changed:
+                changed.append(True)
+                if action == "claim":
+                    (folder / local.SPOOL_PROMPT).write_bytes(b"changed")
+                else:
+                    (folder / local.SPOOL_CLAIMED).write_bytes(b"2" * 32)
+            yield fd
+
+    monkeypatch.setattr(local, "locked_job", change_before_lock)
+    reply = await wire(action, folder.name)
+    assert changed and reply.status_code == 409
+    assert not (folder / marker).exists()

@@ -129,13 +129,26 @@ def sandbox_may_start(spool: Path, receipt: SandboxReceipt | None, now: float) -
     return receipt == sandbox_receipt(spool, now)
 
 
-def authority_binding(spool: Path, job: str) -> bytes | None:
-    path = _directory(spool, job)
+def authority_binding(spool: Path, job: str, *, finish: bool = False) -> bytes | None:
+    path = _finish_directory(spool, job) if finish else _directory(spool, job)
     return (
         _read(path / spool_protocol.SPOOL_SUBSCRIPTION_AUTHORITY, 4096)
         if path
         else None
     )
+
+
+def _finish_directory(spool: Path, job: str) -> Path | None:
+    """Only finish may consult a receipt moved after operator reconciliation."""
+    if not _JOB_NAME.fullmatch(job):
+        return None
+    if _present(spool / job):
+        return _directory(spool, job)
+    settled = spool / ("settled-" + job)
+    try:
+        return settled if stat.S_ISDIR(settled.lstat().st_mode) else None
+    except OSError:
+        return None
 
 
 def _directory(spool: Path, job: str) -> Path | None:
@@ -157,7 +170,19 @@ def _open_input(path: Path, protected: bool):
     seal = _SEAL.get()
     if protected and seal is not None:
         return seal.open_input(path)
-    return os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    # Authority, heartbeat and holder files must never alias a queued input.
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("invalid spool file")
+    stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    try:
+        opened = os.fstat(stream.fileno())
+        if opened.st_nlink != 1 or not os.path.samestat(info, opened):
+            raise OSError("spool file replaced")
+        return stream
+    except BaseException:
+        stream.close()
+        raise
 
 
 def _input(path: Path, limit: int) -> tuple[bytes | None, str]:
@@ -206,7 +231,17 @@ def _check_publication(path: Path, data: bytes) -> float | None:
     return metadata["start_before"]
 
 
-def _link_marker(scratch, path, deadline, before_link):
+def _fence_locked_marker(path, data):
+    job = path.parent
+    if not _permitted(job / spool_protocol.SPOOL_JOB):
+        raise OSError("spool order changed while waiting")
+    if path.name == _STARTED and not _owned(
+        job, spool_protocol.SPOOL_CLAIMED, data.decode("ascii")
+    ):
+        raise OSError("spool holder changed while waiting")
+
+
+def _link_marker(scratch, path, data, deadline, before_link):
     if deadline is None:  # A late result is still receivable after cancellation.
         os.link(scratch, path, follow_symlinks=False)
         return
@@ -219,6 +254,7 @@ def _link_marker(scratch, path, deadline, before_link):
         _sandbox_lock(path.parent.parent) if guarded_claim else contextlib.nullcontext()
     )
     with readiness, spool_protocol.locked_job(path.parent):
+        _fence_locked_marker(path, data)
         if before_link is not None:
             before_link()
         if _present(path.parent / spool_protocol.SPOOL_CANCEL) or _present(
@@ -245,7 +281,7 @@ def _publish_once(
             os.fsync(stream.fileno())
         # Resolve every potentially blocking read before the last clock checks.
         deadline = _check_publication(path, data)
-        _link_marker(scratch, path, deadline, before_link)
+        _link_marker(scratch, path, data, deadline, before_link)
         parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(parent)
@@ -481,7 +517,7 @@ def is_running(spool: Path, job: str, nonce: str) -> bool:
 
 
 def finish(spool: Path, job: str, nonce: str, result: dict[str, Any]) -> bool:
-    path = _directory(spool, job)
+    path = _finish_directory(spool, job)
     if path is None or not _owned(path, _STARTED, nonce):
         return False
     data = json.dumps(
@@ -491,6 +527,9 @@ def finish(spool: Path, job: str, nonce: str, result: dict[str, Any]) -> bool:
         return False
     receipt = path / spool_protocol.SPOOL_RESULT
     recorded = _read(receipt, RESULT_CAP)
+    if path.name != job:
+        # Archives are immutable. No late creation or change of status.
+        return recorded == spool_protocol.finish_receipt(data)
     if recorded is not None:
         return recorded in (data, spool_protocol.finish_receipt(data))
     if (

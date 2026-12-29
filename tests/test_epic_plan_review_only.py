@@ -331,6 +331,9 @@ async def _worker_job(
         )
         assert descriptor.status_code == snapshot_status, descriptor.text
         if restore_snapshot_route is not None:
+            assert (await call("claim", **holder)).status_code == 503
+            stranger = dict(holder, nonce="f" * 32)
+            assert (await call("claim", **stranger)).status_code == 409
             await restore_snapshot_route()
             assert (await call("claim", **holder)).status_code == 200
             descriptor = await call(

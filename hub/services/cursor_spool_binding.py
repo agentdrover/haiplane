@@ -46,11 +46,9 @@ class Seal:
     def matches(self):
         try:
             return (
-                remote.authority_binding(self.folder.parent, self.folder.name)
+                _registered_directory(self.folder, self.files)
+                and remote.authority_binding(self.folder.parent, self.folder.name)
                 == self.authority
-                and self.files["folder"] == _folder_id(self.folder)
-                and self.files["authority"]
-                == _identity(self.folder / local.SPOOL_SUBSCRIPTION_AUTHORITY)
             )
         except (OSError, KeyError, TypeError):
             return False
@@ -105,6 +103,12 @@ class Seal:
             )
         except (OSError, KeyError, TypeError, ValueError):
             return False
+
+
+def _registered_directory(folder, files):
+    return files["folder"] == _folder_id(folder) and files["authority"] == _identity(
+        folder / local.SPOOL_SUBSCRIPTION_AUTHORITY
+    )
 
 
 def _folder_id(folder):
@@ -173,23 +177,29 @@ def publisher(
     return seal
 
 
-async def lookup(db, root, name, eligible):
-    authority = await asyncio.to_thread(remote.authority_binding, root, name)
-    if not authority:
+def _registered_seal(root, name, row):
+    try:
+        files = json.loads(row["files"])
+        folder = root / name
+        if not _registered_directory(folder, files):
+            return None
+        authority = remote.authority_binding(root, name)
+        if not authority or sha256(authority).hexdigest() != row["authority_hash"]:
+            return None
+        seal = Seal(folder, authority, files)
+        return seal if seal.intact() else None
+    except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+async def lookup(db, root, name, eligible):
     rows = await storage.fetchall(
-        db,
-        "SELECT * FROM cursor_spool_jobs WHERE job=? AND authority_hash=?",
-        (name, sha256(authority).hexdigest()),
+        db, "SELECT * FROM cursor_spool_jobs WHERE job=?", (name,)
     )
     if not rows:
         return None
-    row = rows[0]
-    if not await eligible(db, authority, row):
-        return None
-    try:
-        seal = Seal(root / name, authority, json.loads(row["files"]))
-    except (ValueError, TypeError):
+    seal = await asyncio.to_thread(_registered_seal, root, name, rows[0])
+    if not seal or not await eligible(db, seal.authority, rows[0]):
         return None
     return seal if await asyncio.to_thread(seal.intact) else None
 

@@ -189,6 +189,15 @@ async def pending_peer(c, job, monkeypatch):
     )
     a = SimpleNamespace(tid=tid, db=c.db, data=data, identity=c.identity, route=c.route)
     await setup_review(a, monkeypatch, job.parent)
+    from dataclasses import replace
+    from hub.services import review_dispatch
+
+    a.order = replace(
+        a.order, snapshot=replace(a.order.snapshot, data=b"second archive")
+    )
+    monkeypatch.setattr(
+        review_dispatch, "prepare_review_order", AsyncMock(return_value=a.order)
+    )
     request, first = await stage_job(a, monkeypatch)
     # B was offered once before this worker arrived. Queue rotation must prefer A.
     assert await queue.offered(c.db, job.name)
@@ -221,7 +230,47 @@ async def test_signed_queue_report(ready, client, tmp_path, monkeypatch, restart
     await drive_worker(ready, client, tmp_path, monkeypatch, "pair", restart)
 
 
-async def drive_worker(ready, client, tmp_path, monkeypatch, mode, restart=0):  # noqa: F811
+@pytest.mark.parametrize("loss", ["claim", "start", "finish", "ambiguous"])
+async def test_two_orders_across_hub_restart(
+    ready,  # noqa: F811
+    client,
+    tmp_path,
+    monkeypatch,
+    db_dsn,
+    loss,
+):
+    await drive_worker(ready, client, tmp_path, monkeypatch, loss, db_dsn=db_dsn)
+
+
+async def after_restart(db_dsn, new_worker, mode):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from hub import db as store, epic_plan_cursor_api
+
+    fresh = FastAPI()
+    fresh.include_router(epic_plan_cursor_api.router)
+    fresh.state.db = await store.connect(db_dsn)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=fresh), base_url="http://test"
+        ) as transport:
+            if mode != "ambiguous":
+                await new_worker(transport).tick()
+            await new_worker(transport).tick()
+    finally:
+        await fresh.state.db.close()
+
+
+async def drive_worker(
+    ready,  # noqa: F811
+    client,
+    tmp_path,
+    monkeypatch,
+    mode,
+    restart=0,
+    *,
+    db_dsn=None,
+):
     from tests.test_cursor_remote_worker import worker_module as wire
     from hub import config
     from types import SimpleNamespace
@@ -234,7 +283,9 @@ async def drive_worker(ready, client, tmp_path, monkeypatch, mode, restart=0):  
 
     c = ready
     request, job = await stage_job(c, monkeypatch)
-    peer = await pending_peer(c, job, monkeypatch) if mode == "pair" else None
+    peer = await pending_peer(c, job, monkeypatch) if mode == "pair" or db_dsn else None
+    attempts = []
+    endpoint = client
     events = []
     state = tmp_path / "worker"
     state.mkdir()
@@ -254,12 +305,12 @@ async def drive_worker(ready, client, tmp_path, monkeypatch, mode, restart=0):  
                     "",
                     "application/json",
                 )
-            if peer and action == "claim" and payload["job"] == peer[2].name:
+            if mode == "pair" and action == "claim" and payload["job"] == peer[2].name:
                 events.append("refuse")
                 raise wire.JobRefused
             headers = {"Authorization": "Bearer " + "a" * 64}
             reply = asyncio.run_coroutine_threadsafe(
-                client.post(
+                endpoint.post(
                     config.CURSOR_REVIEW_WORKER_PATH,
                     headers=headers,
                     json={"action": action, **payload},
@@ -269,6 +320,13 @@ async def drive_worker(ready, client, tmp_path, monkeypatch, mode, restart=0):  
             if reply.status_code == 409:
                 raise wire.JobRefused
             assert reply.status_code == 200, (action, reply.text[:90])
+            if db_dsn and payload.get("job") == peer[2].name:
+                attempts.append((action, payload))
+                loss = "claim" if mode == "ambiguous" else mode
+                if action == loss and sum(a == loss for a, _ in attempts) == 1:
+                    if mode == "ambiguous":
+                        raise wire.JobRefused
+                    raise wire.HubUnavailable
             if peer and action == "next":
                 if not events:
                     assert reply.json()["job"] == peer[2].name
@@ -279,6 +337,9 @@ async def drive_worker(ready, client, tmp_path, monkeypatch, mode, restart=0):  
                 finishes.append(payload)
                 if len(finishes) == 1:
                     local._retire_remote(str(job))
+                    # Simulate operator retirement after a committed report.
+                    assert (job / local.SPOOL_RESULT).is_file()
+                    job.rename(job.with_name("settled-" + job.name))
                     raise wire.HubUnavailable
             if action == "start":
                 starts.append(payload["nonce"])
@@ -304,15 +365,18 @@ async def drive_worker(ready, client, tmp_path, monkeypatch, mode, restart=0):  
 
         async def _execute(self, cfg, directory):
             assert (Path(directory) / "start-confirmed").exists()
-            assert (Path(directory) / "src.tar").read_bytes() == c.order.snapshot.data
+            target = c if Path(directory).name == job.name else peer[0]
             assert (
-                c.worker.await_args.args[5]
+                Path(directory) / "src.tar"
+            ).read_bytes() == target.order.snapshot.data
+            assert (
+                target.worker.await_args.args[5]
                 in (Path(directory) / "prompt.txt").read_text()
             )
-            assert (await policy.record(c.db, c.tid))["published_at"]
+            assert (await policy.record(target.db, target.tid))["published_at"]
             executions.append(directory)
-            if mode in ("lost_finish", "pair"):
-                await post_report(c, client, monkeypatch)
+            if mode in ("lost_finish", "pair") or db_dsn:
+                await post_report(target, client, monkeypatch)
             return dict(
                 status="ok",
                 rc=0,
@@ -332,11 +396,25 @@ async def drive_worker(ready, client, tmp_path, monkeypatch, mode, restart=0):  
         subscription_terms_fingerprint=c.proof.terms, scratch=str(scratch)
     )
 
-    def new_worker():
+    def new_worker(transport=client):
+        nonlocal endpoint
+        endpoint = transport
         return stub_sandbox(
             wire, wire.Worker(state, Local("a" * 64), Runner(), cfg, c.proof.account)
         )
 
+    if db_dsn:
+        if mode == "ambiguous":
+            await new_worker().tick()
+        else:
+            with pytest.raises(wire.HubUnavailable):
+                await new_worker().tick()
+        await after_restart(db_dsn, new_worker, mode)
+        await assert_recovery(peer, attempts, state, mode, executions)
+        assert (state / job.name / "terminal").read_text() == "delivered"
+        await assert_one_report(c, request)
+        c.cloud.assert_not_awaited()
+        return
     if peer:
         await drive_pair(new_worker(), new_worker, restart, peer, state, events)
         assert len(starts) == len(executions) == 1
@@ -366,3 +444,27 @@ async def drive_worker(ready, client, tmp_path, monkeypatch, mode, restart=0):  
         assert len(finishes) == 2 and finishes[0] == finishes[1]
         await assert_one_report(c, request)
     c.cloud.assert_not_awaited()
+
+
+async def assert_recovery(peer, attempts, state, mode, executions):
+    from hub.services.task_subscription_dispatch import holder
+
+    a, request, first = peer
+    record = await policy.record(a.db, a.tid)
+    (nonce,) = {payload["nonce"] for _, payload in attempts}
+    assert record["dispatch_id"] == request.dispatch_id
+    assert record["input_holder"] == holder(first.name, nonce)
+    assert (state / first.name / "attempt.sha256").read_text() == record["input_holder"]
+    assert sum(action == "start" for action, _ in attempts) == int(mode != "ambiguous")
+    terminal = (state / first.name / "terminal").read_text()
+    assert len(executions) == 1 + int(mode in ("claim", "finish"))
+    if mode in ("claim", "finish"):
+        assert terminal == "delivered"
+        await assert_one_report(a, request)
+        if mode == "finish":
+            replies = [p for action, p in attempts if action == "finish"]
+            assert len(replies) == 2 and replies[0] == replies[1]
+    else:
+        assert terminal == ("refused" if mode == "ambiguous" else "start_unconfirmed")
+        assert not record["report_id"]
+    a.cloud.assert_not_awaited()

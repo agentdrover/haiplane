@@ -133,6 +133,33 @@ async def test_exact_finish_survives_consumer_cleanup(tmp_path, monkeypatch):
     assert not (job / local_reviewer.SPOOL_SNAPSHOT).exists()
     assert not (job / local_reviewer.SPOOL_JOB).exists()
     assert b"private result" not in (job / local_reviewer.SPOOL_RESULT).read_bytes()
+    check_reconciled_receipt(job, result, nonce)
+
+
+def check_reconciled_receipt(job, result, nonce):
+    from types import SimpleNamespace
+
+    from hub.integrations import cursor_window_holder as holder
+
+    path = job.parent
+    now = int(time.time())
+    window = SimpleNamespace(holder_id="test", boot="offline", spool="test")
+    observation = holder.Observation("offline", now, 10, "test", 0, 0, 0, 0)
+    (path / "draining").write_text(f"owner=test\nexpires={now + 300}\n")
+    with pytest.raises(holder.hold.Closed):
+        holder._idle(path, window, observation)
+    # Only an operator with independent reconciliation may retire the folder.
+    archived = job.rename(path / ("settled-" + job.name))
+    assert holder._idle(path, window, observation) == now + 300
+    assert remote.finish(path, job.name, nonce, result)
+    assert not remote.finish(path, job.name, "f" * 32, result)
+    assert not remote.finish(path, job.name, nonce, dict(result, rc=1))
+    assert remote.authority_binding(path, job.name) is None
+    assert not remote.is_running(path, job.name, nonce)
+    receipt = archived / local_reviewer.SPOOL_RESULT
+    receipt.unlink()
+    assert not remote.finish(path, job.name, nonce, result)
+    assert not receipt.exists()
 
 
 @pytest.mark.parametrize("stage", ["rsync", "restart"])

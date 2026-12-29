@@ -566,7 +566,11 @@ class Worker:
             with contextlib.suppress(asyncio.CancelledError):
                 await monitor
 
-    def _close(self, job: Path, state: str) -> None:
+    def _close(self, job: Path, state: str, identity: dict[str, str]) -> None:
+        # Same correlation key as task_subscription_dispatch.holder. Keep it
+        # through a restart without retaining the nonce or any input bytes.
+        key = hashlib.sha256(f"{job.name}/{identity['nonce']}".encode()).hexdigest()
+        _durable_write(job / "attempt.sha256", key.encode("ascii"))
         for name in JOB_INPUTS:
             (job / name).unlink(missing_ok=True)
         _durable_write(job / "terminal", state.encode())
@@ -575,7 +579,7 @@ class Worker:
     async def _step(self, job: Path, identity: dict[str, str]) -> None:
         result_path = job / "result.json"
         if (job / "terminal").exists():
-            self._close(job, (job / "terminal").read_text())
+            self._close(job, (job / "terminal").read_text(), identity)
             return
         if not result_path.exists():
             if (job / "start-requested").exists():
@@ -584,13 +588,13 @@ class Worker:
                     if (job / "start-confirmed").exists()
                     else "start_unconfirmed"
                 )
-                self._close(job, state)
+                self._close(job, state, identity)
                 LOG.warning("review %s parked: %s", identity["job"], state)
                 return
             await self._prepare_and_execute(job, identity)
         result = json.loads(result_path.read_bytes())
         await asyncio.to_thread(self.hub.call, "finish", result=result, **identity)
-        self._close(job, "delivered")
+        self._close(job, "delivered", identity)
 
     async def tick(self) -> None:
         await asyncio.to_thread(self._refresh_sandbox)
@@ -602,7 +606,7 @@ class Worker:
         try:
             await self._step(job, identity)
         except JobRefused:
-            self._close(job, "refused")
+            self._close(job, "refused", identity)
             LOG.warning("review %s refused", identity["job"])
 
 

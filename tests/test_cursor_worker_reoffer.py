@@ -72,6 +72,11 @@ async def test_unknown_outcome(tmp_path, stage):
     await worker(tmp_path, hub, runner).tick()
     assert terminal.read_bytes() == prior
     attempts = [x for x in calls(hub, "claim") if x["job"] == JOB]
+    from hub.services.task_subscription_dispatch import holder
+
+    assert (tmp_path / JOB / "attempt.sha256").read_text() == holder(
+        JOB, attempts[0]["nonce"]
+    )
     assert len({x["nonce"] for x in attempts}) == 1
     assert len(attempts) == (2 if stage == "claim" else 1)
     starts = [x["job"] for x in calls(hub, "start")]

@@ -206,7 +206,7 @@ def _handle(
         return _heartbeat_reply(path, account, terms, now, op, project)
     if not isinstance(op, (_State, _Finish)):
         raise _failure(422, "cursor_worker_message_invalid")
-    authority = spool.authority_binding(path, op.job)
+    authority = spool.authority_binding(path, op.job, finish=isinstance(op, _Finish))
     if not authority:
         raise _failure(409, "cursor_worker_operation_refused")
     if project is not None:
@@ -433,16 +433,16 @@ async def _snapshot_offer(
     )
 
 
-async def _lookup(db, path, job, project, snapshot=None):
+async def _lookup(db, path, job, project, holder=None):
     if project is None:
 
         async def standard(conn, authority, row):
             # Preserve the existing 503 for a claimed recovery awaiting proof.
             # Do not read any snapshot bytes until the evidence is current.
             if (
-                snapshot is not None
+                isinstance(holder, (_Claim, _Input))
                 and cursor.needs_public_snapshot(authority)
-                and await run_in_threadpool(_same_holder, path, snapshot, authority)
+                and await run_in_threadpool(_same_holder, path, holder, authority)
             ):
                 try:
                     await cursor.public_snapshot_commit(conn, authority)
@@ -508,7 +508,7 @@ async def _read_authorized(db, path, project, seal, op, terms):
         raise _failure(409, "cursor_worker_approval_unavailable")
     async with write_transaction(db):
         job = seal.folder.name
-        if await _lookup(db, path, job, project) != seal:
+        if await _lookup(db, path, job, project, op) != seal:
             return None
         if op is None:
             if project is None and not await cursor.ordinary.may_offer(
@@ -574,7 +574,7 @@ async def _claim(db, path, terms, project, op, seal):
         raise _failure(409, "cursor_worker_approval_unavailable")
     # Serialize revocation with reserving the holder and publishing its marker.
     async with write_transaction(db):
-        if await _lookup(db, path, op.job, project) != seal:
+        if await _lookup(db, path, op.job, project, op) != seal:
             raise _failure(409, "cursor_worker_approval_unavailable")
         if project is None and not await cursor.ordinary.accept_input(
             db, seal.authority, op.job, op.nonce, "claim", b""
@@ -607,7 +607,7 @@ async def _input(db, path, terms, project, op, seal, public):
     )
     # Recheck after I/O. A lost holder must roll back acceptance of this part.
     async with write_transaction(db):
-        if await _lookup(db, path, op.job, project) != seal:
+        if await _lookup(db, path, op.job, project, op) != seal:
             raise _failure(409, "cursor_worker_input_refused")
         if project is None and not await cursor.ordinary.accept_input(
             db, authority, op.job, op.nonce, op.part, bytes(reply.body)
@@ -639,7 +639,7 @@ async def _admit_operation(request, path, terms, project, op):
         )
         else None
     )
-    seal = await _lookup(db, path, op.job, project, snapshot)
+    seal = await _lookup(db, path, op.job, project, op)
     if seal is None:
         raise _failure(409, "cursor_worker_approval_unavailable")
     with _bound(seal, path, terms, project):
