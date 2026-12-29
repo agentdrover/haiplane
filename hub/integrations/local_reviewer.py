@@ -86,6 +86,9 @@ from pathlib import Path
 from hub import config
 from hub.integrations import cursor_window_hold, review_snapshot
 from hub.integrations.protocols import AdvisorJobResult as AdvisorJobResult
+from hub.integrations.protocols import CAPABILITIES_KEY as CAPABILITIES_KEY
+from hub.integrations.protocols import parse_capabilities as parse_capabilities
+from hub.integrations.protocols import check_service
 from hub.integrations.protocols import LocalRun as LocalRun
 from hub.integrations.protocols import RunnerCapabilities as RunnerCapabilities
 from hub.integrations.protocols import SnapshotArchive
@@ -1065,7 +1068,6 @@ PROFILE_ADVISOR = "advisor"
 JOB_FIELDS_ADVISOR = ("version", "timeout_sec", "profile", "model")
 # Блок возможностей в heartbeat службы (JSON): версии заданий, профили,
 # закреплённая модель советника и сроки.
-CAPABILITIES_KEY = "capabilities"
 
 # Heartbeat старше этого — служба считается мёртвой (она пишет раз в 5 с).
 RUNNER_HEARTBEAT_MAX_AGE_SEC = 30
@@ -1118,7 +1120,7 @@ def _fresh_drain_marker(spool: str) -> str | None:
     path = os.path.join(spool, SPOOL_DRAIN_MARKER)
     try:
         data = service_bytes(Path(path), 4097)
-        if len(data) > 4096:
+        if len(data) > 4096 or b"\0" in data:
             return "?"
         raw = data.decode("utf-8", "replace")
     except FileNotFoundError:
@@ -1173,6 +1175,39 @@ def _take_drain_lock(fd: int) -> None:
             time.sleep(DRAIN_LOCK_POLL_SEC)
 
 
+def valid_spool_lock(spool: str, fd: int | None = None) -> bool:
+    path = Path(spool)
+    if cursor_window_hold.protected(path):
+        # The permanent, anchored pair is verified by cursor_window_hold.admit.
+        return True
+    try:
+        info = (path / SPOOL_DRAIN_LOCK).lstat()
+        check_service(info)
+        return info.st_size == 0 and (
+            fd is None or os.path.samestat(info, os.fstat(fd))
+        )
+    except FileNotFoundError:
+        return fd is None
+    except OSError:
+        return False
+
+
+def acquire_spool_lock(spool: str) -> int | None:
+    if not valid_spool_lock(spool):
+        raise DrainActive()
+    fd = cursor_window_hold.open_publication_lock(spool)
+    if fd is None:
+        return None
+    try:
+        _take_drain_lock(fd)
+        if not valid_spool_lock(spool, fd):
+            raise DrainActive()
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _submit_job_unless_draining(
     spool: str,
     prompt: str,
@@ -1205,8 +1240,8 @@ def _submit_job_unless_draining(
     fd = None
     try:
         try:
-            if subscription and subscription.acquire_lock:
-                fd = subscription.acquire_lock(spool)
+            if subscription and subscription.authority is not None:
+                fd = acquire_spool_lock(spool)
                 if fd is None:
                     raise DrainActive()
             else:
@@ -1413,11 +1448,6 @@ def _write_spool_file(jobdir: str, name: str, data: bytes, *, seal=None) -> None
     if seal:
         seal(jobdir, tmp, data)
     os.replace(tmp, os.path.join(jobdir, name))
-
-
-def check_service(info):
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise OSError("invalid spool service file")
 
 
 def service_bytes(path: Path, limit: int) -> bytes:
@@ -1727,38 +1757,6 @@ def _old_runner_hint(reason: str) -> str:
 # полем profile=advisor. Команду, образ, ключ z.ai, модель и срок хаб не
 # задаёт и не может задать: их держит служба и её root-овый враперов. Хаб лишь
 # проверяет по heartbeat, что служба ЭТО объявила, и ждёт результата.
-
-
-def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
-    """Возможности из тела heartbeat, или ``None`` (старая служба, мусор, нет блока).
-
-    Отсутствие блока — это «служба старая», а не «возможностей нет»: старая
-    служба пишет ``{"pid", "time"}`` и профиль advisor не знает.
-    """
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    block = data.get(CAPABILITIES_KEY) if isinstance(data, dict) else None
-    if not isinstance(block, dict):
-        return None
-    try:
-        timeouts = block.get("timeouts") or {}
-        return RunnerCapabilities(
-            job_versions=tuple(int(v) for v in block.get("job_versions") or ()),
-            profiles=tuple(str(p) for p in block.get("profiles") or ()),
-            advisor_model=str(block.get("advisor_model") or ""),
-            advisor_timeout_sec=int(timeouts.get("advisor_sec") or 0),
-            review_timeout_sec=int(timeouts.get("review_sec") or 0),
-            max_timeout_sec=int(timeouts.get("max_sec") or 0),
-            problem=str(block.get("advisor_problem") or ""),
-            subscription_terms_fingerprint=str(
-                block.get("subscription_terms_fingerprint") or ""
-            ),
-            subscription_remote=block.get("subscription_remote") is True,
-        )
-    except (TypeError, ValueError, AttributeError):
-        return None
 
 
 def runner_capabilities(spool: str | None = None) -> RunnerCapabilities | None:

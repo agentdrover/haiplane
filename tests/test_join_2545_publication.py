@@ -13,6 +13,7 @@ from hub.services import epic_plan_cursor_remote as remote
 from hub.services import epic_plan_project_review_transport as transport
 from hub.services.epic_plan_cursor_sandbox import SandboxReceipt
 from tests.cursor_sandbox_wire_support import sandbox_payload
+from tests.test_cursor_queue_binding import issue, wire, opened  # noqa: F401
 from tests.test_cursor_window_hold import lab as lab, seal
 
 
@@ -93,7 +94,7 @@ def test_absent_lock_blocks_staging(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hold, "open_publication_lock", lambda _: None)
     order = local.SubscriptionJob(
-        "a" * 64, int(time.time()) + 120, acquire_lock=transport._acquire_lock
+        "a" * 64, int(time.time()) + 120, authority=b"project"
     )
     with pytest.raises(local.DrainActive):
         local._submit_job_unless_draining(
@@ -241,3 +242,79 @@ def test_required_verify_rechecks_inventory(tmp_path, name):
     assert _run(["acquire"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode == 0
     (tmp_path / name).symlink_to(tmp_path / "gone")
     assert _run(["verify"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode != 0
+
+
+@pytest.mark.parametrize(
+    "destination", ["claimed", "draining", "heartbeat", ".drain.lock"]
+)
+@pytest.mark.parametrize("part", ["job.json", "prompt.txt", "src.tar"])
+async def test_service_rename_denied_before_open(
+    issue,  # noqa: F811
+    wire,  # noqa: F811
+    opened,  # noqa: F811
+    monkeypatch,
+    part,
+    destination,
+):
+    import os
+
+    a, b = await issue(1), await issue(2)
+    assert (await wire("claim", a.name)).status_code == 200
+    opened.clear()
+    source = b / part
+    target = (a if destination == "claimed" else a.parent) / destination
+    if target.exists():
+        target.rename(a.parent / "prior")
+    source.rename(target)
+    hits = []
+    original = os.open
+
+    def observe(path, *args, **kwargs):
+        if path == target or path == str(target):
+            hits.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", observe)
+    response = await wire("input", a.name, part="prompt")
+    assert response.status_code == 409 and not hits and not opened
+
+
+@pytest.mark.parametrize("kind", ["link", "hard"])
+async def test_shared_spool_invalid_lock_refuses_early(
+    issue,  # noqa: F811
+    wire,  # noqa: F811
+    opened,  # noqa: F811
+    monkeypatch,
+    kind,
+):
+    import os
+
+    a = await issue()
+    lock = a.parent / ".drain.lock"
+    original = a.parent / "prior"
+    lock.rename(original)
+    (os.link if kind == "hard" else os.symlink)(original, lock)
+    opened.clear()
+    assert (await wire("next")).json() == {"job": None}
+    assert (await wire("claim", a.name)).status_code == 409
+    assert not opened and not (a / "claimed").exists()
+    with pytest.raises(local.DrainActive):
+        await issue(2)
+
+
+@pytest.mark.parametrize("position", ["owner", "time"])
+def test_drain_rejects_nul(tmp_path, position):
+    import time
+    from tests.test_review_drain import install_flock, _run
+
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    payload = f"owner=deploy-test\nexpires={int(time.time()) + 300}\n".encode()
+    cut = 10 if position == "owner" else -5
+    data = payload[:cut] + b"\0" + payload[cut:]
+    marker = tmp_path / "draining"
+    marker.write_bytes(data)
+    for action in ("verify", "recheck", "acquire"):
+        assert _run([action], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode != 0
+    assert marker.read_bytes() == data
+    assert local._fresh_drain_marker(str(tmp_path))

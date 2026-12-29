@@ -17,9 +17,45 @@ from pathlib import Path
 
 from hub import db as storage
 from hub.integrations import local_reviewer as local
+from hub.integrations.protocols import registered_inputs
 from hub.services import epic_plan_cursor_remote as remote
 
 log = logging.getLogger(__name__)
+
+
+def _register_inputs(identities, files):
+    for name in (local.SPOOL_JOB, local.SPOOL_PROMPT, local.SPOOL_SNAPSHOT):
+        identity = tuple(files[name][0])
+        if len(identity) != 4 or not all(type(n) is int for n in identity):
+            raise ValueError("invalid input identity")
+        identities.add(identity)
+
+
+@contextlib.asynccontextmanager
+async def service_scope(db, db_path=None):
+    """Pin all publisher identities before interpreting any service filename.
+
+    File watches survive renames. Include files moved away from their order,
+    even if its old folder has since disappeared. Inode reuse alone must not
+    disqualify an unrelated service file. No transaction spans worker I/O.
+    """
+    target = await storage.connect(db_path) if db_path else db
+    identities: set[tuple[int, ...]] = set()
+    try:
+        if target is not None:
+            records = await storage.fetchall(
+                target, "SELECT files FROM cursor_spool_jobs"
+            )
+            for row in records:
+                _register_inputs(identities, json.loads(row["files"]))
+    finally:
+        if db_path:
+            await target.close()
+    token = registered_inputs.set(identities)
+    try:
+        yield
+    finally:
+        registered_inputs.reset(token)
 
 
 def _identity(path):
@@ -185,6 +221,11 @@ def publisher(
             local.SPOOL_PROMPT: _stamp(folder / local.SPOOL_PROMPT, prompt.encode()),
             local.SPOOL_SNAPSHOT: _stamp(folder / local.SPOOL_SNAPSHOT, snapshot),
         }
+        # The publisher runs in a copied thread context. Its supervisor sees
+        # this set too, including this order before it becomes visible.
+        identities = registered_inputs.get()
+        if identities is not None:
+            _register_inputs(identities, files)
         proof = Seal(folder, authority, files)
         if not proof.matches():
             raise OSError("invalid publisher identity")

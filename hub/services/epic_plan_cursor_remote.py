@@ -180,7 +180,12 @@ def _open_input(path: Path, protected: bool):
         return seal.open_input(path)
     # Authority, heartbeat and holder files must never alias a queued input.
     info = path.lstat()
-    spool_protocol.check_service(info)
+    if not protected:
+        spool_protocol.check_service(info)
+        if path.name in (spool_protocol.SPOOL_CLAIMED, _STARTED) and info.st_size != 32:
+            raise OSError("unexpected holder length")
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("invalid input file")
     stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
     try:
         opened = os.fstat(stream.fileno())
@@ -197,6 +202,8 @@ def _input(path: Path, limit: int) -> tuple[bytes | None, str]:
         protected = path.name in {definition[0] for definition in _PARTS.values()}
         if protected and not _permitted(path):
             return None, "binding_changed"
+        if not protected and path.lstat().st_size > limit:
+            return None, "input_too_large"
         with _open_input(path, protected) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):

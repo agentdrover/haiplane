@@ -572,6 +572,15 @@ async def run_review(
     live_db,
     dispatch_id,
 ) -> local_reviewer.LocalRun | None:
+    async with queue.service_scope(live_db, db_path):
+        return await _supervise_review(
+            run, prompt, snapshot, prompt_at_slot, db_path, live_db, dispatch_id
+        )
+
+
+async def _supervise_review(
+    run, prompt, snapshot, prompt_at_slot, db_path, live_db, dispatch_id
+):
     from hub.services import epic_plan_project_review_transport
 
     if isinstance(run, epic_plan_project_review_transport.ProjectRun):

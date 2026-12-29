@@ -10,6 +10,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
 from dataclasses import dataclass
 from enum import Enum
+import contextvars
+import json
+import stat
 from typing import Any, Protocol, runtime_checkable
 
 import aiosqlite
@@ -136,6 +139,56 @@ class RunnerCapabilities:
     subscription_remote: bool = False
 
 
+CAPABILITIES_KEY = "capabilities"
+
+
+def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
+    """Возможности из тела heartbeat, или ``None`` (старая служба, мусор, нет блока).
+
+    Отсутствие блока — это «служба старая», а не «возможностей нет»: старая
+    служба пишет ``{"pid", "time"}`` и профиль advisor не знает.
+    """
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    block = data.get(CAPABILITIES_KEY) if isinstance(data, dict) else None
+    if not isinstance(block, dict):
+        return None
+    try:
+        timeouts = block.get("timeouts") or {}
+        return RunnerCapabilities(
+            job_versions=tuple(int(v) for v in block.get("job_versions") or ()),
+            profiles=tuple(str(p) for p in block.get("profiles") or ()),
+            advisor_model=str(block.get("advisor_model") or ""),
+            advisor_timeout_sec=int(timeouts.get("advisor_sec") or 0),
+            review_timeout_sec=int(timeouts.get("review_sec") or 0),
+            max_timeout_sec=int(timeouts.get("max_sec") or 0),
+            problem=str(block.get("advisor_problem") or ""),
+            subscription_terms_fingerprint=str(
+                block.get("subscription_terms_fingerprint") or ""
+            ),
+            subscription_remote=block.get("subscription_remote") is True,
+        )
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+# File identities from the independent publisher, scoped to one API
+# invocation or one remote supervisor. Never authorize an input by its name.
+registered_inputs: contextvars.ContextVar[set[tuple[int, ...]] | None] = (
+    contextvars.ContextVar("registered_inputs", default=None)
+)
+
+
+def check_service(info):
+    active = registered_inputs.get()
+    if active and (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) in active:
+        raise OSError("registered input used as a service file")
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("invalid spool service file")
+
+
 @dataclass(frozen=True)
 class AdvisorJobResult:
     """Итог задания советника: опубликовано ли, остановил ли дренаж, что вернула служба."""
@@ -157,7 +210,6 @@ class SubscriptionJob:
     sha: str = ""
     generation: int = 0
     seal: Callable[[str, str, bytes], None] | None = None
-    acquire_lock: Callable[[str], int | None] | None = None
 
 
 @dataclass(frozen=True)

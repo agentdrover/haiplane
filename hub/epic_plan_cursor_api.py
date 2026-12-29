@@ -483,7 +483,9 @@ def _ready(path, terms, project):
             config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT") == "1"
             and project_transport.ready_route() == project
         )
-    if local_reviewer._fresh_drain_marker(str(path)):
+    if not local_reviewer.valid_spool_lock(
+        str(path)
+    ) or local_reviewer._fresh_drain_marker(str(path)):
         return False
     capabilities = local_reviewer.runner_capabilities(str(path))
     return bool(
@@ -640,6 +642,11 @@ async def _input(db, path, terms, project, op, seal, public):
 
 async def _admit_operation(request, path, terms, project, op):
     db = getattr(request.state, "db", None) or request.app.state.db
+    async with queue.service_scope(db):
+        return await _registered_operation(request, path, terms, project, op, db)
+
+
+async def _registered_operation(request, path, terms, project, op, db):
     if isinstance(op, _Next):
         job = await _offer(db, path, terms, project)
         return JSONResponse({"job": job}, headers=_NO_STORE)
@@ -684,7 +691,7 @@ async def _unguarded_operation(request, path, terms, project, op):
     if project is not None or not isinstance(op, _Start):
         return await _admit_operation(request, path, terms, project, op)
     try:
-        fd = await run_in_threadpool(project_transport._acquire_lock, str(path))
+        fd = await run_in_threadpool(local_reviewer.acquire_spool_lock, str(path))
     except local_reviewer.DrainActive as exc:
         raise hold.Closed("drain lock unavailable") from exc
     if fd is None:
@@ -712,9 +719,9 @@ async def _wait_for_commit(request, path, terms, project, op, *, protected=True)
 
 @router.post(config.CURSOR_REVIEW_WORKER_PATH, include_in_schema=False)
 async def cursor_worker(request: Request) -> Response:
-    account: str | None
     project = _require_worker(request)
     op = await _read_operation(request)
+    account: str | None
     if project is not None:
         path = Path(project.spool)
         terms = project.terms_fingerprint
@@ -739,10 +746,13 @@ async def cursor_worker(request: Request) -> Response:
             raise _failure(409, "cursor_worker_operation_refused") from exc
         except hold.Closed as exc:
             raise _failure(409, "cursor_worker_spool_draining") from exc
-    expected = None
-    if isinstance(op, (_State, _Finish)):
-        db = getattr(request.state, "db", None) or request.app.state.db
-        expected = await queue.started_authority(db, path, op)
-        if not expected:
-            raise _failure(409, "cursor_worker_operation_refused")
-    return await run_in_threadpool(_handle, path, account, terms, op, project, expected)
+    db = getattr(request.state, "db", None) or request.app.state.db
+    async with queue.service_scope(db):
+        expected = None
+        if isinstance(op, (_State, _Finish)):
+            expected = await queue.started_authority(db, path, op)
+            if not expected:
+                raise _failure(409, "cursor_worker_operation_refused")
+        return await run_in_threadpool(
+            _handle, path, account, terms, op, project, expected
+        )

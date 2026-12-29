@@ -112,43 +112,12 @@ def configured_route() -> ProjectRoute | None:
     return ProjectRoute(spool, identity.account_fingerprint, fingerprint, runtime, key)
 
 
-def _valid_lock(spool: str, fd: int | None = None) -> bool:
-    path = Path(spool)
-    if cursor_window_hold.protected(path):
-        # The permanent, anchored pair is verified by cursor_window_hold.admit.
-        return True
-    try:
-        info = (path / local_reviewer.SPOOL_DRAIN_LOCK).lstat()
-        local_reviewer.check_service(info)
-        return fd is None or os.path.samestat(info, os.fstat(fd))
-    except FileNotFoundError:
-        return fd is None
-    except OSError:
-        return False
-
-
-def _acquire_lock(spool: str) -> int | None:
-    if not _valid_lock(spool):
-        raise local_reviewer.DrainActive()
-    fd = cursor_window_hold.open_publication_lock(spool)
-    if fd is None:
-        return None
-    try:
-        local_reviewer._take_drain_lock(fd)
-        if not _valid_lock(spool, fd):
-            raise local_reviewer.DrainActive()
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
 def ready_route() -> ProjectRoute | None:
     route = configured_route()
     if (
         route is None
         or not receipt_matches(route)
-        or not _valid_lock(route.spool)
+        or not local_reviewer.valid_spool_lock(route.spool)
         or local_reviewer.runner_problem(route.spool)
         or local_reviewer._fresh_drain_marker(route.spool)
     ):
@@ -186,7 +155,7 @@ def publish_start(
     if not receipt_matches(route):
         return False
     try:
-        fd = _acquire_lock(route.spool)
+        fd = local_reviewer.acquire_spool_lock(route.spool)
         if fd is None:
             return False
     except cursor_window_hold.Closed as exc:
@@ -256,7 +225,6 @@ async def run_review(
                 terms_fingerprint=authority.terms_fingerprint,
                 start_before=int(time.time() + 120),
                 authority=raw,
-                acquire_lock=_acquire_lock,
                 seal=queue.publisher(
                     db_path,
                     live_db,

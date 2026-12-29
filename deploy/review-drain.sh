@@ -201,7 +201,8 @@ marker_field() {
   expires="${body##*$'\n'}"
   expires="${expires#expires=}"
   [ -n "$owner" ] && [[ "$expires" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
-  [ "$body" = "$(printf 'owner=%s\nexpires=%s' "$owner" "$expires")" ] || return 1
+  # Command substitution strips NUL and trailing newlines. Compare original bytes.
+  printf 'owner=%s\nexpires=%s\n' "$owner" "$expires" | cmp -s - "$MARKER" || return 1
   if [ "$1" = owner ]; then printf '%s\n' "$owner"; else printf '%s\n' "$expires"; fi
 }
 
