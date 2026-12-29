@@ -1204,6 +1204,8 @@ def _submit_job_unless_draining(
         try:
             if subscription and subscription.acquire_lock:
                 fd = subscription.acquire_lock(spool)
+                if fd is None:
+                    raise DrainActive()
             else:
                 fd = cursor_window_hold.open_publication_lock(spool)
                 if fd is not None:
@@ -1483,6 +1485,18 @@ def _cancel_job(jobdir: str, *, withdraw: bool) -> None:
         _cancel_locked(jobdir, withdraw=withdraw)
 
 
+def _never_picked_up(jobdir: str) -> bool:
+    # Only ENOENT proves absence. An unresolved claim or a surviving start
+    # or finish keeps the directory available for reconciliation.
+    for name in (SPOOL_CLAIMED, SPOOL_SUBSCRIPTION_STARTED, SPOOL_RESULT):
+        try:
+            (Path(jobdir) / name).lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
 def _cancel_locked(jobdir: str, *, withdraw: bool) -> None:
     """Попросить службу снять прогон. ``withdraw`` — хаб уходит и не вернётся.
 
@@ -1491,7 +1505,7 @@ def _cancel_locked(jobdir: str, *, withdraw: bool) -> None:
     отзывается (job.json и prompt.txt удаляются). Ещё не взятое задание
     уносится целиком: снимать там нечего.
     """
-    if withdraw and not os.path.exists(os.path.join(jobdir, SPOOL_CLAIMED)):
+    if withdraw and _never_picked_up(jobdir):
         shutil.rmtree(jobdir, ignore_errors=True)
         return
     with contextlib.suppress(OSError):

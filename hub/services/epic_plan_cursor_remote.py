@@ -331,7 +331,13 @@ def _publish_once(
 
 
 def _present(path: Path) -> bool:
-    return os.path.lexists(path)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _runnable(path: Path, terms: str, now: float) -> bool:

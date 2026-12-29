@@ -610,3 +610,101 @@ def test_project_start_under_invalid_file(tmp_path, monkeypatch, alias, item):
     assert _run(["acquire"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode != 0
     assert original.stat().st_mode & 0o777 == 0o600
     assert (tmp_path / item).samefile(original)
+
+
+@pytest.mark.parametrize("scenario", ["error", "missing", "dangling"])
+def test_reconcile_preserves_started_receipt(tmp_path, monkeypatch, scenario):
+    from tests.test_epic_plan_cursor_remote import FIRST, TERMS, submit
+
+    name = submit(tmp_path, authority=b"fixture", deadline=int(time.time()) + 90)
+    folder = tmp_path / name
+    assert remote.claim(tmp_path, name, FIRST, TERMS, time.time())
+    assert remote.start(tmp_path, name, FIRST, TERMS, time.time())
+    result = {"status": "ok", "rc": 0}
+    assert remote.finish(tmp_path, name, FIRST, result)
+    claim = folder / "claimed"
+    checked = []
+
+    def fail_once(original):
+        def stat(path, *args, **kw):
+            if not checked and str(path) == str(claim):
+                checked.append(path)
+                raise OSError(5, "test I/O failure")
+            return original(path, *args, **kw)
+
+        return stat
+
+    if scenario != "error":
+        claim.unlink()
+        if scenario == "dangling":
+            claim.symlink_to(tmp_path / "unknown")
+    with monkeypatch.context() as patch:
+        if scenario == "error":
+            for func in ("stat", "lstat"):
+                patch.setattr(os, func, fail_once(getattr(os, func)))
+        local_reviewer._retire_remote(str(folder))
+    assert checked or scenario != "error"
+    assert (folder / "subscription-started").exists()
+    assert (folder / "result.json").is_file()
+    assert remote.finish(tmp_path, name, FIRST, result)
+
+
+def test_drain_preserves_unreadable_foreign_marker(tmp_path):
+    from tests.test_review_drain import _run, install_flock
+
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    marker = tmp_path / "draining"
+    raw = f"owner=other-deploy\nexpires={int(time.time()) + 300}\n"
+    marker.write_text(raw)
+    for name in ("cat", "sed"):
+        tool = bin_dir / name
+        tool.write_text("#!/bin/sh\nexit 1\n")
+        tool.chmod(0o755)
+    result = _run(["acquire"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1")
+    _run(["release"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1")
+    assert result.returncode != 0 and marker.read_text() == raw
+
+
+@pytest.mark.parametrize("source", ["process", "file", "continued", "duplicate"])
+def test_multiline_environment_keeps_queue_boundaries(tmp_path, source):
+    from tests.test_remote_deploy_script import Sandbox, _job
+
+    box = Sandbox(tmp_path)
+    key = "HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR"
+    spool = tmp_path / "occupied"
+    spool.mkdir()
+    active = _job(spool)
+    try:
+        opts = {}
+        if source == "process":
+            sudo = box.bin / "sudo"
+            before = '"$PROC_PROJECT_SPOOL"\n        ;;'
+            assert before in sudo.read_text()
+            sudo.write_text(
+                sudo.read_text().replace(
+                    before,
+                    '"$PROC_PROJECT_SPOOL"\n        printf \'OTHER=fixture\\n'
+                    + key
+                    + "=\\0'\n        ;;",
+                )
+            )
+            opts["PROC_PROJECT_SPOOL"] = str(spool)
+        else:
+            file = tmp_path / "hub.env"
+            extra = {
+                "file": f'OTHER="fixture\n{key}=\nend"\n',
+                "continued": f"OTHER=fixture\\\n{key}=\n",
+                "duplicate": f"{key}=\n",
+            }[source]
+            file.write_text(f"{key}={spool}\n" + extra)
+            opts["UNIT_ENVFILE"] = str(file)
+        proc = box.start(**opts, DRAIN_BUDGET_SECONDS="2")
+        out, _ = proc.communicate(timeout=42)
+        assert proc.returncode != 0 and not box.lines()
+        assert active.is_dir() and "OTHER=fixture" not in out
+        assert "EnvironmentFile" in out or (
+            "drain timeout" in out and active.name in out
+        )
+    finally:
+        box.conn.close()

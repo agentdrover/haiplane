@@ -482,6 +482,8 @@ def _ready(path, terms, project):
             config.env_get("EPIC_PLAN_CURSOR_PUBLIC_SNAPSHOT") == "1"
             and project_transport.ready_route() == project
         )
+    if local_reviewer._fresh_drain_marker(str(path)):
+        return False
     capabilities = local_reviewer.runner_capabilities(str(path))
     return bool(
         capabilities

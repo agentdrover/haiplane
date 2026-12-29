@@ -88,6 +88,20 @@ def test_absent_lock_never_publishes(tmp_path, monkeypatch):
     effect.assert_not_called()
 
 
+def test_absent_lock_blocks_staging(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setattr(hold, "open_publication_lock", lambda _: None)
+    order = local.SubscriptionJob(
+        "a" * 64, int(time.time()) + 120, acquire_lock=transport._acquire_lock
+    )
+    with pytest.raises(local.DrainActive):
+        local._submit_job_unless_draining(
+            str(tmp_path), "synthetic", 30, b"snapshot", subscription=order
+        )
+    assert not list(tmp_path.glob("job-*"))
+
+
 def test_denial_closes_fd_and_cannot_reach_sandbox(tmp_path, monkeypatch):
     import fcntl
     import os

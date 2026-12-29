@@ -184,23 +184,18 @@ single_service_file() {
   [ "$links" = 1 ]
 }
 
+# Read one complete lease. Errors and ambiguous values never grant ownership.
 marker_field() {
+  local body owner expires
   single_service_file "$MARKER" || return 1
-  sed -n "s/^$1=//p" "$MARKER" 2>/dev/null | head -n 1
-}
-
-# 0 when a marker of someone else is fresh. Prints its owner.
-foreign_fresh_marker() {
-  local owner expires
-  owner="$(marker_field owner || true)"
-  expires="$(marker_field expires || true)"
-  [ -n "$owner" ] || return 1
-  [ "$owner" != "$OWNER" ] || return 1
-  case "$expires" in
-    '' | *[!0-9]*) return 1 ;;
-  esac
-  [ "$expires" -gt "$(now)" ] || return 1
-  echo "$owner"
+  body="$(cat "$MARKER" 2>/dev/null)" || return 1
+  owner="${body%%$'\n'*}"
+  owner="${owner#owner=}"
+  expires="${body##*$'\n'}"
+  expires="${expires#expires=}"
+  [ -n "$owner" ] && [[ "$expires" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+  [ "$body" = "$(printf 'owner=%s\nexpires=%s' "$owner" "$expires")" ] || return 1
+  if [ "$1" = owner ]; then printf '%s\n' "$owner"; else printf '%s\n' "$expires"; fi
 }
 
 # All checks of our marker are under the same job-admission lock as Hub.
@@ -248,13 +243,15 @@ write_marker() {
 
 # Set our marker unless someone else's fresh one stands. rc 3 = foreign marker.
 set_marker_unless_foreign() {
-  local other
+  local other expires current
   if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
-    single_service_file "$MARKER" || return 5
-  fi
-  if other="$(foreign_fresh_marker)"; then
-    echo "$other" >&2
-    return 3
+    other="$(marker_field owner)" || return 5
+    expires="$(marker_field expires)" || return 5
+    current="$(now)" || return 5
+    if [ "$other" != "$OWNER" ] && [ "$expires" -gt "$current" ]; then
+      echo "$other" >&2
+      return 3
+    fi
   fi
   write_marker
 }

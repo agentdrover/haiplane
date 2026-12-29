@@ -349,8 +349,25 @@ async def test_worker_wire_scope_and_signed_start_fence(
         assert not (tmp_path / empty_job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
     authorize.assert_not_awaited()
     await heartbeat(proof)
+    marker = tmp_path / local.SPOOL_DRAIN_MARKER
+    for broken in (False, True):
+        if broken:
+            marker.symlink_to(tmp_path / "not-readable")
+        else:
+            marker.write_text(
+                f"owner=deploy-test\nexpires={int(local.time.time()) + 300}\n"
+            )
+        assert (await call("next")).json() == {"job": None}
+        assert (await call("claim", **holder)).status_code == 409
+        assert not (tmp_path / job / local.SPOOL_CLAIMED).exists()
+        marker.unlink()
     assert (await call("next")).json() == {"job": job}
     assert (await call("claim", **holder)).status_code == 200
+    marker.write_text(f"owner=deploy-test\nexpires={int(local.time.time()) + 300}\n")
+    assert (await call("input", **holder, part="prompt")).status_code == 409
+    assert (await call("start", **holder, sandbox=proof)).status_code == 409
+    authorize.assert_not_awaited()
+    marker.unlink()
     response = await call("input", **holder, part="prompt")
     assert response.content == b"fixture prompt"
     assert response.headers["X-Content-SHA256"] == sha256(response.content).hexdigest()

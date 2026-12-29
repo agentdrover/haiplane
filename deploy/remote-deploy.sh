@@ -276,6 +276,47 @@ sys.stdout.write(values[0])
 ' "$1" 2>/dev/null
 }
 
+# Extract only the dedicated spool. Process records are NUL-delimited.
+# An EnvironmentFile is not a shell script. Support plain assignments and
+# whole quoted values. Stop before drain on continuations or ambiguous quotes.
+project_assignment() {
+  "${BACKUP_PYTHON:-/opt/haiplane-hub/venv/bin/python}" -I -B -c '
+import os, re, sys
+key, source = sys.argv[1:]
+data = sys.stdin.buffer.read()
+if key.encode() not in data:
+    sys.exit(0)
+values = []
+if source == "process":
+    if not data.endswith(b"\0"):
+        sys.exit(1)
+    values = [os.fsdecode(row.partition(b"=")[2]) for row in data.split(b"\0")
+              if row.startswith(key.encode() + b"=")]
+else:
+    for raw in data.decode("utf-8").split("\n"):
+        line = raw.strip(" \t\r")
+        if not line or line.startswith(("#", ";")):
+            continue
+        name, eq, value = line.partition("=")
+        if not eq or not re.fullmatch("[a-zA-Z_][a-zA-Z_0-9]*", name.strip()):
+            sys.exit(1)
+        value = value.strip(" \t")
+        if "\\" in value or "\0" in value or "\r" in value:
+            sys.exit(1)
+        if value.startswith((chr(34), chr(39))):
+            if len(value) < 2 or value[-1] != value[0] or value[0] in value[1:-1]:
+                sys.exit(1)
+            value = value[1:-1]
+        if name.strip() == key:
+            values.append(value)
+if not values:
+    sys.exit(0)
+if len(values) != 1 or any(ord(c) < 32 for c in values[0]):
+    sys.exit(1)
+sys.stdout.write(key + "=" + values[0])
+' "$1" "$2" 2>/dev/null
+}
+
 discover_project_drain_spools() {
   local key=HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR pid spool line file assignment files
   add_drain_spool "${!key:-}" 1
@@ -285,11 +326,11 @@ discover_project_drain_spools() {
     return 1
   fi
   if [ "$pid" != 0 ]; then
-    if ! spool="$(sudo -n cat "/proc/$pid/environ" 2>/dev/null | tr '\0' '\n' | env_value "$key")"; then
+    if ! assignment="$(sudo -n cat "/proc/$pid/environ" 2>/dev/null | project_assignment "$key" process)"; then
       project_source_failure environ
       return 1
     fi
-    add_drain_spool "$spool" 1
+    add_drain_spool "${assignment#*=}" 1
   fi
   if ! spool="$(systemctl show haiplane-hub -p Environment --value 2>/dev/null |
     unit_project_spool "$key")"; then
@@ -307,12 +348,12 @@ discover_project_drain_spools() {
     file="${line%% (ignore_errors=*}"
     file="${file#-}"
     if ! assignment="$(sudo -n cat "$file" 2>/dev/null |
-      sed -n "/^[[:space:]]*$key=/s/^[[:space:]]*//p" | tail -n 1)"; then
+      project_assignment "$key" file)"; then
       project_source_failure EnvironmentFile
       return 1
     fi
     if [ -n "$assignment" ]; then
-      spool="$(printf '%s\n' "$assignment" | env_value "$key")"
+      spool="${assignment#*=}"
     fi
   done <<< "$files"
   add_drain_spool "$spool" 1

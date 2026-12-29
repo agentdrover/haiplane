@@ -157,7 +157,7 @@ class SubscriptionJob:
     sha: str = ""
     generation: int = 0
     seal: Callable[[str, str, bytes], None] | None = None
-    acquire_lock: Callable[[str], int] | None = None
+    acquire_lock: Callable[[str], int | None] | None = None
 
 
 @dataclass(frozen=True)

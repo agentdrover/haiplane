@@ -127,12 +127,12 @@ def _valid_lock(spool: str, fd: int | None = None) -> bool:
         return False
 
 
-def _acquire_lock(spool: str) -> int:
+def _acquire_lock(spool: str) -> int | None:
     if not _valid_lock(spool):
         raise local_reviewer.DrainActive()
     fd = cursor_window_hold.open_publication_lock(spool)
     if fd is None:
-        raise local_reviewer.DrainActive()
+        return None
     try:
         local_reviewer._take_drain_lock(fd)
         if not _valid_lock(spool, fd):
@@ -187,6 +187,8 @@ def publish_start(
         return False
     try:
         fd = _acquire_lock(route.spool)
+        if fd is None:
+            return False
     except cursor_window_hold.Closed as exc:
         raise local_reviewer.DrainActive(local_reviewer.DRAIN_REASON) from exc
     try:
