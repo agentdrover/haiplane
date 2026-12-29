@@ -257,6 +257,7 @@ async def after_restart(db_dsn, new_worker, mode):
             if mode != "ambiguous":
                 await new_worker(transport).tick()
             await new_worker(transport).tick()
+            await new_worker(transport).tick()
     finally:
         await fresh.state.db.close()
 
@@ -297,7 +298,14 @@ async def drive_worker(
 
     class Local(wire.Hub):
         def _request(self, action, payload, limit, *, accept_public=False):
-            if peer and action == "next" and events == ["offer", "refuse"]:
+            if (
+                peer
+                and action == "next"
+                and (
+                    events == ["offer", "refuse"]
+                    or (db_dsn and endpoint is not client and events == ["offer"])
+                )
+            ):
                 # Replay exactly one prior response, with no second claim.
                 events.append("repeat")
                 return (
@@ -410,6 +418,7 @@ async def drive_worker(
             with pytest.raises(wire.HubUnavailable):
                 await new_worker().tick()
         await after_restart(db_dsn, new_worker, mode)
+        assert events == ["offer", "repeat"]
         await assert_recovery(peer, attempts, state, mode, executions)
         assert (state / job.name / "terminal").read_text() == "delivered"
         await assert_one_report(c, request)

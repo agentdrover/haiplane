@@ -124,18 +124,41 @@ lock_wait() {
 locked() {
   local wait="$1"
   shift
+  valid_lock || return 5
   (
     flock -w "$wait" 9 || exit 75
+    valid_lock && same_lock || exit 5
     "$@"
-  ) 9>>"$LOCK"
+  ) 9<>"$LOCK"
+}
+
+same_lock() {
+  # On macOS /dev/fd/9 has a different device. BSD stat without a path
+  # reports the file behind stdin, not the device node.
+  local named held
+  case "$OSTYPE" in
+    darwin*)
+      named="$(stat -f '%d:%i' "$LOCK")" || return 1
+      held="$(stat -f '%d:%i' <&9)" || return 1
+      [ "$named" = "$held" ] ;;
+    *) [ "$LOCK" -ef /dev/fd/9 ] ;;
+  esac
+}
+
+valid_lock() {
+  [ ! -L "$LOCK" ] && [ -f "$LOCK" ] || return 1
+  # Only the separate mandatory project spool uses an unanchored lock.
+  # The legacy queue can have a second, permanent name under #2675.
+  [ "$REQUIRE_IDLE" != 1 ] || single_service_file "$LOCK"
 }
 
 # The lock file is created once, here, and then only opened. 0660 + the group of
 # the (setgid) spool directory is what lets the hub and the deploy share it.
 ensure_lock() {
-  [ -e "$LOCK" ] && return 0
-  : >>"$LOCK" 2>/dev/null || return 1
-  chmod 0660 "$LOCK" 2>/dev/null || true
+  if [ ! -e "$LOCK" ] && [ ! -L "$LOCK" ]; then
+    (umask 007; set -C; : >"$LOCK") 2>/dev/null || valid_lock || return 1
+  fi
+  valid_lock
 }
 
 spool_problem() {

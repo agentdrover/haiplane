@@ -122,6 +122,33 @@ class LocalRun:
 
 
 @dataclass(frozen=True)
+class RunnerCapabilities:
+    """Что служба объявила в heartbeat: версии, профили, модель советника, сроки."""
+
+    job_versions: tuple[int, ...] = ()
+    profiles: tuple[str, ...] = ()
+    advisor_model: str = ""
+    advisor_timeout_sec: int = 0
+    review_timeout_sec: int = 0
+    max_timeout_sec: int = 0
+    problem: str = ""
+    subscription_terms_fingerprint: str = ""
+    subscription_remote: bool = False
+
+
+@dataclass(frozen=True)
+class AdvisorJobResult:
+    """Итог задания советника: опубликовано ли, остановил ли дренаж, что вернула служба."""
+
+    published: bool
+    drained: bool
+    run: LocalRun | None
+    reason: str = ""
+    #: Заказ сняли, пока публикация ждала замок: задание не опубликовано.
+    aborted: bool = False
+
+
+@dataclass(frozen=True)
 class SubscriptionJob:
     terms_fingerprint: str
     start_before: int
@@ -130,6 +157,7 @@ class SubscriptionJob:
     sha: str = ""
     generation: int = 0
     seal: Callable[[str, str, bytes], None] | None = None
+    acquire_lock: Callable[[str], int] | None = None
 
 
 @dataclass(frozen=True)

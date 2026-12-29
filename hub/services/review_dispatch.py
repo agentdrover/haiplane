@@ -6305,7 +6305,9 @@ async def _supervise_local_run(
                 "local review #%s finished with nowhere to record it", dispatch_id
             )
             return
-        await _settle_local_run(target, dispatch_id, task_id, generation, run)
+        await _settle_local_run(
+            target, dispatch_id, task_id, generation, run, subscription_run is not None
+        )
     except Exception:  # noqa: BLE001 - фон не имеет права уронить хаб
         log.exception("could not settle the local review of task #%s", task_id)
     finally:
@@ -6319,6 +6321,7 @@ async def _settle_local_run(
     task_id: int,
     generation: int,
     run: local_reviewer.LocalRun | None,
+    subscription: bool = False,
 ) -> None:
     """Закрыть локальный прогон: отчёт по контракту, текстом или причина.
 
@@ -6337,7 +6340,7 @@ async def _settle_local_run(
         await repo.set_review_dispatch_status(db, dispatch_id, "done")
         await db.commit()
         return
-    if await single_review.settle(db, dispatch):
+    if await single_review.settle(db, dispatch, subscription=subscription):
         return
     from hub.services.machine_review_intake import ORIGIN_LOCAL_TEXT
 

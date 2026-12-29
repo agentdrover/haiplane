@@ -673,3 +673,44 @@ async def test_final_source_check(ready, monkeypatch, stage):
     if stage == "publish":
         assert not await cursor.confirm_published_remote_send(c.db, raw)
     assert not (await policy.record(c.db, c.tid))["published_at"]
+
+
+@pytest.mark.parametrize("kind", ["pilot", "project"])
+@pytest.mark.parametrize("outcome", ["failure", "refused", "no_report"])
+async def test_subscription_output_not_in_history(ready, monkeypatch, kind, outcome):
+    from hub.integrations import local_reviewer
+    from hub.services import epic_plan_project_review_transport as transport
+
+    c = ready
+    request = await obtain(c)
+    marker = "private-input-fixture"
+    route_type = transport.ProjectRun if kind == "project" else cursor.CursorRun
+    run = route_type(c.route, None)
+
+    async def synthetic(current, *args, **kwargs):
+        assert current is run
+        return local_reviewer._result_to_run(
+            dict(
+                status="refused" if outcome == "refused" else "ok",
+                reason=marker,
+                output=marker,
+                rc=int(outcome == "failure"),
+            ),
+            0,
+        )
+
+    monkeypatch.setattr(cursor, "run_review", synthetic)
+    monkeypatch.setattr(policy, "record", AsyncMock(return_value=None))
+    monkeypatch.setattr(dispatch, "_cloud_after_local", AsyncMock())
+    await dispatch._supervise_local_run(
+        db_path="",
+        live_db=c.db,
+        dispatch_id=request.dispatch_id,
+        task_id=c.tid,
+        generation=1,
+        prompt="synthetic",
+        subscription_run=run,
+    )
+    messages = [r["content"] for r in await repo.get_task_updates(c.db, c.tid)]
+    assert "сверка исхода" in " ".join(messages) and marker not in " ".join(messages)
+    dispatch._cloud_after_local.assert_not_awaited()

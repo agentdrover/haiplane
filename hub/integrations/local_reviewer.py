@@ -72,20 +72,22 @@ import grp
 from hashlib import sha256
 import os
 import pwd
+import re
 import secrets
 import shlex
 import shutil
 import stat
 import tempfile
 import time
-from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 from typing import Any, NamedTuple
 from pathlib import Path
 
 from hub import config
 from hub.integrations import cursor_window_hold, review_snapshot
+from hub.integrations.protocols import AdvisorJobResult as AdvisorJobResult
 from hub.integrations.protocols import LocalRun as LocalRun
+from hub.integrations.protocols import RunnerCapabilities as RunnerCapabilities
 from hub.integrations.protocols import SnapshotArchive
 from hub.integrations.protocols import SubscriptionJob as SubscriptionJob
 from hub.process_kill import kill_process_group
@@ -1110,14 +1112,16 @@ def _fresh_drain_marker(spool: str) -> str | None:
 
     Просроченный маркер игнорируется (и называется в логе): потерянный
     владелец лечится сроком, а не чьей-то уборкой. Файл читается
-    без следования по ссылкам. Нечитаемый или битый маркер маркером не
-    считается: деплой пишет его атомарно, так что «битый» значит «чужой».
+    без следования по ссылкам. Если файл есть, но его нельзя безопасно
+    прочитать, выдача остаётся закрыта до сверки.
     """
     path = os.path.join(spool, SPOOL_DRAIN_MARKER)
     try:
         raw = service_bytes(Path(path), 4096).decode("utf-8", "replace")
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError:
+        return "?"
     fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
     owner = fields.get("owner", "").strip()
     try:
@@ -1198,9 +1202,12 @@ def _submit_job_unless_draining(
     fd = None
     try:
         try:
-            fd = cursor_window_hold.open_publication_lock(spool)
-            if fd is not None:
-                _take_drain_lock(fd)
+            if subscription and subscription.acquire_lock:
+                fd = subscription.acquire_lock(spool)
+            else:
+                fd = cursor_window_hold.open_publication_lock(spool)
+                if fd is not None:
+                    _take_drain_lock(fd)
             cursor_window_hold.admit(Path(spool), fd, "publish")
         except cursor_window_hold.Closed as exc:
             raise DrainActive(DRAIN_REASON) from exc
@@ -1387,7 +1394,7 @@ def _submit_job(
 
 
 def _write_spool_file(jobdir: str, name: str, data: bytes, *, seal=None) -> None:
-    tmp = os.path.join(jobdir, name + ".tmp")
+    tmp = os.path.join(jobdir, f"{name}.{secrets.token_hex(12)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
     try:
         os.fchmod(fd, 0o660)  # nosec B103 - группе хаба и службы, не миру
@@ -1549,7 +1556,9 @@ def _retire_remote(jobdir: str) -> None:
         receipt = Path(jobdir) / SPOOL_RESULT
         if receipt.is_file() and (Path(jobdir) / SPOOL_SUBSCRIPTION_STARTED).is_file():
             data = service_bytes(receipt, SPOOL_RESULT_MAX_BYTES + 1)
-            if len(data) <= SPOOL_RESULT_MAX_BYTES:
+            if len(data) <= SPOOL_RESULT_MAX_BYTES and not re.fullmatch(
+                rb'\{"receipt_sha256": "[0-9a-f]{64}"\}', data
+            ):
                 _write_spool_file(jobdir, SPOOL_RESULT, finish_receipt(data))
         os.fsync(fd)
 
@@ -1703,21 +1712,6 @@ def _old_runner_hint(reason: str) -> str:
 # проверяет по heartbeat, что служба ЭТО объявила, и ждёт результата.
 
 
-@dataclass(frozen=True)
-class RunnerCapabilities:
-    """Что служба объявила в heartbeat: версии, профили, модель советника, сроки."""
-
-    job_versions: tuple[int, ...] = ()
-    profiles: tuple[str, ...] = ()
-    advisor_model: str = ""
-    advisor_timeout_sec: int = 0
-    review_timeout_sec: int = 0
-    max_timeout_sec: int = 0
-    problem: str = ""
-    subscription_terms_fingerprint: str = ""
-    subscription_remote: bool = False
-
-
 def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
     """Возможности из тела heartbeat, или ``None`` (старая служба, мусор, нет блока).
 
@@ -1808,18 +1802,6 @@ def advisor_path_problem(model: str) -> tuple[str, str] | None:
             f"настроен на {model!r}; автоподмены модели нет",
         )
     return None
-
-
-@dataclass(frozen=True)
-class AdvisorJobResult:
-    """Итог задания советника: опубликовано ли, остановил ли дренаж, что вернула служба."""
-
-    published: bool
-    drained: bool
-    run: LocalRun | None
-    reason: str = ""
-    #: Заказ сняли, пока публикация ждала замок: задание не опубликовано.
-    aborted: bool = False
 
 
 async def run_advisor_job(

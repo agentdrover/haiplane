@@ -365,7 +365,7 @@ async def pinned_diff(ctx, proof):
     return diff
 
 
-async def settle(db, dispatch):
+async def settle(db, dispatch, *, subscription=False):
     """Never publish runner output or infer non-execution from a lost reply."""
     from hub.services import (
         task_subscription_review as policy,
@@ -373,14 +373,23 @@ async def settle(db, dispatch):
     )
 
     tid = dispatch["task_id"]
-    if not await policy.protected(db, tid):
+    if not subscription and not await policy.protected(db, tid):
         return False
     async with write_transaction(db):
         row = await policy.record(db, tid)
         did = dispatch["id"]
-        if row["dispatch_id"] != did:
-            return True
-        _, report = await intake.dispatch_report(db, did)
+        if row is None:
+            # Pilot and project reports travel separately. Even a runner refusal
+            # can echo private input. Never fall through to text or cloud.
+            from hub.services import review_dispatch
+
+            report = await review_dispatch._dispatch_report(
+                db, tid, dispatch["submission_generation"], dispatch
+            )
+        else:
+            if row["dispatch_id"] != did:
+                return True
+            _, report = await intake.dispatch_report(db, did)
         if report:
             await repo.set_review_dispatch_status(db, did, "done")
             return True
@@ -391,7 +400,9 @@ async def settle(db, dispatch):
         )
         if changed.rowcount:
             stage = (
-                "публикация подтверждена"
+                "подписочное ревью"
+                if row is None
+                else "публикация подтверждена"
                 if row["published_at"]
                 else "начат обмен разрешением"
                 if row["started_at"]

@@ -463,7 +463,9 @@ def test_drain_marker_requires_a_single_name(tmp_path, alias, command):
     original.write_text(payload)
     marker = tmp_path / "draining"
     (os.link if alias == "hard" else os.symlink)(original, marker)
-    assert local_reviewer._fresh_drain_marker(str(tmp_path)) is None
+    assert local_reviewer._fresh_drain_marker(str(tmp_path))
+    with pytest.raises(local_reviewer.DrainActive):
+        local_reviewer._submit_job_unless_draining(str(tmp_path), "synthetic", 30)
     result = _run(
         [command],
         tmp_path,
@@ -545,3 +547,66 @@ def test_systemd_project_target_with_spaces(tmp_path, style):
             assert "Environment" in out
     finally:
         box.conn.close()
+
+
+@pytest.mark.parametrize("name", ["heartbeat", "cancel", "result.json"])
+def test_restart_after_interrupted_service_file(tmp_path, monkeypatch, name):
+    local = local_reviewer
+    original = os.replace
+    leftovers = []
+
+    def interrupt(source, target):
+        if Path(target).name == name:
+            leftovers.append(Path(source))
+            raise OSError("interrupted before rename")
+        return original(source, target)
+
+    result = b'{"rc":1,"status":"ok"}'
+    if name == "result.json":
+        (tmp_path / local.SPOOL_CLAIMED).write_text("a" * 32)
+        (tmp_path / local.SPOOL_SUBSCRIPTION_STARTED).write_text("a" * 32)
+        (tmp_path / name).write_bytes(result)
+
+    def write():
+        if name == "heartbeat":
+            return remote.heartbeat(tmp_path, "b" * 64, time.time())
+        if name == "cancel":
+            local._cancel_job(str(tmp_path), withdraw=False)
+            return (tmp_path / name).exists()
+        local._retire_remote(str(tmp_path))
+        return (tmp_path / name).read_bytes() == local.finish_receipt(result)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        assert not write()
+    (leftover,) = leftovers
+    before = leftover.read_bytes()
+    assert write()
+    assert write()
+    assert leftover.read_bytes() == before
+
+
+@pytest.mark.parametrize("alias", ["hard", "symbolic"])
+@pytest.mark.parametrize("item", ["draining", ".drain.lock"])
+def test_project_start_under_invalid_file(tmp_path, monkeypatch, alias, item):
+    from tests.test_review_drain import _run, install_flock
+
+    runtime = transport.PhysicalRuntime(
+        hub_release_sha="a" * 40, cursor_worker_sha256="c" * 64
+    )
+    route = transport.ProjectRoute(str(tmp_path), "a" * 64, "b" * 64, runtime, "c" * 64)
+    monkeypatch.setattr(transport, "configured_route", lambda: route)
+    monkeypatch.setattr(transport, "receipt_matches", lambda _: True)
+    monkeypatch.setattr(remote, "start_with_sandbox", lambda *args: True)
+    original = tmp_path / "other"
+    original.write_text(f"owner=deploy-test\nexpires={int(time.time()) + 300}\n")
+    original.chmod(0o600)
+    (os.link if alias == "hard" else os.symlink)(original, tmp_path / item)
+    receipt = SandboxReceipt.model_validate(sandbox_payload())
+    with pytest.raises(local_reviewer.DrainActive):
+        transport.publish_start(route, "job-" + "0" * 16, "a" * 32, receipt)
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    assert _run(["acquire"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode != 0
+    assert original.stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / item).samefile(original)
