@@ -117,6 +117,18 @@ def reject_number(_):
     raise ValueError
 
 
+def bounded_integer(token):
+    """Only format and fresh_seconds consume integers.
+
+    Beyond twelve digits even a duration starting in year 1 overflows datetime.
+    Preserve the sign and overflow class without relying on CPython's digit cap,
+    including when decoding ignored fields of unknown records.
+    """
+    if len(token.lstrip("-")) > 12:
+        return -(10**12) if token.startswith("-") else 10**12
+    return int(token)
+
+
 def parse(raw):
     require(len(raw) <= LIMIT)
     text = raw.decode("utf-8")
@@ -125,6 +137,7 @@ def parse(raw):
         text,
         object_pairs_hook=unique_object,
         parse_constant=reject_number,
+        parse_int=bounded_integer,
     )
 
 

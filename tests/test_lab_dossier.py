@@ -118,6 +118,11 @@ def test_complete():
 
 
 def test_coverage():
+    raw = encode(example())
+    extra = b'{"id":"other","value":' + b"9" * 4301 + b"},"
+    data = json.loads(cli(raw.replace(b'"records": [', b'"records": [' + extra), 1))
+    assert data["reasons"] == ["unknown_id"] and not reasons(data["rows"])
+
     for i, key in enumerate(IDS):
         doc = example()
         record = doc["records"].pop(i)
@@ -228,6 +233,14 @@ def stamp(offset):
 
 
 def test_time():
+    huge = b"9" * 4301
+    raw = encode(example())
+    extended = raw.replace(b'"fresh_seconds": 60', b'"fresh_seconds": ' + huge)
+    rows = json.loads(cli(extended, 1))["rows"]
+    assert all(
+        row["reasons"] == ["invalid_interval"] and row["until"] is None for row in rows
+    )
+
     doc = example()
     doc["at"] = "2032-03-01T00:00:00Z"
     for row in doc["records"]:
@@ -346,6 +359,9 @@ def test_separation():
 def test_malformed():
     raw = encode(example())
     for bad in (
+        raw.replace(b'"format": 1', b'"format": 2'),
+        raw.replace(b'"format": 1', b'"format": ' + b"1" * 4301),
+        raw.replace(b'"fresh_seconds": 60', b'"fresh_seconds": -' + b"9" * 4301),
         b"\xef\xbb\xbf" + raw,
         raw.replace(b'"format": 1', rb'"format": 1,"f\u006frmat": 1'),
         raw.replace(b'"format": 1', b'"format": Infinity'),
