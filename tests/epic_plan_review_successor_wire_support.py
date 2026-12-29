@@ -10,6 +10,7 @@ import pytest
 from hub import config
 from hub import db as database
 from tests import test_cursor_remote_worker_public_snapshot as public_wire
+from tests.cursor_sandbox_wire_support import stub_sandbox
 
 
 async def run_worker_code(
@@ -100,7 +101,7 @@ async def run_worker_code(
     hub = LocalHub(secret, public_snapshot=wire._snapshot_validator(scan_runner, cfg))
     blob = b"bad archive" if mode == "worker-corrupt" else None
     fetches = public_wire._fake_codeload(monkeypatch, raw=blob)
-    worker = wire.Worker(state, hub, runner, cfg, account)
+    worker = stub_sandbox(wire, wire.Worker(state, hub, runner, cfg, account))
     if mode == "worker-lost-ack":
         with pytest.raises(wire.HubUnavailable):
             await worker.tick()
@@ -114,7 +115,7 @@ async def run_worker_code(
         await worker.tick()
         terminal = "refused"
         count = 0
-    await wire.Worker(state, hub, runner, cfg, account).tick()
+    await stub_sandbox(wire, wire.Worker(state, hub, runner, cfg, account)).tick()
     assert len(fetches) == 1
     assert len(starts) == (0 if mode == "worker-corrupt" else 1)
     assert len(calls) == count
