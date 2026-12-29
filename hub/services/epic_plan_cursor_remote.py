@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import ctypes
+import sys
 from contextvars import ContextVar
 import json
 import logging
@@ -63,15 +65,21 @@ class SandboxPreflightRefused(RuntimeError):
 
 @contextlib.contextmanager
 def _sandbox_lock(spool: Path) -> Iterator[None]:
+    path = spool / _SANDBOX_LOCK
+    with contextlib.suppress(FileNotFoundError):
+        spool_protocol.check_service(path.lstat())
     fd = os.open(
-        spool / _SANDBOX_LOCK,
+        path,
         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
         0o600,
     )
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("sandbox readiness lock is not a regular file")
+        info = os.fstat(fd)
+        spool_protocol.check_service(info)
         fcntl.flock(fd, fcntl.LOCK_EX)
+        spool_protocol.check_service(os.fstat(fd))
+        if not os.path.samestat(info, path.lstat()):
+            raise OSError("readiness lock changed")
         yield
     finally:
         os.close(fd)
@@ -172,8 +180,7 @@ def _open_input(path: Path, protected: bool):
         return seal.open_input(path)
     # Authority, heartbeat and holder files must never alias a queued input.
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise OSError("invalid spool file")
+    spool_protocol.check_service(info)
     stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
     try:
         opened = os.fstat(stream.fileno())
@@ -241,9 +248,33 @@ def _fence_locked_marker(path, data):
         raise OSError("spool holder changed while waiting")
 
 
+def _publish_exclusive(source, target):
+    """One atomic no-replace rename, never a two-link crash window."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rc = libc.renamex_np(old, new, 4)  # RENAME_EXCL
+    elif sys.platform == "linux" and hasattr(libc, "renameat2"):
+        rc = libc.renameat2(-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError("exclusive rename unavailable")
+    if rc:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
 def _link_marker(scratch, path, data, deadline, before_link):
     if deadline is None:  # A late result is still receivable after cancellation.
-        os.link(scratch, path, follow_symlinks=False)
+        with spool_protocol.locked_job(path.parent):
+            if before_link is None:
+                raise OSError("finish holder unavailable")
+            before_link()
+            if (
+                _present(path.parent / spool_protocol.SPOOL_CANCEL)
+                and json.loads(data).get("cancelled") is not True
+            ):
+                raise OSError("cancelled")
+            _publish_exclusive(scratch, path)
         return
     # Start already holds the heartbeat lock. Always take it before the job
     # lock, which also serializes cancellation and retirement of the inputs.
@@ -263,7 +294,11 @@ def _link_marker(scratch, path, data, deadline, before_link):
             raise OSError("spool order closed")
         if time.time() >= deadline:
             raise OSError("expired job deadline")
-        os.link(scratch, path, follow_symlinks=False)
+        if path.name == spool_protocol.SPOOL_CLAIMED and _owned(
+            path.parent, path.name, data.decode("ascii")
+        ):
+            return
+        _publish_exclusive(scratch, path)
 
 
 def _publish_once(
@@ -405,7 +440,7 @@ def claim(
         return False
     return _publish_once(
         path / spool_protocol.SPOOL_CLAIMED, nonce.encode("ascii"), before_link
-    ) or _owned(path, spool_protocol.SPOOL_CLAIMED, nonce)
+    )
 
 
 def read_input(
@@ -537,7 +572,14 @@ def finish(spool: Path, job: str, nonce: str, result: dict[str, Any]) -> bool:
         and result.get("cancelled") is not True
     ):
         return False
-    return _publish_once(receipt, data) or _read(receipt, RESULT_CAP) in (
+
+    def verify_holder():
+        if not _owned(path, _STARTED, nonce):
+            raise OSError("finish holder changed")
+
+    return _publish_once(receipt, data, verify_holder) or _read(
+        receipt, RESULT_CAP
+    ) in (
         data,
         spool_protocol.finish_receipt(data),
     )

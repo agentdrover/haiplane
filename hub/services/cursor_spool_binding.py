@@ -82,6 +82,15 @@ class Seal:
             # Check the live heartbeat again immediately before open.
             if self.ready is not None and not self.ready():
                 raise OSError("worker no longer ready")
+            if any(
+                remote._present(self.folder / name)
+                for name in (
+                    local.SPOOL_CANCEL,
+                    local.SPOOL_RESULT,
+                    local.SPOOL_SUBSCRIPTION_STARTED,
+                )
+            ):
+                raise OSError("spool order closed")
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream:
                 if (
@@ -192,14 +201,87 @@ def _registered_seal(root, name, row):
         return None
 
 
-async def lookup(db, root, name, eligible):
+def _holder(job, nonce):
+    return sha256(f"{job}/{nonce}".encode()).hexdigest()
+
+
+def _matches_attempt(row, folder, op):
+    if row["started"]:
+        return False
+    if row["holder"] is None:
+        return (op is None or op.action == "claim") and not remote._present(
+            folder / local.SPOOL_CLAIMED
+        )
+    return bool(
+        op is not None
+        and row["holder"] == _holder(folder.name, op.nonce)
+        and remote._owned(folder, local.SPOOL_CLAIMED, op.nonce)
+    )
+
+
+async def record_claim(db, op):
+    changed = await db.execute(
+        """UPDATE cursor_spool_jobs SET holder=? WHERE job=? AND started=0
+        AND (holder IS NULL OR holder=?)""",
+        (_holder(op.job, op.nonce), op.job, _holder(op.job, op.nonce)),
+    )
+    return changed.rowcount == 1
+
+
+async def confirm_start(db, op):
+    async with storage.write_transaction(db):
+        changed = await db.execute(
+            """UPDATE cursor_spool_jobs SET started=1
+        WHERE job=? AND started=0 AND holder=?""",
+            (op.job, _holder(op.job, op.nonce)),
+        )
+        return changed.rowcount == 1
+
+
+def _verified_start(root, op, row):
+    # Retirement removes the inputs, not the authority or the recorded attempt.
+    try:
+        folder = (
+            remote._finish_directory(root, op.job)
+            if op.action == "finish"
+            else remote._directory(root, op.job)
+        )
+        if not folder or not _registered_directory(folder, json.loads(row["files"])):
+            return None
+        authority = remote.authority_binding(root, op.job, finish=op.action == "finish")
+        if not authority or sha256(authority).hexdigest() != row["authority_hash"]:
+            return None
+        if not remote._owned(folder, local.SPOOL_CLAIMED, op.nonce):
+            return None
+        return authority
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+async def started_authority(db, root, op):
+    rows = await storage.fetchall(
+        db,
+        """SELECT files,authority_hash FROM cursor_spool_jobs
+       WHERE job=? AND started=1 AND holder=?""",
+        (op.job, _holder(op.job, op.nonce)),
+    )
+    if not rows:
+        return None
+    return await asyncio.to_thread(_verified_start, root, op, rows[0])
+
+
+async def lookup(db, root, name, eligible, op=None):
     rows = await storage.fetchall(
         db, "SELECT * FROM cursor_spool_jobs WHERE job=?", (name,)
     )
     if not rows:
         return None
     seal = await asyncio.to_thread(_registered_seal, root, name, rows[0])
-    if not seal or not await eligible(db, seal.authority, rows[0]):
+    if not seal or not await asyncio.to_thread(
+        _matches_attempt, rows[0], seal.folder, op
+    ):
+        return None
+    if not await eligible(db, seal.authority, rows[0]):
         return None
     return seal if await asyncio.to_thread(seal.intact) else None
 

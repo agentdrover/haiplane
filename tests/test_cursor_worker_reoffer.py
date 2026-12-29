@@ -94,3 +94,25 @@ async def test_journal_conflict_is_not_a_replay(tmp_path):
     (tmp_path / JOB).mkdir()
     with pytest.raises(RuntimeError, match="republished"):
         await worker(tmp_path, Hub(), Runner()).tick()
+
+
+async def test_close_interrupted_after_attempt(tmp_path, monkeypatch):
+    hub = Queue()
+    runner = Runner()
+    original = wire._durable_write
+
+    def stop(path, data, *args):
+        original(path, data, *args)
+        if path.name == "attempt.sha256":
+            raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wire, "_durable_write", stop)
+        with pytest.raises(InterruptedError):
+            await worker(tmp_path, hub, runner).tick()
+    # The service has recovered. A cannot be re-authorized by this fact.
+    hub.lose = "recovered"
+    for _ in range(3):
+        await worker(tmp_path, hub, runner).tick()
+    assert [x["job"] for x in calls(hub, "start")] == [B]
+    assert (tmp_path / JOB / "terminal").read_text() == "refused"

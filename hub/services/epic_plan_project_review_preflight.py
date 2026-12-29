@@ -55,15 +55,8 @@ def _require_staged(route: transport.ProjectRoute) -> None:
 
 
 def _has_unsettled_job(spool: Path) -> bool:
-    return any(
-        job.is_dir()
-        and not (job / local_reviewer.SPOOL_RESULT).is_file()
-        and any(
-            (job / marker).exists()
-            for marker in (local_reviewer.SPOOL_JOB, local_reviewer.SPOOL_CLAIMED)
-        )
-        for job in spool.glob("job-*")
-    )
+    # Neither a transport result nor a link proves operator reconciliation.
+    return any(entry.name.startswith("job-") for entry in spool.iterdir())
 
 
 def capture(route: transport.ProjectRoute) -> Observation:

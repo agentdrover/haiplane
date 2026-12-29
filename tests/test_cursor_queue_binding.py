@@ -725,3 +725,61 @@ async def test_fence_after_marker_lock(issue, wire, monkeypatch, action):
     reply = await wire(action, folder.name)
     assert changed and reply.status_code == 409
     assert not (folder / marker).exists()
+
+
+@pytest.mark.parametrize("action", ["claim", "input", "start", "state", "finish"])
+async def test_transferred_attempt(action, issue, wire, opened):
+    a, b = await issue(1), await issue(2)
+    other = "2" * 32
+    assert (await wire("claim", a.name)).status_code == 200
+    assert (await wire("claim", b.name, other)).status_code == 200
+    (a / local.SPOOL_CLAIMED).write_bytes((b / local.SPOOL_CLAIMED).read_bytes())
+    fields = {"part": "prompt"} if action == "input" else {}
+    if action in ("state", "finish"):
+        (a / local.SPOOL_SUBSCRIPTION_STARTED).write_text(other)
+    if action == "finish":
+        fields = dict(
+            result=dict(
+                status="ok",
+                rc=0,
+                output="ok",
+                dropped=0,
+                duration_ms=2,
+                timed_out=False,
+                cancelled=False,
+                reason="",
+            )
+        )
+    opened.clear()
+    assert (await wire(action, a.name, other, **fields)).status_code == 409
+    assert not opened and not (a / local.SPOOL_RESULT).exists()
+
+
+async def test_cancel_between_metadata_and_input(issue, wire, monkeypatch, opened):
+    from hub.services import epic_plan_cursor_remote as remote
+
+    a = await issue()
+    assert (await wire("claim", a.name)).status_code == 200
+    original = remote._open_input
+
+    def cancel(path, protected):
+        if path.name == local.SPOOL_PROMPT:
+            local._cancel_job(str(a), withdraw=False)
+        return original(path, protected)
+
+    monkeypatch.setattr(remote, "_open_input", cancel)
+    opened.clear()
+    assert (await wire("input", a.name, part="prompt")).status_code == 409
+    assert local.SPOOL_PROMPT not in list(opened)
+
+
+async def test_registry_substitution(issue, wire, db, opened):
+    a, b = await issue(), await issue(2)
+    await db.execute(
+        "UPDATE cursor_spool_jobs SET files=(SELECT files FROM cursor_spool_jobs WHERE job=?) WHERE job=?",
+        (b.name, a.name),
+    )
+    await db.commit()
+    opened.clear()
+    assert (await wire("claim", a.name)).status_code == 409
+    assert not opened and not (a / local.SPOOL_CLAIMED).exists()

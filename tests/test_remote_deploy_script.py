@@ -398,9 +398,11 @@ def test_drain_protects_the_current_and_reconfigured_project_spools(box) -> None
         assert _wait_for(lambda: (current / "draining").exists())
         assert not box.lines(), "начался rsync, пока текущий заказ активен"
         (old_job / "result.json").write_text("{}")
+        old_job.rename(old_job.with_name("settled-" + old_job.name))
         assert _wait_for(lambda: (next_spool / "draining").exists())
         assert not box.lines(), "начался rsync, пока заказ целевой очереди активен"
         (next_job / "result.json").write_text("{}")
+        next_job.rename(next_job.with_name("settled-" + next_job.name))
         out, _ = proc.communicate(timeout=30)
     finally:
         if proc.poll() is None:

@@ -246,6 +246,15 @@ active_jobs() {
     required_expiry >/dev/null || return 5
   fi
   for d in "$SPOOL"/job-*; do
+    # Only an independently reconciled, archived job leaves a required queue.
+    if [ "$REQUIRE_IDLE" = 1 ]; then
+      if [ -e "$d" ] || [ -L "$d" ]; then
+        name="${d##*/}"
+        [[ "$name" =~ ^job-[0-9a-f]{16}$ ]] || name="unsettled"
+        echo "$name"
+      fi
+      continue
+    fi
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     name="${d##*/}"
     [[ "$name" =~ ^job-[0-9a-f]{16}$ ]] || continue

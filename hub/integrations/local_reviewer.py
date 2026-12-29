@@ -1115,15 +1115,9 @@ def _fresh_drain_marker(spool: str) -> str | None:
     """
     path = os.path.join(spool, SPOOL_DRAIN_MARKER)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        raw = service_bytes(Path(path), 4096).decode("utf-8", "replace")
     except OSError:
         return None
-    try:
-        raw = os.read(fd, 4096).decode("utf-8", "replace")
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
     fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
     owner = fields.get("owner", "").strip()
     try:
@@ -1409,10 +1403,27 @@ def _write_spool_file(jobdir: str, name: str, data: bytes, *, seal=None) -> None
     os.replace(tmp, os.path.join(jobdir, name))
 
 
+def check_service(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("invalid spool service file")
+
+
+def service_bytes(path: Path, limit: int) -> bytes:
+    expected = path.lstat()
+    check_service(expected)
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as stream:
+        info = os.fstat(stream.fileno())
+        check_service(info)
+        if not os.path.samestat(expected, info):
+            raise OSError("spool file replaced")
+        return stream.read(limit)
+
+
 def _read_result(jobdir: str) -> dict[str, Any] | None:
     try:
-        with open(os.path.join(jobdir, SPOOL_RESULT), "rb") as handle:
-            raw = handle.read(SPOOL_RESULT_MAX_BYTES)
+        raw = service_bytes(Path(jobdir) / SPOOL_RESULT, SPOOL_RESULT_MAX_BYTES)
     except OSError:
         return None
     try:
@@ -1537,8 +1548,7 @@ def _retire_remote(jobdir: str) -> None:
         _cancel_locked(jobdir, withdraw=True)
         receipt = Path(jobdir) / SPOOL_RESULT
         if receipt.is_file() and (Path(jobdir) / SPOOL_SUBSCRIPTION_STARTED).is_file():
-            with receipt.open("rb") as stream:
-                data = stream.read(SPOOL_RESULT_MAX_BYTES + 1)
+            data = service_bytes(receipt, SPOOL_RESULT_MAX_BYTES + 1)
             if len(data) <= SPOOL_RESULT_MAX_BYTES:
                 _write_spool_file(jobdir, SPOOL_RESULT, finish_receipt(data))
         os.fsync(fd)
@@ -1747,18 +1757,9 @@ def runner_capabilities(spool: str | None = None) -> RunnerCapabilities | None:
     if not spool:
         return None
     try:
-        fd = os.open(
-            os.path.join(spool, SPOOL_HEARTBEAT),
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-        )
+        raw = service_bytes(Path(spool) / SPOOL_HEARTBEAT, 16384)
     except OSError:
         return None
-    try:
-        raw = os.read(fd, 16384)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
     return parse_capabilities(raw)
 
 

@@ -328,3 +328,124 @@ def test_required_drain_uses_one_checked_program(tmp_path, failure):
             assert "drain degraded" in out
     finally:
         box.conn.close()
+
+
+@pytest.mark.parametrize(
+    "name", ["heartbeat", "draining", "result.json", ".sandbox-readiness.lock"]
+)
+def test_service_alias(tmp_path, name, monkeypatch):
+    import sys
+    from hub.services import epic_plan_project_review_preflight as preflight
+
+    foreign = tmp_path / "prompt.txt"
+    foreign.write_bytes(b"unrelated input")
+    job = tmp_path / ("job-" + "1" * 16)
+    job.mkdir()
+    (job / "claimed").write_text("2" * 32)
+    path = (job if name == "result.json" else tmp_path) / name
+    os.link(foreign, path)
+    # audit observes builtin, Path and os.open below the reading code.
+    events = []
+    enabled = True
+
+    def watch(event, args):
+        if (
+            enabled
+            and event == "open"
+            and isinstance(args[0], str)
+            and args[0] == str(path)
+        ):
+            events.append(args[0])
+
+    sys.addaudithook(watch)
+    try:
+        if name == "heartbeat":
+            local_reviewer.runner_capabilities(str(tmp_path))
+        elif name == "draining":
+            local_reviewer._fresh_drain_marker(str(tmp_path))
+        elif name == "result.json":
+            local_reviewer._read_result(str(job))
+        else:
+            remote.heartbeat(tmp_path, "a" * 64, time.time())
+    finally:
+        enabled = False
+    assert not events
+    assert preflight._has_unsettled_job(tmp_path)
+
+
+def test_retry_claim_after_cancellation(tmp_path, monkeypatch):
+    from tests.test_epic_plan_cursor_remote import FIRST, TERMS, submit
+
+    name = submit(tmp_path, authority=b"test", deadline=int(time.time()) + 80)
+    assert remote.claim(tmp_path, name, FIRST, TERMS, time.time())
+    check = remote._check_publication
+
+    def revoke(*args):
+        deadline = check(*args)
+        local_reviewer._cancel_job(str(tmp_path / name), withdraw=False)
+        return deadline
+
+    monkeypatch.setattr(remote, "_check_publication", revoke)
+    assert not remote.claim(tmp_path, name, FIRST, TERMS, time.time())
+
+
+@pytest.mark.parametrize("marker", ["claimed", "result.json"])
+def test_power_loss_before_cleanup(tmp_path, monkeypatch, marker):
+    from tests.test_epic_plan_cursor_remote import FIRST, TERMS, submit
+
+    name = submit(tmp_path, authority=b"test", deadline=int(time.time()) + 80)
+    folder = tmp_path / name
+    data = {"status": "ok", "rc": 0}
+    if marker == "result.json":
+        assert remote.claim(tmp_path, name, FIRST, TERMS, time.time())
+        assert remote.start(tmp_path, name, FIRST, TERMS, time.time())
+    operation = (
+        (lambda: remote.claim(tmp_path, name, FIRST, TERMS, time.time()))
+        if marker == "claimed"
+        else (lambda: remote.finish(tmp_path, name, FIRST, data))
+    )
+    # A stopped process does not run its finally block.
+    original = Path.unlink
+
+    def interrupt(self, *args, **kwargs):
+        if self.name.startswith("." + marker + "-"):
+            return None
+        return original(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt)
+        assert operation()
+    assert operation()
+    assert (folder / marker).stat().st_nlink == 1
+
+
+@pytest.mark.parametrize("outcome", ["damaged", "link"])
+def test_project_result_requires_reconciliation(tmp_path, outcome) -> None:
+    from tests.test_remote_deploy_script import Sandbox
+
+    box = Sandbox(tmp_path)
+    try:
+        check_unsettled(box, outcome)
+    finally:
+        box.conn.close()
+
+
+def check_unsettled(box, outcome):
+    from tests.test_remote_deploy_script import _job
+
+    project = box.tmp / "project"
+    project.mkdir()
+    active = _job(project)
+    (active / "claimed").write_text("a" * 32)
+    (active / "subscription-started").write_text("a" * 32)
+    if outcome == "damaged":
+        (active / "result.json").write_text("{")
+    elif outcome == "link":
+        (active / "result.json").symlink_to(active / "job.json")
+    proc = box.start(PROC_PROJECT_SPOOL=str(project), DRAIN_BUDGET_SECONDS="2")
+    out, _ = proc.communicate(timeout=30)
+    assert proc.returncode != 0
+    assert "drain timeout" in out and active.name in out
+    assert not box.lines(), "проектный timeout не заблокировал выкладку"
+    assert (active / "job.json").exists()
+    assert not (project / "draining").exists()

@@ -422,7 +422,10 @@ async def test_snapshot_reference_is_opt_in_bound_and_compatible(
     monkeypatch.setattr(cursor, "public_snapshot_commit", eligibility)
     job = await fixture_job(db, tmp_path, monkeypatch, b"fixture authority", 1)
     seed_sandbox_heartbeat(tmp_path, TERMS, {"job": job, "nonce": FIRST})
-    assert remote.claim(tmp_path, job, FIRST, TERMS, NOW)
+    claimed = await client.post(
+        path, json={"action": "claim", "job": job, "nonce": FIRST}, headers=headers
+    )
+    assert claimed.status_code == 200
     payload = {"action": "input", "part": "snapshot", "job": job, "nonce": FIRST}
     offered = {**headers, "Accept": cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE}
 
@@ -514,7 +517,14 @@ async def test_sandbox_drift_before_atomic_start_refuses_publication(
         sandbox_payload(NOW, attempt={"job": job, "nonce": FIRST})
     )
     assert remote.heartbeat(tmp_path, TERMS, NOW, proof)
-    assert remote.claim(tmp_path, job, FIRST, TERMS, NOW)
+    await epic_plan_cursor_api._claim(
+        db,
+        tmp_path,
+        TERMS,
+        None,
+        epic_plan_cursor_api._Claim(action="claim", job=job, nonce=FIRST),
+        seal,
+    )
 
     def revoke_receipt():
         assert remote.heartbeat(
@@ -690,7 +700,7 @@ def test_cancellation_and_link_are_serialized(
     marker = (
         local.SPOOL_CLAIMED if action == "claim" else local.SPOOL_SUBSCRIPTION_STARTED
     )
-    check, link = remote._check_publication, os.link
+    check, link = remote._check_publication, remote._publish_exclusive
     observations = []
 
     def after_sync(path, data):
@@ -723,7 +733,7 @@ def test_cancellation_and_link_are_serialized(
 
     monkeypatch.setattr(local, "_write_spool_file", observe_cancel)
     monkeypatch.setattr(remote, "_check_publication", after_sync)
-    monkeypatch.setattr(os, "link", observe_link)
+    monkeypatch.setattr(remote, "_publish_exclusive", observe_link)
     operation = remote.claim if action == "claim" else remote.start
     assert operation(tmp_path, name, FIRST, TERMS, NOW) is not cancel_first
     assert observations == (["cancel"] if cancel_first else ["link"])

@@ -569,17 +569,21 @@ class Worker:
     def _close(self, job: Path, state: str, identity: dict[str, str]) -> None:
         # Same correlation key as task_subscription_dispatch.holder. Keep it
         # through a restart without retaining the nonce or any input bytes.
+        # A crash at any later step must resume cleanup, never claim again.
+        _durable_write(job / "terminal", state.encode())
         key = hashlib.sha256(f"{job.name}/{identity['nonce']}".encode()).hexdigest()
         _durable_write(job / "attempt.sha256", key.encode("ascii"))
         for name in JOB_INPUTS:
             (job / name).unlink(missing_ok=True)
-        _durable_write(job / "terminal", state.encode())
         (self.state / "pending.json").unlink()
 
     async def _step(self, job: Path, identity: dict[str, str]) -> None:
         result_path = job / "result.json"
         if (job / "terminal").exists():
             self._close(job, (job / "terminal").read_text(), identity)
+            return
+        if (job / "attempt.sha256").exists():
+            self._close(job, "review_outcome_unknown", identity)
             return
         if not result_path.exists():
             if (job / "start-requested").exists():

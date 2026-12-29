@@ -200,6 +200,7 @@ def _handle(
     terms: str,
     op: _Operation,
     project: project_transport.ProjectRoute | None,
+    expected: bytes | None = None,
 ) -> Response:
     now = time.time()
     if isinstance(op, _Heartbeat):
@@ -207,7 +208,7 @@ def _handle(
     if not isinstance(op, (_State, _Finish)):
         raise _failure(422, "cursor_worker_message_invalid")
     authority = spool.authority_binding(path, op.job, finish=isinstance(op, _Finish))
-    if not authority:
+    if not authority or expected != authority:
         raise _failure(409, "cursor_worker_operation_refused")
     if project is not None:
         _project_binding(authority, project, after_start=True)
@@ -384,7 +385,9 @@ async def _start(
         return _checked(False)
     confirmed = await _confirm(db, project, bound, authority, receipt)
     return _checked(
-        confirmed and await run_in_threadpool(_current_start, path, op, authority)
+        confirmed
+        and await run_in_threadpool(_current_start, path, op, authority)
+        and await queue.confirm_start(db, op)
     )
 
 
@@ -454,7 +457,7 @@ async def _lookup(db, path, job, project, holder=None):
                     return False
             return await cursor.queue_eligible(conn, authority, row)
 
-        return await queue.lookup(db, path, job, standard)
+        return await queue.lookup(db, path, job, standard, holder)
 
     async def eligible(conn, authority, row):
         try:
@@ -470,7 +473,7 @@ async def _lookup(db, path, job, project, holder=None):
         except (HTTPException, epic_plan.PlanRefusal):
             return False
 
-    return await queue.lookup(db, path, job, eligible)
+    return await queue.lookup(db, path, job, eligible, holder)
 
 
 def _ready(path, terms, project):
@@ -580,6 +583,8 @@ async def _claim(db, path, terms, project, op, seal):
             db, seal.authority, op.job, op.nonce, "claim", b""
         ):
             raise _failure(409, "cursor_worker_approval_unavailable")
+        if not await queue.record_claim(db, op):
+            raise _failure(409, "cursor_worker_approval_unavailable")
         reply = await run_in_threadpool(
             _publish_claim, path, terms, op, seal.authority, project
         )
@@ -641,6 +646,8 @@ async def _admit_operation(request, path, terms, project, op):
     )
     seal = await _lookup(db, path, op.job, project, op)
     if seal is None:
+        if isinstance(op, _Input):
+            raise _failure(409, "cursor_worker_input_refused")
         raise _failure(409, "cursor_worker_approval_unavailable")
     with _bound(seal, path, terms, project):
         if isinstance(op, _Claim):
@@ -702,4 +709,10 @@ async def cursor_worker(request: Request) -> Response:
             )
         except hold.Closed as exc:
             raise _failure(409, "cursor_worker_spool_draining") from exc
-    return await run_in_threadpool(_handle, path, account, terms, op, project)
+    expected = None
+    if isinstance(op, (_State, _Finish)):
+        db = getattr(request.state, "db", None) or request.app.state.db
+        expected = await queue.started_authority(db, path, op)
+        if not expected:
+            raise _failure(409, "cursor_worker_operation_refused")
+    return await run_in_threadpool(_handle, path, account, terms, op, project, expected)
