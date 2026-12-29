@@ -288,6 +288,22 @@ def test_time():
 
 
 def test_separation():
+    # A swap violates the binding but neither set of appointments overlaps.
+    doc = example()
+    admin, operator = doc["records"][:2]
+    admin["subject"], operator["subject"] = operator["subject"], admin["subject"]
+    assert reasons(read(doc)) == {
+        "admin": ["contract_mismatch"],
+        "operator": ["contract_mismatch"],
+    }
+    doc = example()
+    admin, operator = doc["records"][:2]
+    admin["subject"], operator["issuer"] = operator["issuer"], admin["subject"]
+    assert reasons(read(doc)) == {
+        "admin": ["contract_mismatch"],
+        "operator": ["contract_mismatch"],
+    }
+
     # Whitespace disqualifies a binding, but must not implicate another role.
     for field, actor in (
         ("subject", "service-1"),

@@ -310,8 +310,8 @@ def conflicts(ref, groups):
     # to the positions carrying the conflicting role, not all appointments.
     for name in PARTIES:
         roles[ref[name]].setdefault(name, set())
-    for key, spec in ref["expected"].items():
-        for row in [spec, *groups[key]]:
+    for key in SOURCES:
+        for row in groups.get(key, ()):
             for name in ("subject", "issuer", "controller", "checker", "journal_owner"):
                 actor = row.get(name, "")
                 if actor.strip():
@@ -362,7 +362,10 @@ def summarize(doc):
     at, groups = validate_document(doc)
     ref = doc["reference"]
     general = ["unknown_id"] if groups.keys() - SOURCES.keys() else []
-    bad = conflicts(ref, groups)
+    # Expected roles and supplied roles describe separate sets of appointments.
+    # Comparing across the two would count a swap as a simultaneous assignment.
+    expected = {key: [spec] for key, spec in ref["expected"].items()}
+    bad = conflicts(ref, expected) | conflicts(ref, groups)
     rows = []
     for number, key in enumerate(SOURCES, 1):
         records = groups[key]
