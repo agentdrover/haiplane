@@ -150,8 +150,19 @@ spool_problem() {
   fi
 }
 
+# Match Hub before *any* content read. BSD and GNU stat differ on macOS/Linux.
+single_service_file() {
+  local links
+  [ ! -L "$1" ] && [ -f "$1" ] || return 1
+  case "$OSTYPE" in
+    darwin*) links="$(stat -f '%l' "$1" 2>/dev/null)" || return 1 ;;
+    *) links="$(stat -c '%h' "$1" 2>/dev/null)" || return 1 ;;
+  esac
+  [ "$links" = 1 ]
+}
+
 marker_field() {
-  [ -f "$MARKER" ] || return 1
+  single_service_file "$MARKER" || return 1
   sed -n "s/^$1=//p" "$MARKER" 2>/dev/null | head -n 1
 }
 
@@ -179,7 +190,7 @@ valid_expiry() {
 
 required_expiry() {
   local expires
-  [ -f "$MARKER" ] && [ ! -L "$MARKER" ] || return 5
+  single_service_file "$MARKER" || return 5
   expires="$(marker_field expires)" || return 5
   # Reject duplicate fields: Hub reads the last value, not the first.
   [ "$(cat "$MARKER")" = "$(printf 'owner=%s\nexpires=%s' "$OWNER" "$expires")" ] || return 5
@@ -189,7 +200,8 @@ required_expiry() {
 
 # Atomic: write beside the marker, then rename. Needs the lock.
 write_marker() {
-  local tmp="$SPOOL/draining.tmp.$$" previous="${1:-}"
+  local tmp previous="${1:-}"
+  tmp="$(mktemp "$SPOOL/draining.tmp.XXXXXXXX")" || return 1
   printf 'owner=%s\nexpires=%s\n' "$OWNER" "$(($(now) + TTL))" >"$tmp" || {
     rm -f "$tmp"
     return 1
@@ -214,6 +226,9 @@ write_marker() {
 # Set our marker unless someone else's fresh one stands. rc 3 = foreign marker.
 set_marker_unless_foreign() {
   local other
+  if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
+    single_service_file "$MARKER" || return 5
+  fi
   if other="$(foreign_fresh_marker)"; then
     echo "$other" >&2
     return 3
@@ -224,6 +239,9 @@ set_marker_unless_foreign() {
 # Renew our marker, but never take over a foreign one. rc 4 = not ours.
 renew_marker() {
   local owner previous=""
+  if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
+    single_service_file "$MARKER" || return 5
+  fi
   owner="$(marker_field owner || true)"
   if [ "$owner" = "$OWNER" ]; then
     if [ "$REQUIRE_IDLE" = 1 ]; then

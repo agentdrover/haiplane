@@ -449,3 +449,62 @@ def check_unsettled(box, outcome):
     assert not box.lines(), "проектный timeout не заблокировал выкладку"
     assert (active / "job.json").exists()
     assert not (project / "draining").exists()
+
+
+@pytest.mark.parametrize("command", ["verify", "recheck", "renew-loop", "acquire"])
+@pytest.mark.parametrize("alias", ["hard", "symbolic"])
+def test_drain_marker_requires_a_single_name(tmp_path, alias, command):
+    from tests.test_review_drain import _run, install_flock
+
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    payload = f"owner=deploy-test\nexpires={int(time.time()) + 300}\n"
+    original = tmp_path / "other"
+    original.write_text(payload)
+    marker = tmp_path / "draining"
+    (os.link if alias == "hard" else os.symlink)(original, marker)
+    assert local_reviewer._fresh_drain_marker(str(tmp_path)) is None
+    result = _run(
+        [command],
+        tmp_path,
+        bin_dir,
+        DRAIN_REQUIRE_IDLE="1",
+        DRAIN_MAX_HOLD_SECONDS="2",
+        DRAIN_RENEW_SECONDS="1",
+    )
+    assert result.returncode != 0
+    assert marker.samefile(original) and original.read_text() == payload
+
+
+def test_finish_survives_concurrent_retirement(tmp_path, monkeypatch):
+    from tests.test_epic_plan_cursor_remote import FIRST, TERMS, submit
+
+    name = submit(tmp_path, authority=b"fixture", deadline=int(time.time()) + 90)
+    folder = tmp_path / name
+    assert remote.claim(tmp_path, name, FIRST, TERMS, time.time())
+    assert remote.start(tmp_path, name, FIRST, TERMS, time.time())
+    result = {"status": "ok", "rc": 0}
+    assert remote.finish(tmp_path, name, FIRST, result)
+    prior = remote._read
+    raced = []
+
+    def change(path, limit):
+        if path.name == "result.json" and not raced:
+            descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raced.append("serialized")
+                    return prior(path, limit)
+            finally:
+                os.close(descriptor)
+            local_reviewer._retire_remote(str(folder))
+            raced.append("replaced")
+            return None
+        return prior(path, limit)
+
+    monkeypatch.setattr(remote, "_read", change)
+    assert remote.finish(tmp_path, name, FIRST, result)
+    assert raced
+    assert not remote.finish(tmp_path, name, FIRST, dict(result, rc=1))

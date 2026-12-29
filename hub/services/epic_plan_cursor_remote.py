@@ -265,16 +265,16 @@ def _publish_exclusive(source, target):
 
 def _link_marker(scratch, path, data, deadline, before_link):
     if deadline is None:  # A late result is still receivable after cancellation.
-        with spool_protocol.locked_job(path.parent):
-            if before_link is None:
-                raise OSError("finish holder unavailable")
-            before_link()
-            if (
-                _present(path.parent / spool_protocol.SPOOL_CANCEL)
-                and json.loads(data).get("cancelled") is not True
-            ):
-                raise OSError("cancelled")
-            _publish_exclusive(scratch, path)
+        # finish() already holds the same directory lock as retirement.
+        if before_link is None:
+            raise OSError("finish holder unavailable")
+        before_link()
+        if (
+            _present(path.parent / spool_protocol.SPOOL_CANCEL)
+            and json.loads(data).get("cancelled") is not True
+        ):
+            raise OSError("cancelled")
+        _publish_exclusive(scratch, path)
         return
     # Start already holds the heartbeat lock. Always take it before the job
     # lock, which also serializes cancellation and retirement of the inputs.
@@ -292,7 +292,7 @@ def _link_marker(scratch, path, data, deadline, before_link):
             path.parent / spool_protocol.SPOOL_RESULT
         ):
             raise OSError("spool order closed")
-        if time.time() >= deadline:
+        if _present(path.parent / _STARTED) or time.time() >= deadline:
             raise OSError("expired job deadline")
         if path.name == spool_protocol.SPOOL_CLAIMED and _owned(
             path.parent, path.name, data.decode("ascii")
@@ -560,6 +560,18 @@ def finish(spool: Path, job: str, nonce: str, result: dict[str, Any]) -> bool:
     ).encode()
     if len(data) > RESULT_CAP:
         return False
+    try:
+        with spool_protocol.locked_job(path) as fd:
+            if not os.path.samestat(os.fstat(fd), path.lstat()) or not _owned(
+                path, _STARTED, nonce
+            ):
+                return False
+            return _finish_locked(path, job, nonce, result, data)
+    except OSError:
+        return False
+
+
+def _finish_locked(path, job, nonce, result, data):
     receipt = path / spool_protocol.SPOOL_RESULT
     recorded = _read(receipt, RESULT_CAP)
     if path.name != job:

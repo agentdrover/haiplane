@@ -204,7 +204,7 @@ def issue(tmp_path, db, monkeypatch):
 @pytest.mark.parametrize(
     "mode", ["copy", "authority", "prompt", "directory", "withdrawn", "foreign"]
 )
-async def test_replaced_before_claim(issue, wire, opened, mode):
+async def test_replaced_before_claim(issue, wire, opened, mode, monkeypatch):
     from shutil import copytree
 
     a = await issue()
@@ -222,7 +222,15 @@ async def test_replaced_before_claim(issue, wire, opened, mode):
         (a / local.SPOOL_SUBSCRIPTION_AUTHORITY).write_bytes(b"ordinary-2")
     else:
         (a / local.SPOOL_SUBSCRIPTION_AUTHORITY).write_bytes(b"unassigned")
+    from hub.services import cursor_spool_binding as queue
+
+    async def only_target(db, path):
+        return [a.name]
+
     opened.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "candidates", only_target)
+        assert (await wire("next")).json() == {"job": None}
     for action, fields in [("claim", {}), ("input", {"part": "job"}), ("start", {})]:
         assert (await wire(action, a.name, **fields)).status_code == 409
     assert opened == []

@@ -387,7 +387,7 @@ async def _start(
     return _checked(
         confirmed
         and await run_in_threadpool(_current_start, path, op, authority)
-        and await queue.confirm_start(db, op)
+        and await queue.confirm_start(db, op, seal)
     )
 
 
@@ -544,17 +544,23 @@ async def _offer(db, path, terms, project):
             continue
         with _bound(seal, path, terms, project):
             eligible = await _read_authorized(db, path, project, seal, None, terms)
-        if (
-            eligible
-            and await _lookup(db, path, name, project) == seal
-            and (
-                project is not None
-                or await cursor.ordinary.may_offer(db, seal.authority)
-            )
-            and await queue.offered(db, name)
-            and _ready(path, terms, project)
-        ):
+        if not eligible:
+            continue
+        try:
+            async with queue.final_write(db, seal, None):
+                if await _lookup(db, path, name, project) != seal:
+                    raise queue.DeliveryRefused
+                if project is None and not await cursor.ordinary.may_offer(
+                    db, seal.authority
+                ):
+                    raise queue.DeliveryRefused
+                if not await queue.record_offer(db, name) or not _ready(
+                    path, terms, project
+                ):
+                    raise queue.DeliveryRefused
             return name
+        except queue.DeliveryRefused:
+            continue
     return None
 
 
@@ -576,7 +582,7 @@ async def _claim(db, path, terms, project, op, seal):
     if db.in_transaction:
         raise _failure(409, "cursor_worker_approval_unavailable")
     # Serialize revocation with reserving the holder and publishing its marker.
-    async with write_transaction(db):
+    async with queue.final_write(db, seal, op):
         if await _lookup(db, path, op.job, project, op) != seal:
             raise _failure(409, "cursor_worker_approval_unavailable")
         if project is None and not await cursor.ordinary.accept_input(
@@ -611,7 +617,7 @@ async def _input(db, path, terms, project, op, seal, public):
         else _input_reply(raw, digest)
     )
     # Recheck after I/O. A lost holder must roll back acceptance of this part.
-    async with write_transaction(db):
+    async with queue.final_write(db, seal, op):
         if await _lookup(db, path, op.job, project, op) != seal:
             raise _failure(409, "cursor_worker_input_refused")
         if project is None and not await cursor.ordinary.accept_input(
@@ -625,7 +631,8 @@ async def _input(db, path, terms, project, op, seal, public):
         _require_ready(path, terms, project)
     # A concurrent heartbeat during commit can still veto delivery.
     _require_ready(path, terms, project)
-    return reply
+    with queue.delivery(seal, op):
+        return reply
 
 
 async def _admit_operation(request, path, terms, project, op):
@@ -657,9 +664,8 @@ async def _admit_operation(request, path, terms, project, op):
                 db, path, terms, project, op, seal, snapshot is not None
             )
         reply = await _start(request, path, terms, op, seal, project)
-    if not await run_in_threadpool(seal.intact):
-        raise _failure(409, "cursor_worker_operation_refused")
-    return reply
+    with queue.delivery(seal, op):
+        return reply
 
 
 async def _serialized_operation(request, path, terms, project, op):
@@ -707,6 +713,8 @@ async def cursor_worker(request: Request) -> Response:
             return await _wait_for_commit(
                 request, path, terms, project, op, protected=hold.protected(path)
             )
+        except queue.DeliveryRefused as exc:
+            raise _failure(409, "cursor_worker_operation_refused") from exc
         except hold.Closed as exc:
             raise _failure(409, "cursor_worker_spool_draining") from exc
     expected = None

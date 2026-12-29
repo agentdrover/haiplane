@@ -354,7 +354,7 @@ async def test_external_evidence_lost_during_marker_fsync(
     ready.cloud.assert_not_awaited()
 
 
-@pytest.mark.parametrize("operation", ["next", "input", "start"])
+@pytest.mark.parametrize("operation", ["next", "claim", "input", "start"])
 async def test_revoke_at_busy_input_directory(
     ready,
     db_dsn,
@@ -367,7 +367,9 @@ async def test_revoke_at_busy_input_directory(
     import os
     from hub import db as hub_db
 
-    _, call, job = await wire_job(ready, client, monkeypatch, claim=operation != "next")
+    _, call, job = await wire_job(
+        ready, client, monkeypatch, claim=operation in ("input", "start")
+    )
     if operation == "start":
         for part in ("job", "prompt", "snapshot"):
             assert (await call("input", part=part)).status_code == 200
@@ -423,3 +425,109 @@ async def test_offset_change_invalidates_signed_version_before_submission(case, 
     with pytest.raises(HTTPException):
         policy.recheck(proof)
     assert (await policy.record(c.db, c.tid))["dispatch_id"] is None
+
+
+@pytest.mark.parametrize("operation", ["next", "input", "start"])
+async def test_file_cancel_before_delivery(ready, client, monkeypatch, operation):
+    _, call, job = await wire_job(ready, client, monkeypatch, claim=operation != "next")
+    if operation == "start":
+        for name in ("job", "prompt", "snapshot"):
+            assert (await call("input", part=name)).status_code == 200
+    name = "_confirm" if operation == "start" else "_read_authorized"
+    original = getattr(api, name)
+    calls = []
+
+    async def revoke(*args, **kwargs):
+        data = await original(*args, **kwargs)
+        assert data
+        local._cancel_job(str(job), withdraw=False)
+        calls.append(operation)
+        return data
+
+    monkeypatch.setattr(api, name, revoke)
+    result = await call(
+        operation, **({"part": "prompt"} if operation == "input" else {})
+    )
+    assert calls == [operation]
+    if operation == "next":
+        assert result.json() == {"job": None}
+    else:
+        assert result.status_code == 409
+    if operation == "input":
+        assert not (await policy.record(ready.db, ready.tid))["input_parts"]
+
+
+@pytest.mark.parametrize("operation", ["next", "claim", "input", "start"])
+async def test_deadline_at_pool_handoff(
+    case,  # noqa: F811
+    client,
+    tmp_path,
+    monkeypatch,
+    operation,
+    file_events,  # noqa: F811
+):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    until = datetime.now(UTC) + timedelta(seconds=10)
+    c = await setup_review(case, monkeypatch, tmp_path, until=until.isoformat())
+    _, call, job = await wire_job(
+        c, client, monkeypatch, claim=operation in ("input", "start")
+    )
+    if operation == "start":
+        for name in ("job", "prompt", "snapshot"):
+            assert (await call("input", part=name)).status_code == 200
+    target = {
+        "next": api.spool._next_refusal,
+        "input": api._read_part,
+        "claim": api._publish_claim,
+        "start": api.spool.may_start,
+    }[operation]
+    original = api.run_in_threadpool
+    passed = []
+
+    async def slow(func, *args, **kw):
+        if func is target:
+            passed.append(True)
+            monkeypatch.setattr(
+                api.spool, "time", SimpleNamespace(time=lambda: until.timestamp())
+            )
+        return await original(func, *args, **kw)
+
+    monkeypatch.setattr(api, "run_in_threadpool", slow)
+    file_events.clear()
+    reply = await call(
+        operation, **({"part": "prompt"} if operation == "input" else {})
+    )
+    assert passed and not file_events
+    if operation == "next":
+        assert reply.json() == {"job": None}
+    else:
+        assert reply.status_code == 409
+    assert not (job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+
+async def test_cancel_before_start_confirmation(ready, client, monkeypatch):
+    from hub.db import fetchall
+
+    _, call, job = await wire_job(ready, client, monkeypatch)
+    for name in ("job", "prompt", "snapshot"):
+        assert (await call("input", part=name)).status_code == 200
+    original = api.queue.confirm_start
+    attempted = []
+
+    async def withdraw(*args):
+        local._cancel_job(str(job), withdraw=False)
+        attempted.append(True)
+        return await original(*args)
+
+    monkeypatch.setattr(api.queue, "confirm_start", withdraw)
+    assert (await call("start")).status_code == 409
+    assert attempted
+    [record] = await fetchall(
+        ready.db, "SELECT started FROM cursor_spool_jobs WHERE job=?", (job.name,)
+    )
+    assert record["started"] == 0
+    assert (job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+    assert (await call("start")).status_code == 409
+    assert len(attempted) == 1

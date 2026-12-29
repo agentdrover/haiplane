@@ -53,6 +53,10 @@ class Seal:
         except (OSError, KeyError, TypeError):
             return False
 
+    def live(self):
+        cutoff = self.files.get("start_before")
+        return type(cutoff) is int and remote.time.time() < cutoff
+
     def intact(self):
         try:
             return self.matches() and all(
@@ -91,6 +95,8 @@ class Seal:
                 )
             ):
                 raise OSError("spool order closed")
+            if not self.live():
+                raise OSError("spool deadline elapsed")
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(path.name, flags, dir_fd=directory), "rb") as stream:
                 if (
@@ -158,6 +164,8 @@ def publisher(
         folder = Path(jobdir)
         files = {
             "folder": _folder_id(folder),
+            # Pinned from publisher bytes, never from the reader's job.json.
+            "start_before": json.loads(metadata)["start_before"],
             "authority": _identity(folder / local.SPOOL_SUBSCRIPTION_AUTHORITY),
             local.SPOOL_JOB: _stamp(Path(tmp), metadata),
             local.SPOOL_PROMPT: _stamp(folder / local.SPOOL_PROMPT, prompt.encode()),
@@ -196,7 +204,7 @@ def _registered_seal(root, name, row):
         if not authority or sha256(authority).hexdigest() != row["authority_hash"]:
             return None
         seal = Seal(folder, authority, files)
-        return seal if seal.intact() else None
+        return seal if seal.intact() and seal.live() else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -228,8 +236,67 @@ async def record_claim(db, op):
     return changed.rowcount == 1
 
 
-async def confirm_start(db, op):
-    async with storage.write_transaction(db):
+class DeliveryRefused(Exception):
+    """The order closed while the request was in flight."""
+
+
+def _check_delivery(seal, op):
+    folder = seal.folder
+    if not seal.intact() or any(
+        remote._present(folder / name)
+        for name in (local.SPOOL_CANCEL, local.SPOOL_RESULT)
+    ):
+        raise DeliveryRefused
+    claimed = local.SPOOL_CLAIMED
+    if op is None:
+        if remote._present(folder / claimed):
+            raise DeliveryRefused
+    elif not remote._owned(folder, claimed, op.nonce):
+        raise DeliveryRefused
+    marker = local.SPOOL_SUBSCRIPTION_STARTED
+    if op is not None and op.action == "start":
+        if not remote._owned(folder, marker, op.nonce):
+            raise DeliveryRefused
+    elif remote._present(folder / marker):
+        raise DeliveryRefused
+    if not seal.live():
+        raise DeliveryRefused
+
+
+@contextlib.contextmanager
+def delivery(seal, op=None):
+    """No wait while holding the DB writer. Keep the pin until after commit."""
+    try:
+        fd = os.open(seal.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise DeliveryRefused from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            parent = os.fstat(fd)
+            if [parent.st_dev, parent.st_ino] != seal.files["folder"]:
+                raise DeliveryRefused
+        except OSError as exc:
+            raise DeliveryRefused from exc
+        _check_delivery(seal, op)
+        yield
+        _check_delivery(seal, op)
+    finally:
+        os.close(fd)
+
+
+@contextlib.asynccontextmanager
+async def final_write(db, seal, op):
+    # Acquire DB first. Only take the directory pin after all file I/O and
+    # marker publication. A cancellation that already won rolls back this write.
+    with contextlib.ExitStack() as stack:
+        async with storage.write_transaction(db):
+            yield
+            stack.enter_context(delivery(seal, op))
+
+
+async def confirm_start(db, op, seal):
+    async with final_write(db, seal, op):
         changed = await db.execute(
             """UPDATE cursor_spool_jobs SET started=1
         WHERE job=? AND started=0 AND holder=?""",
@@ -318,8 +385,12 @@ async def offered(db, name):
     if db.in_transaction:
         return False
     async with storage.write_transaction(db):
-        updated = await db.execute(
-            "UPDATE cursor_spool_jobs SET offers=(SELECT MAX(offers)+1 FROM cursor_spool_jobs) WHERE job=?",
-            (name,),
-        )
-        return updated.rowcount == 1
+        return await record_offer(db, name)
+
+
+async def record_offer(db, name):
+    updated = await db.execute(
+        "UPDATE cursor_spool_jobs SET offers=(SELECT MAX(offers)+1 FROM cursor_spool_jobs) WHERE job=?",
+        (name,),
+    )
+    return updated.rowcount == 1
