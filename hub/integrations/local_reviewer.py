@@ -1117,7 +1117,10 @@ def _fresh_drain_marker(spool: str) -> str | None:
     """
     path = os.path.join(spool, SPOOL_DRAIN_MARKER)
     try:
-        raw = service_bytes(Path(path), 4096).decode("utf-8", "replace")
+        data = service_bytes(Path(path), 4097)
+        if len(data) > 4096:
+            return "?"
+        raw = data.decode("utf-8", "replace")
     except FileNotFoundError:
         return None
     except OSError:

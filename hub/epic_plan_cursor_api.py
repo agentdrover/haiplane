@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Annotated, Literal
@@ -676,8 +677,27 @@ async def _serialized_operation(request, path, terms, project, op):
         return await _admit_operation(request, path, terms, project, op)
 
 
+async def _unguarded_operation(request, path, terms, project, op):
+    # The project locks its own start. The pilot and ordinary route also
+    # serialize with deployment before reserving the DB writer, unless the
+    # permanent window already holds the descriptor in _serialized_operation.
+    if project is not None or not isinstance(op, _Start):
+        return await _admit_operation(request, path, terms, project, op)
+    try:
+        fd = await run_in_threadpool(project_transport._acquire_lock, str(path))
+    except local_reviewer.DrainActive as exc:
+        raise hold.Closed("drain lock unavailable") from exc
+    if fd is None:
+        raise hold.Closed("drain lock unavailable")
+    try:
+        await run_in_threadpool(hold.admit, path, fd, op.action)
+        return await _admit_operation(request, path, terms, project, op)
+    finally:
+        os.close(fd)
+
+
 async def _wait_for_commit(request, path, terms, project, op, *, protected=True):
-    operation = _serialized_operation if protected else _admit_operation
+    operation = _serialized_operation if protected else _unguarded_operation
     task = asyncio.create_task(operation(request, path, terms, project, op))
     try:
         return await asyncio.shield(task)

@@ -92,6 +92,11 @@ PROGRESS_EVERY="${DRAIN_PROGRESS_SECONDS:-30}"
 POLL="${DRAIN_POLL_SECONDS:-2}"
 REQUIRE_IDLE="${DRAIN_REQUIRE_IDLE:-0}"
 OWNER="${DRAIN_OWNER:-deploy-$$-$(date +%s)}"
+valid_owner() {
+  local LC_ALL=C
+  [ "${#OWNER}" -le 4000 ] && [[ "$OWNER" != *$'\n'* && "$OWNER" != *$'\r'* ]]
+}
+valid_owner || { echo "drain degraded (недопустимый владелец маркера)" >&2; exit 1; }
 DEADLINE="${DRAIN_DEADLINE:-$(($(date +%s) + BUDGET))}"
 MAX_HOLD="${DRAIN_MAX_HOLD_SECONDS:-$((BUDGET + 3600))}"
 # Lock wait of one renewal; a busy lock is retried on the next round.
@@ -186,8 +191,10 @@ single_service_file() {
 
 # Read one complete lease. Errors and ambiguous values never grant ownership.
 marker_field() {
-  local body owner expires
+  local body owner expires size
   single_service_file "$MARKER" || return 1
+  size="$(wc -c <"$MARKER")" || return 1
+  [ "$size" -le 4096 ] || return 1
   body="$(cat "$MARKER" 2>/dev/null)" || return 1
   owner="${body%%$'\n'*}"
   owner="${owner#owner=}"
@@ -241,10 +248,34 @@ write_marker() {
   fi
 }
 
+# A shell test cannot distinguish a missing entry from a failed stat.
+# Count names only. Never follow links or open job directories.
+inventory() {
+  python3 -I -B -c '
+import os, re, sys
+try:
+    entries = os.listdir(sys.argv[1])
+except OSError:
+    sys.exit(5)
+if sys.argv[2] == "marker":
+    print(int("draining" in entries))
+else:
+    for name in entries:
+        if name.startswith("job-"):
+            print(name if re.fullmatch("job-[0-9a-f]{16}", name) else "unsettled")
+' "$SPOOL" "$1"
+}
+
 # Set our marker unless someone else's fresh one stands. rc 3 = foreign marker.
 set_marker_unless_foreign() {
-  local other expires current
-  if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
+  local other expires current present=0
+  if [ "$REQUIRE_IDLE" = 1 ]; then
+    present="$(inventory marker)" || return 5
+    [[ "$present" == 0 || "$present" == 1 ]] || return 5
+  elif [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
+    present=1
+  fi
+  if [ "$present" = 1 ]; then
     other="$(marker_field owner)" || return 5
     expires="$(marker_field expires)" || return 5
     current="$(now)" || return 5
@@ -282,17 +313,11 @@ active_jobs() {
   local d name
   if [ "$REQUIRE_IDLE" = 1 ]; then
     required_expiry >/dev/null || return 5
+    inventory jobs || return 5
+    required_expiry >/dev/null || return 5
+    return 0
   fi
   for d in "$SPOOL"/job-*; do
-    # Only an independently reconciled, archived job leaves a required queue.
-    if [ "$REQUIRE_IDLE" = 1 ]; then
-      if [ -e "$d" ] || [ -L "$d" ]; then
-        name="${d##*/}"
-        [[ "$name" =~ ^job-[0-9a-f]{16}$ ]] || name="unsettled"
-        echo "$name"
-      fi
-      continue
-    fi
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     name="${d##*/}"
     [[ "$name" =~ ^job-[0-9a-f]{16}$ ]] || continue
@@ -301,9 +326,12 @@ active_jobs() {
       echo "$name"
     fi
   done
-  if [ "$REQUIRE_IDLE" = 1 ]; then
-    required_expiry >/dev/null || return 5
-  fi
+}
+
+verify_idle() {
+  local jobs
+  jobs="$(active_jobs)" || return 5
+  [ -z "$jobs" ] || return 5
 }
 
 emit() { echo "$*"; }
@@ -515,7 +543,7 @@ main() {
   case "$cmd" in
     acquire) cmd_acquire ;;
     recheck) cmd_recheck ;;
-    verify) locked "$(lock_wait)" required_expiry >/dev/null ;;
+    verify) REQUIRE_IDLE=1; locked "$(lock_wait)" verify_idle ;;
     renew-loop) cmd_renew_loop ;;
     release) cmd_release ;;
     *)

@@ -292,6 +292,8 @@ def _link_marker(scratch, path, data, deadline, before_link):
             path.parent / spool_protocol.SPOOL_RESULT
         ):
             raise OSError("spool order closed")
+        if spool_protocol._fresh_drain_marker(str(path.parent.parent)):
+            raise OSError("spool draining")
         if _present(path.parent / _STARTED) or time.time() >= deadline:
             raise OSError("expired job deadline")
         if path.name == spool_protocol.SPOOL_CLAIMED and _owned(

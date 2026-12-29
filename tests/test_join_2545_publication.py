@@ -162,3 +162,82 @@ def test_physical_receipt_lost_during_marker_fsync(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "fsync", change)
     assert not transport.publish_start(route, job, nonce, receipt)
     assert lost and not (tmp_path / job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+
+def test_start_refused_after_drain_during_sync(tmp_path, monkeypatch):
+    import time
+    from tests.test_epic_plan_cursor_remote import submit, FIRST, TERMS
+
+    job = submit(
+        tmp_path, deadline=int(time.time()) + 60, terms=TERMS, authority=b"pilot"
+    )
+    receipt = SandboxReceipt.model_validate(
+        sandbox_payload(attempt={"job": job, "nonce": FIRST})
+    )
+    assert remote.heartbeat(tmp_path, TERMS, time.time(), receipt)
+    assert remote.claim(tmp_path, job, FIRST, TERMS, time.time())
+    check = remote._check_publication
+
+    def after_sync(path, data):
+        result = check(path, data)
+        assert path.name == local.SPOOL_SUBSCRIPTION_STARTED
+        (tmp_path / "draining").write_text(
+            f"owner=stop\nexpires={int(time.time()) + 300}\n"
+        )
+        return result
+
+    monkeypatch.setattr(remote, "_check_publication", after_sync)
+    assert not remote.start_with_sandbox(tmp_path, job, FIRST, TERMS, receipt)
+    assert (tmp_path / "draining").is_file()
+    assert not (tmp_path / job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+
+@pytest.mark.parametrize(
+    "owner", ["a" * 4075, "я" * 2060, "two\nlines"], ids=["cut", "bytes", "newline"]
+)
+def test_unverifiable_owner_never_accepted(tmp_path, owner):
+    from tests.test_review_drain import install_flock, _run
+
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    result = _run(
+        ["acquire"], tmp_path, bin_dir, DRAIN_OWNER=owner, DRAIN_REQUIRE_IDLE="1"
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / "draining").exists()
+
+
+def test_oversized_drain_refuses_hub(tmp_path):
+    import time
+
+    marker = tmp_path / "draining"
+    marker.write_text("owner=" + "a" * 4075 + f"\nexpires={int(time.time()) + 300}\n")
+    assert marker.stat().st_size > 4096
+    assert local._fresh_drain_marker(str(tmp_path))
+
+
+@pytest.mark.parametrize("stage", ["acquire", "recheck", "verify"])
+def test_required_queue_scan_error_stops_transition(tmp_path, stage):
+    from tests.test_review_drain import install_flock, _run
+
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    if stage != "acquire":
+        assert (
+            _run(["acquire"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode == 0
+        )
+    tool = bin_dir / "python3"
+    tool.write_text("#!/bin/sh\nexit 5\n")
+    tool.chmod(0o755)
+    assert _run([stage], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode != 0
+
+
+@pytest.mark.parametrize("name", ["job-1234567890abcdef", "job-*", "job-missing"])
+def test_required_verify_rechecks_inventory(tmp_path, name):
+    from tests.test_review_drain import install_flock, _run
+
+    bin_dir = tmp_path / "bin"
+    install_flock(bin_dir)
+    assert _run(["acquire"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode == 0
+    (tmp_path / name).symlink_to(tmp_path / "gone")
+    assert _run(["verify"], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode != 0
