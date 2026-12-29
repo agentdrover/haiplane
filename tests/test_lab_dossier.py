@@ -288,6 +288,25 @@ def test_time():
 
 
 def test_separation():
+    # Whitespace disqualifies a binding, but must not implicate another role.
+    for field, actor in (
+        ("subject", "service-1"),
+        ("issuer", "service-1"),
+        ("controller", "service-1"),
+        ("checker", "party-0"),
+        ("owner", "auditor"),
+        ("signer", "auditor"),
+    ):
+        doc = example()
+        doc["records"][0][field] = f" {actor} "
+        assert reasons(read(doc)) == {"admin": ["contract_mismatch"]}, field
+    doc = example()
+    doc["records"][2]["journal_owner"] = " service-1 "
+    assert reasons(read(doc)) == {"keeper": ["contract_mismatch"]}
+    doc = example()
+    doc["records"][0].update(subject=" ", checker=" ")
+    assert reasons(read(doc)) == {"admin": ["incomplete"]}
+
     doc = example()
     doc["reference"]["author"] = doc["records"][0]["subject"]
     assert reasons(read(doc)) == {"admin": ["role_conflict"]}

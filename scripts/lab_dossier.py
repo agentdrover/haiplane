@@ -313,13 +313,12 @@ def conflicts(ref, groups):
     for key, spec in ref["expected"].items():
         for row in [spec, *groups[key]]:
             for name in ("subject", "issuer", "controller", "checker", "journal_owner"):
-                actor = row.get(name, "").strip()
-                if actor:
+                actor = row.get(name, "")
+                if actor.strip():
                     roles[actor][key if name == "subject" else name].add(key)
-            checker = row.get("checker", "").strip()
-            if checker and any(
-                checker == row.get(n, "").strip()
-                for n in ("owner", "signer", "subject")
+            checker = row.get("checker", "")
+            if checker.strip() and any(
+                checker == row.get(n) for n in ("owner", "signer", "subject")
             ):
                 bad.add(key)
     for by_role in roles.values():
