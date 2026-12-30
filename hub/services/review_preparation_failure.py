@@ -1,8 +1,13 @@
 """Safe diagnostics for a failed primary review preparation, before create."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
-from typing import NoReturn
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, NoReturn
 
 import aiosqlite
 
@@ -10,6 +15,10 @@ from hub import repository as repo
 from hub.db import fetchall, write_transaction
 from hub.db_remote import DatabaseOperationOutcomeUnknown
 from hub.task_id_admission import WriterAdmissionDenied
+
+if TYPE_CHECKING:
+    from hub.models import TaskView
+    from hub.services.review_dispatch import ReviewOrder
 
 log = logging.getLogger(__name__)
 
@@ -36,18 +45,26 @@ def _reason(error: BaseException) -> str:
     return "preparation_error"
 
 
-async def read_claim(db: aiosqlite.Connection, task_id: int, generation: int) -> str:
+@dataclass(frozen=True)
+class Claim:
+    rowid: int
+    claimed_at: str
+
+
+async def read_claim(
+    db: aiosqlite.Connection, task_id: int, generation: int, rowid: int
+) -> Claim:
     """Use the same database clock and expiry boundary as claim_review_order."""
     rows = await fetchall(
         db,
         "SELECT claimed_at FROM review_order_claims WHERE task_id=? "
-        "AND submission_generation=? AND profile='' "
+        "AND submission_generation=? AND profile='' AND rowid=? "
         "AND claimed_at >= datetime('now', ?)",
-        (task_id, generation, f"-{repo.REVIEW_ORDER_CLAIM_TTL_MINUTES} minutes"),
+        (task_id, generation, rowid, f"-{repo.REVIEW_ORDER_CLAIM_TTL_MINUTES} minutes"),
     )
-    if not rows:
+    if rowid >= 0 or not rows:
         raise _ClaimMissing
-    return rows[0][0]
+    return Claim(rowid, rows[0][0])
 
 
 async def _discard_partial(db: aiosqlite.Connection) -> bool:
@@ -62,17 +79,34 @@ async def _discard_partial(db: aiosqlite.Connection) -> bool:
         return False
 
 
+@asynccontextmanager
+async def _transaction(db: aiosqlite.Connection) -> AsyncIterator[None]:
+    """A failed rollback in write_transaction must not swallow cancellation."""
+    cancelled = None
+    try:
+        async with write_transaction(db):
+            try:
+                yield
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+                raise
+    except Exception:
+        if cancelled is not None:
+            raise cancelled from None
+        raise
+
+
 async def _release(
-    db: aiosqlite.Connection, task_id: int, generation: int, receipt: str | None
+    db: aiosqlite.Connection, task_id: int, generation: int, receipt: Claim | None
 ) -> str:
     # Never commit a partial code replacement along with the DELETE.
     if not await _discard_partial(db) or receipt is None:
         return "unknown"
     try:
-        async with write_transaction(db):
+        async with _transaction(db):
             # A later trigger may own the same key. Compare the timestamp
             # under the write lock, then verify that the deletion took effect.
-            if await read_claim(db, task_id, generation) != receipt:
+            if await read_claim(db, task_id, generation, receipt.rowid) != receipt:
                 return "unknown"
             await repo.release_review_order(db, task_id, generation, "")
             changes = await fetchall(db, "SELECT changes()")
@@ -88,11 +122,57 @@ async def _release(
     return "released"
 
 
+async def finish_primary(
+    db: aiosqlite.Connection,
+    task_id: int,
+    generation: int,
+    receipt: Claim,
+    principal_id: int | None,
+    order: ReviewOrder,
+    live: bool,
+) -> ReviewOrder | None:
+    """Only commit the code once the order and the pinned submission are ready."""
+    if not live:
+        outcome = await _release(db, task_id, generation, receipt)
+        if outcome != "released":
+            log.warning(
+                "stale_review_claim task=%s generation=%s release=%s",
+                task_id,
+                generation,
+                outcome,
+            )
+        return None
+    if principal_id is None:
+        if await read_claim(db, task_id, generation, receipt.rowid) != receipt:
+            raise _ClaimMissing
+        return order
+
+    from hub.services import chat_pair
+
+    # The insert takes the SQLite write lock. Losing the claim while preparing
+    # must roll back both the insert and the invalidation of any previous code.
+    code, _ = await chat_pair.issue_code(
+        db,
+        principal_id,
+        kind="reviewer",
+        bound_task_id=task_id,
+        bound_generation=generation,
+        commit=False,
+    )
+    if await read_claim(db, task_id, generation, receipt.rowid) != receipt:
+        raise _ClaimMissing
+    ready = replace(
+        order, prompt=order.prompt.replace(order.access_code, code, 1), access_code=code
+    )
+    await db.commit()
+    return ready
+
+
 async def _notice(
     db: aiosqlite.Connection, task_id: int, generation: int, diagnostic: str
 ) -> None:
     try:
-        async with write_transaction(db):
+        async with _transaction(db):
             row = await repo.get_task(db, task_id)
             if (
                 row
@@ -121,7 +201,7 @@ async def report_failure(
     db: aiosqlite.Connection,
     task_id: int,
     generation: int,
-    receipt: str | None,
+    receipt: Claim | None,
     error: BaseException,
 ) -> NoReturn:
     """Preserve cancellation and separate a failed release from the first error."""
@@ -141,3 +221,37 @@ async def report_failure(
     if outcome == "released":
         await _notice(db, task_id, generation, diagnostic)
     raise PreparationFailed(diagnostic) from None
+
+
+async def _accepted_snapshot(db: aiosqlite.Connection, task_id: int) -> TaskView | None:
+    """Keep an acknowledged response for connections that fail closed on lost commit."""
+    if not hasattr(db, "outcome_unknown"):
+        return None
+    from hub.services.lifecycle import row_to_task, wait_baseline_for
+
+    row = await repo.get_task(db, task_id)
+    if row is None or row["status"] != "review":
+        return None
+    view = row_to_task(row, updates=await repo.get_task_updates(db, task_id))
+    view.wait_baseline = wait_baseline_for(dict(row))
+    view.lifecycle_hint = (
+        "Сдача принята. Показан снимок до подготовки ревью. "
+        "Подготовка прервана до отправки, исход записи неизвестен. "
+        "Сверьте карточку и бриф без повторной сдачи."
+    )
+    return view
+
+
+async def dispatch_for_submit(
+    db: aiosqlite.Connection, task_id: int
+) -> TaskView | None:
+    """Only the handled, pre-send error may return a pre-dispatch snapshot."""
+    from hub.services.review_dispatch import maybe_dispatch_review
+
+    snapshot = await _accepted_snapshot(db, task_id)
+    try:
+        await maybe_dispatch_review(db, task_id)
+    except PreparationFailed:
+        if getattr(db, "outcome_unknown", False):
+            return snapshot
+    return None

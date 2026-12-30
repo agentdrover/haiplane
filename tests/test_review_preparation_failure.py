@@ -87,6 +87,20 @@ def _diagnostic(caplog, task_id, result, reason="writer_denied"):
         r for r in caplog.records if "review_preparation_failed" in r.getMessage()
     ]
     assert len(records) == 1
+    for record in caplog.records:
+        if record.name == "hub.services.review_preparation_failure":
+            assert record.exc_info is None and record.exc_text is None
+            assert record.stack_info is None
+            assert not any(
+                word in record.getMessage().lower()
+                for word in (
+                    "traceback",
+                    "provider_refused",
+                    "оплачен",
+                    "paid",
+                    "purchased",
+                )
+            )
     message = records[0].getMessage()
     for field in (
         f"task={task_id}",
@@ -141,6 +155,15 @@ async def test_claim_is_not_dispatch_proof(
     task_id = await _submitted(client, db, "retry")
     before = await _claims(db, task_id)
     assert before == ([(1, "")] if existing == "claim" else [])
+    # Pin the database expiry boundary to the exact instant of this claim.
+    # The production predicate must be strict (<), never inclusive (<=).
+    if existing == "claim":
+        stamp = (
+            await db.execute_fetchall(
+                "SELECT claimed_at FROM review_order_claims WHERE task_id=?", (task_id,)
+            )
+        )[0][0]
+        await db.create_function("datetime", 2, lambda now, modifier: stamp)
     original = dict(await repo.get_task(db, task_id))
     caplog.clear()
     prepare = _deny(monkeypatch)
@@ -462,3 +485,254 @@ async def test_claim_observation_failure_does_not_issue_code(
     assert await _claims(db, task_id) == [(1, "")]
     _diagnostic(caplog, task_id, "unknown", "claim_missing" if missing else "timeout")
     assert _PREPARE not in caplog.text
+
+
+@pytest.mark.parametrize("same_second", [True, False])
+async def test_claim_replaced_before_first_observation(
+    client, db, db_dsn, monkeypatch, provider, caplog, same_second
+):
+    from hub import db as hub_db
+
+    claim = repo.claim_review_order
+
+    async def replaced(conn, task_id, generation, profile):
+        result = await claim(conn, task_id, generation, profile)
+        assert result and not conn.in_transaction
+        other = await hub_db.connect(db_dsn)
+        try:
+            old = (
+                await other.execute_fetchall(
+                    "SELECT rowid, claimed_at FROM review_order_claims WHERE task_id=?",
+                    (task_id,),
+                )
+            )[0]
+            await repo.release_review_order(other, task_id, generation, "")
+            await other.commit()
+            assert await claim(other, task_id, generation, profile)
+            await other.execute(
+                "UPDATE review_order_claims SET claimed_at=datetime(?, ?) WHERE task_id=?",
+                (old[1], "+0 seconds" if same_second else "+1 second", task_id),
+            )
+            await other.commit()
+        finally:
+            await other.close()
+        return result
+
+    monkeypatch.setattr(repo, "claim_review_order", replaced)
+    prepare = _deny(monkeypatch)
+    task_id = await _submitted(client, db, "swapped-before-observation")
+    assert await _claims(db, task_id) == [(1, "")]
+    prepare.assert_not_awaited()
+    await _unstarted(db, task_id, provider)
+    _diagnostic(caplog, task_id, "unknown", "claim_missing")
+
+
+async def test_late_prepare_error_never_leaves_a_code(
+    client, db, monkeypatch, provider, caplog
+):
+    monkeypatch.setattr(
+        review_dispatch.ci_integrity,
+        "order_section",
+        AsyncMock(side_effect=WriterAdmissionDenied(_PREPARE)),
+    )
+    task_id = await _submitted(client, db, "late-prepare")
+    await _unstarted(db, task_id, provider)
+    _diagnostic(caplog, task_id, "released")
+
+
+@pytest.mark.parametrize("stage", ["cleanup", "notice"])
+async def test_cancel_with_rollback_failure(
+    client, db, monkeypatch, provider, caplog, stage
+):
+    deny = _deny(monkeypatch)
+    rollback = db.rollback
+    failed = AsyncMock(side_effect=WriterAdmissionDenied(_CLEANUP))
+
+    async def stop(*args):
+        monkeypatch.setattr(db, "rollback", failed)
+        raise asyncio.CancelledError()
+
+    add = repo.add_task_update
+
+    async def alert(db, task_id, agent, kind, content, **kwargs):
+        if kind == "alert" and "review_preparation_failed" in content:
+            await stop()
+        return await add(db, task_id, agent, kind, content, **kwargs)
+
+    if stage == "cleanup":
+        monkeypatch.setattr(repo, "release_review_order", stop)
+    else:
+        monkeypatch.setattr(repo, "add_task_update", alert)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await _submitted(client, db, "cancel-rollback")
+    finally:
+        monkeypatch.setattr(db, "rollback", rollback)
+        await rollback()
+    task_id = deny.await_args.args[3]
+    assert failed.await_count >= 1
+    await _unstarted(db, task_id, provider)
+    _diagnostic(caplog, task_id, "unknown" if stage == "cleanup" else "released")
+    assert _CLEANUP not in caplog.text
+
+
+@pytest.mark.parametrize("persisted", [True, False])
+@pytest.mark.parametrize("repeat", [True, False])
+async def test_lost_commit_disables_connection(
+    client, db, monkeypatch, provider, caplog, repeat, persisted
+):
+    from hub.services import lifecycle
+
+    if repeat:
+        with monkeypatch.context() as setup:
+            setup.setattr(
+                lifecycle, "_dispatch_cross_model_review", AsyncMock(return_value=None)
+            )
+            task_id = await _submitted(client, db, "earlier-submission")
+    submit = services.submit_for_review
+    responses = []
+
+    async def capture(*args, **kwargs):
+        response = await submit(*args, **kwargs)
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(services, "submit_for_review", capture)
+    deny = _deny(monkeypatch)
+    release = repo.release_review_order
+    commit = db.commit
+    blocked = AsyncMock(side_effect=DatabaseOperationOutcomeUnknown(_CLEANUP))
+    with monkeypatch.context() as local:
+        local.setattr(db, "outcome_unknown", False, raising=False)
+
+        async def lose():
+            if persisted:
+                await commit()
+            db.outcome_unknown = True
+            for name in ("execute_fetchall", "execute", "commit", "rollback"):
+                local.setattr(db, name, blocked)
+            raise DatabaseOperationOutcomeUnknown(_CLEANUP)
+
+        async def intercept(*args):
+            await release(*args)
+            local.setattr(db, "commit", lose)
+
+        local.setattr(repo, "release_review_order", intercept)
+        if repeat:
+            view = await services.submit_for_review(
+                db, task_id, TaskSubmitReview(model="claude-fable-5")
+            )
+            assert view.submission_generation == 1
+            assert view.status.value == "review"
+        else:
+            task_id = await _submitted(client, db, "disconnected")
+        deny.assert_awaited_once()
+        assert db.outcome_unknown
+        assert len(responses) == 1
+        snapshot = responses[0]
+        assert snapshot.status.value == "review"
+        assert snapshot.submission_generation == 1
+        assert snapshot.submission_sha == _TIP
+        assert "исход записи неизвестен" in snapshot.lifecycle_hint
+        assert snapshot.wait_baseline is not None
+        blocked.assert_not_called()
+    await db.rollback()
+    _diagnostic(caplog, task_id, "unknown")
+    await _unstarted(db, task_id, provider)
+    assert await _claims(db, task_id) == ([] if persisted else [(1, "")])
+
+
+async def test_unconfirmed_create_is_not_preparation_failure(
+    client, db, monkeypatch, provider, caplog
+):
+    from hub.integrations import cursor_cloud
+
+    provider.result = None
+    provider.refusal = cursor_cloud.Refusal(status=0, detail="timeout")
+    monkeypatch.setattr(
+        cursor_cloud,
+        "find_agent_by_name",
+        AsyncMock(return_value=cursor_cloud.Reconciliation("", "", False)),
+    )
+    task_id = await _submitted(client, db, "blind-create")
+    assert not await review_dispatch.maybe_dispatch_review(db, task_id)
+    assert len(provider.calls) == 1
+    assert await _claims(db, task_id) == [(1, "")]
+    assert "review_preparation_failed" not in caplog.text
+    assert not await _alerts(db, task_id)
+
+
+async def test_code_insert_then_failure_rolls_back(
+    client, db, monkeypatch, provider, caplog
+):
+    from hub.services import chat_pair
+
+    real_issue = chat_pair.issue_code
+    inserted = []
+
+    async def issue_then_fail(conn, *args, **kwargs):
+        await real_issue(conn, *args, **kwargs)
+        inserted.append(
+            len(
+                await conn.execute_fetchall(
+                    "SELECT 1 FROM chat_pair_codes WHERE bound_task_id=?",
+                    (kwargs["bound_task_id"],),
+                )
+            )
+        )
+        raise TimeoutError(_PREPARE)
+
+    monkeypatch.setattr(chat_pair, "issue_code", issue_then_fail)
+    task_id = await _submitted(client, db, "code-inserted")
+    assert inserted == [1]
+    await _unstarted(db, task_id, provider)
+    _diagnostic(caplog, task_id, "released", "timeout")
+    assert not await _claims(db, task_id)
+
+
+async def test_claim_receipt_collision_and_legacy_bool(db):
+    from tests.review_dispatch_support import _node
+
+    task = await _node(db, title="claim identity", task_type="task", parent_id=None)
+    await db.create_function("random", 0, lambda: 42)
+    receipt = await repo.claim_review_order(db, task, 1, None)
+    assert receipt == -43
+    # A collision with a different generation must not authorize preparation.
+    assert await repo.claim_review_order(db, task, 2, None) is False
+    assert await _claims(db, task) == [(1, "")]
+    assert await repo.claim_review_order(db, task, 2, "") is True
+    assert await repo.claim_review_order(db, task, 2, "") is False
+
+
+async def test_same_second_replacement_during_preparation(
+    client, db, db_dsn, monkeypatch, provider, caplog
+):
+    from hub import db as hub_db
+
+    async def swap(conn, principal_id, kind, bound_task_id, *args, **kwargs):
+        other = await hub_db.connect(db_dsn)
+        try:
+            old = (
+                await other.execute_fetchall(
+                    "SELECT rowid, claimed_at FROM review_order_claims WHERE task_id=?",
+                    (bound_task_id,),
+                )
+            )[0]
+            await repo.release_review_order(other, bound_task_id, 1, "")
+            await other.commit()
+            new = await repo.claim_review_order(other, bound_task_id, 1, None)
+            assert new and new != old[0]
+            await other.execute(
+                "UPDATE review_order_claims SET claimed_at=? WHERE rowid=?",
+                (old[1], new),
+            )
+            await other.commit()
+        finally:
+            await other.close()
+        raise WriterAdmissionDenied(_PREPARE)
+
+    monkeypatch.setattr(chat_pair_code_store, "prepare_code_bucket", swap)
+    task = await _submitted(client, db, "replacement-at-release")
+    await _unstarted(db, task, provider)
+    assert await _claims(db, task) == [(1, "")]
+    _diagnostic(caplog, task, "unknown")

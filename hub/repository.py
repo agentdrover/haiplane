@@ -3739,29 +3739,21 @@ REVIEW_ORDER_CLAIM_TTL_MINUTES = 10
 
 
 async def claim_review_order(
-    db: aiosqlite.Connection, task_id: int, generation: int, profile: str
-) -> bool:
+    db: aiosqlite.Connection, task_id: int, generation: int, profile: str | None
+) -> bool | int:
     """Забронировать облачный заказ профиля на сдачу — атомарно (#1399).
 
-    Проверка «заказ уже есть» и бронь идут ОДНОЙ транзакцией BEGIN IMMEDIATE:
-    второй триггер, пришедший в окно между созданием агента и записью строки
-    (у #1378 это пять секунд), ждёт на write-локе и видит бронь первого, а не
-    пустоту. Проверка по одним строкам review_dispatches этого окна не
-    закрывает: строка пишется ПОСЛЕ оплаченного вызова провайдера.
+    BEGIN IMMEDIATE защищает окно до записи заказа после вызова провайдера.
+    Строка заказа кроме failed или живая бронь исключают повтор. Для пустого
+    профиля проверяются все профили поколения, для добора — только его профиль.
 
-    Заказом считается любая неотказавшая строка того же профиля на ту же
-    сдачу — active, done или долг второй двери. Отказ (failed) сдачу не
-    держит: по нему свип переспрашивает (#1242), а новый триггер вправе
-    позвать ревьюера снова. Возвращает False, если заказ уже есть или
-    забронирован другим.
-
-    Пустой ``profile`` — бронь ПЕРВИЧНОГО заказа, профиль которого ещё не
-    выбран: бронь берётся до подготовки заказа, у которой есть побочные
-    эффекты (выпуск кода доступа гасит код уже запущенного ревьюера). Такой
-    заказ отказывает при любой неотказавшей строке этой сдачи: первичный
-    триггер профиль сам не выбирает, и второй прогон на сдаче — дело
-    лестницы (#879) или второй оси (#1243), а не повтора сдачи.
+    Строковый профиль возвращает bool. None запрашивает первичную бронь
+    с квитанцией самой вставки. Случайный отрицательный rowid не зависит
+    от секундного разрешения claimed_at и не переиспользует счётчик SQLite.
+    Конфликт вставки, включая коллизию rowid, даёт False.
     """
+    stored_profile = profile or ""
+    key = (task_id, generation, stored_profile)
     # Чужие незакоммиченные записи этого соединения фиксируются до брони:
     # BEGIN IMMEDIATE нужен свой, иначе бронь уехала бы в чужую транзакцию.
     await db.commit()
@@ -3771,7 +3763,7 @@ async def claim_review_order(
             "SELECT id FROM review_dispatches WHERE task_id=? "
             "AND submission_generation=? AND (? = '' OR profile=?) "
             "AND status <> 'failed' LIMIT 1",
-            (task_id, generation, profile, profile),
+            (*key, stored_profile),
         )
         if rows:
             return False
@@ -3780,17 +3772,18 @@ async def claim_review_order(
             "AND submission_generation=? AND profile=? "
             "AND claimed_at < datetime('now', ?)",
             (
-                task_id,
-                generation,
-                profile,
+                *key,
                 f"-{REVIEW_ORDER_CLAIM_TTL_MINUTES} minutes",
             ),
         )
         cur = await db.execute(
             "INSERT OR IGNORE INTO review_order_claims "
-            "(task_id, submission_generation, profile) VALUES (?, ?, ?)",
-            (task_id, generation, profile),
+            "(rowid, task_id, submission_generation, profile) "
+            "VALUES (CASE WHEN ? IS NULL THEN -1-abs(random()) END, ?, ?, ?)",
+            (profile, *key),
         )
+        if profile is None and cur.rowcount == 1:
+            return inserted_id(cur)
         return cur.rowcount == 1
 
 
