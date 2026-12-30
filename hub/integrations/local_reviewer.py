@@ -88,7 +88,7 @@ from hub.integrations import cursor_window_hold, review_snapshot
 from hub.integrations.protocols import AdvisorJobResult as AdvisorJobResult
 from hub.integrations.protocols import CAPABILITIES_KEY as CAPABILITIES_KEY
 from hub.integrations.protocols import parse_capabilities as parse_capabilities
-from hub.integrations.protocols import check_service
+from hub.integrations.protocols import check_service, service_bytes
 from hub.integrations.protocols import LocalRun as LocalRun
 from hub.integrations.protocols import RunnerCapabilities as RunnerCapabilities
 from hub.integrations.protocols import SnapshotArchive
@@ -1177,17 +1177,29 @@ def _take_drain_lock(fd: int) -> None:
 
 def valid_spool_lock(spool: str, fd: int | None = None) -> bool:
     path = Path(spool)
-    if cursor_window_hold.protected(path):
-        # The permanent, anchored pair is verified by cursor_window_hold.admit.
-        return True
+    anchored = cursor_window_hold.protected(path)
+    lock = path / SPOOL_DRAIN_LOCK
     try:
-        info = (path / SPOOL_DRAIN_LOCK).lstat()
-        check_service(info)
+        info = lock.lstat()
+        if anchored:
+            # Reject replaced files before open. Keep #2675 admission under lock.
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 2:
+                return False
+            if not os.path.samestat(info, cursor_window_hold._anchor(path).lstat()):
+                return False
+            for marker in (
+                cursor_window_hold._pin(path),
+                cursor_window_hold._head(path),
+                cursor_window_hold._journal(),
+            ):
+                check_service(marker.lstat(), marker)
+        else:
+            check_service(info, lock)
         return info.st_size == 0 and (
             fd is None or os.path.samestat(info, os.fstat(fd))
         )
     except FileNotFoundError:
-        return fd is None
+        return fd is None and not anchored
     except OSError:
         return False
 
@@ -1240,14 +1252,9 @@ def _submit_job_unless_draining(
     fd = None
     try:
         try:
-            if subscription and subscription.authority is not None:
-                fd = acquire_spool_lock(spool)
-                if fd is None:
-                    raise DrainActive()
-            else:
-                fd = cursor_window_hold.open_publication_lock(spool)
-                if fd is not None:
-                    _take_drain_lock(fd)
+            fd = acquire_spool_lock(spool)
+            if fd is None and subscription and subscription.authority is not None:
+                raise DrainActive()
             cursor_window_hold.admit(Path(spool), fd, "publish")
         except cursor_window_hold.Closed as exc:
             raise DrainActive(DRAIN_REASON) from exc
@@ -1448,19 +1455,6 @@ def _write_spool_file(jobdir: str, name: str, data: bytes, *, seal=None) -> None
     if seal:
         seal(jobdir, tmp, data)
     os.replace(tmp, os.path.join(jobdir, name))
-
-
-def service_bytes(path: Path, limit: int) -> bytes:
-    expected = path.lstat()
-    check_service(expected)
-    with os.fdopen(
-        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
-    ) as stream:
-        info = os.fstat(stream.fileno())
-        check_service(info)
-        if not os.path.samestat(expected, info):
-            raise OSError("spool file replaced")
-        return stream.read(limit)
 
 
 def _read_result(jobdir: str) -> dict[str, Any] | None:

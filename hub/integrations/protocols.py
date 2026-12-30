@@ -11,8 +11,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 import contextvars
+import ctypes
+import errno
 import json
+import os
 import stat
+import sys
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import aiosqlite
@@ -181,12 +186,64 @@ registered_inputs: contextvars.ContextVar[set[tuple[int, ...]] | None] = (
 )
 
 
-def check_service(info):
+# Negative file-role marker for readers without Hub DB access. Never a grant.
+_INPUT_ROLE = b"user.haiplane.cursor_input"
+
+
+def mark_input(path):
+    """Require a fresh inode and xattr support before publisher registration."""
+    if sys.platform == "darwin":
+        # Darwin libc: position=0, XATTR_NOFOLLOW | XATTR_CREATE.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.setxattr(
+            os.fsencode(path), _INPUT_ROLE, b"1", ctypes.c_size_t(1), 0, 3
+        ):
+            raise OSError(ctypes.get_errno(), "cannot mark cursor input")
+    else:
+        os.setxattr(
+            path, _INPUT_ROLE, b"1", flags=os.XATTR_CREATE, follow_symlinks=False
+        )
+
+
+def require_unmarked(path):
+    """Only explicit absence permits a service open. No input bytes are read."""
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.getxattr(os.fsencode(path), _INPUT_ROLE, None, 0, 0, 1) < 0:
+            if ctypes.get_errno() == errno.ENOATTR:
+                return
+            raise OSError(ctypes.get_errno(), "cannot determine file role")
+    else:
+        try:
+            os.getxattr(path, _INPUT_ROLE, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno == errno.ENODATA:
+                return
+            raise
+    raise OSError("cursor input used as a service file")
+
+
+def check_service(info, path=None):
     active = registered_inputs.get()
     if active and (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) in active:
         raise OSError("registered input used as a service file")
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise OSError("invalid spool service file")
+    if path is not None:
+        require_unmarked(path)
+
+
+def service_bytes(path: Path, limit: int) -> bytes:
+    expected = path.lstat()
+    check_service(expected, path)
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as stream:
+        info = os.fstat(stream.fileno())
+        check_service(info)
+        if not os.path.samestat(expected, info):
+            raise OSError("spool file replaced")
+        return stream.read(limit)
 
 
 @dataclass(frozen=True)

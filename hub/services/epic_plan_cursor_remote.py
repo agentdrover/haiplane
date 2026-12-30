@@ -67,7 +67,7 @@ class SandboxPreflightRefused(RuntimeError):
 def _sandbox_lock(spool: Path) -> Iterator[None]:
     path = spool / _SANDBOX_LOCK
     with contextlib.suppress(FileNotFoundError):
-        spool_protocol.check_service(path.lstat())
+        spool_protocol.check_service(path.lstat(), path)
     fd = os.open(
         path,
         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -181,7 +181,7 @@ def _open_input(path: Path, protected: bool):
     # Authority, heartbeat and holder files must never alias a queued input.
     info = path.lstat()
     if not protected:
-        spool_protocol.check_service(info)
+        spool_protocol.check_service(info, path)
         if path.name in (spool_protocol.SPOOL_CLAIMED, _STARTED) and info.st_size != 32:
             raise OSError("unexpected holder length")
     elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from hub import db as storage
 from hub.integrations import local_reviewer as local
-from hub.integrations.protocols import registered_inputs
+from hub.integrations.protocols import mark_input, registered_inputs
 from hub.services import epic_plan_cursor_remote as remote
 
 log = logging.getLogger(__name__)
@@ -69,7 +69,11 @@ def _regular_identity(info):
 
 
 def _stamp(path, data):
-    return [_identity(path), sha256(data).hexdigest()]
+    identity = _identity(path)
+    mark_input(path)
+    if _identity(path) != identity:
+        raise OSError("publisher input changed")
+    return [identity, sha256(data).hexdigest()]
 
 
 @dataclass(frozen=True)

@@ -318,3 +318,89 @@ def test_drain_rejects_nul(tmp_path, position):
         assert _run([action], tmp_path, bin_dir, DRAIN_REQUIRE_IDLE="1").returncode != 0
     assert marker.read_bytes() == data
     assert local._fresh_drain_marker(str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "role", ["heartbeat", "draining", "window", "publisher", "pin"]
+)
+async def test_before_registry_scope(
+    issue,  # noqa: F811
+    opened,  # noqa: F811
+    lab,
+    monkeypatch,
+    role,
+):
+    import os
+    from hub import epic_plan_cursor_api as api
+
+    job = await issue()
+    seal(lab)
+    guard = role in ("window", "publisher")
+    target = lab.path / ".drain.lock" if guard else job.parent / role
+    if role == "pin":
+        target = hold._pin(lab.path)
+    opened.clear()
+    (job / "job.json").replace(target)
+    hits = []
+    original = os.open
+
+    def observe(path, *args, **kwargs):
+        if os.fspath(path) == str(target):
+            hits.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", observe)
+    if role in ("pin", "window"):
+        with pytest.raises(hold.Closed):
+            await api._serialized_operation(None, lab.path, None, None, None)
+    elif role == "publisher":
+        with pytest.raises(local.DrainActive):
+            local._submit_job_unless_draining(str(lab.path), "fixture", 30)
+    elif role == "heartbeat":
+        assert local.runner_capabilities(str(job.parent)) is None
+    else:
+        assert local._fresh_drain_marker(str(job.parent))
+    assert not hits and not opened
+
+
+@pytest.mark.parametrize("role", ["draining", ".drain.lock"])
+async def test_drain_before_service_read(
+    issue,  # noqa: F811
+    opened,  # noqa: F811
+    role,
+):
+    from tests.test_review_drain import install_flock, _run
+
+    job = await issue()
+    root = job.parent
+    bin_dir = root / "bin"
+    install_flock(bin_dir)
+    # On macOS the Python audit hook does not cover the Bash subprocess.
+    probe = bin_dir / ("wc" if role == "draining" else "flock")
+    probe.write_text(
+        '#!/bin/sh\ntouch "$HAIPLANE_LOCAL_REVIEW_SPOOL_DIR/read"\nexit 1\n'
+    )
+    probe.chmod(0o700)
+    opened.clear()
+    (job / "job.json").replace(root / role)
+    result = _run(["acquire"], root, bin_dir, DRAIN_REQUIRE_IDLE="1")
+    assert result.returncode != 0
+    assert not (root / "read").exists() and not opened
+
+
+async def test_unconfirmed_input_role_prevents_publication(
+    issue,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+    db,
+):
+    from hub.services import cursor_spool_binding as queue
+
+    def unsupported(path):
+        raise OSError("role unavailable")
+
+    monkeypatch.setattr(queue, "mark_input", unsupported)
+    with pytest.raises(OSError, match="role unavailable"):
+        await issue()
+    assert not list(tmp_path.glob("job-*/job.json"))
+    assert not await queue.storage.fetchall(db, "SELECT job FROM cursor_spool_jobs")

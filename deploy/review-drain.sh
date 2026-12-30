@@ -151,7 +151,7 @@ same_lock() {
 }
 
 valid_lock() {
-  [ ! -L "$LOCK" ] && [ -f "$LOCK" ] || return 1
+  [ ! -L "$LOCK" ] && [ -f "$LOCK" ] && [ ! -s "$LOCK" ] || return 1
   # Only the separate mandatory project spool uses an unanchored lock.
   # The legacy queue can have a second, permanent name under #2675.
   [ "$REQUIRE_IDLE" != 1 ] || single_service_file "$LOCK"
@@ -178,15 +178,30 @@ spool_problem() {
   fi
 }
 
-# Match Hub before *any* content read. BSD and GNU stat differ on macOS/Linux.
+# Match Hub before *any* content read. The publisher marks the inode before
+# registration, so this also works after a rename and without opening Hub DB.
 single_service_file() {
-  local links
-  [ ! -L "$1" ] && [ -f "$1" ] || return 1
-  case "$OSTYPE" in
-    darwin*) links="$(stat -f '%l' "$1" 2>/dev/null)" || return 1 ;;
-    *) links="$(stat -c '%h' "$1" 2>/dev/null)" || return 1 ;;
-  esac
-  [ "$links" = 1 ]
+  python3 -I -B -S -c '
+import errno, os, stat, sys
+path = sys.argv[1]
+role = b"user.haiplane.cursor_input"
+try:
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit(1)
+    if sys.platform == "darwin":
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        rc = libc.getxattr(os.fsencode(path), role, None, 0, 0, 1)
+        sys.exit(0 if rc < 0 and ctypes.get_errno() == errno.ENOATTR else 1)
+    try:
+        os.getxattr(path, role, follow_symlinks=False)
+    except OSError as exc:
+        sys.exit(0 if exc.errno == errno.ENODATA else 1)
+except OSError:
+    pass
+sys.exit(1)
+' "$1"
 }
 
 # Read one complete lease. Errors and ambiguous values never grant ownership.

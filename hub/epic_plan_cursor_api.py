@@ -679,6 +679,8 @@ async def _registered_operation(request, path, terms, project, op, db):
 
 
 async def _serialized_operation(request, path, terms, project, op):
+    if not local_reviewer.valid_spool_lock(str(path)):
+        raise hold.Closed("unverified spool lock")
     with hold.exclusive(path) as fd:
         await run_in_threadpool(hold.admit, path, fd, op.action)
         return await _admit_operation(request, path, terms, project, op)
