@@ -122,18 +122,14 @@ async def _release(
     return "released"
 
 
-async def finish_primary(
-    db: aiosqlite.Connection,
-    task_id: int,
-    generation: int,
-    receipt: Claim,
-    principal_id: int | None,
-    order: ReviewOrder,
-    live: bool,
-) -> ReviewOrder | None:
-    """Only commit the code once the order and the pinned submission are ready."""
-    if not live:
+async def release_stale(
+    db: aiosqlite.Connection, task_id: int, generation: int, receipt: Claim
+) -> None:
+    """Release outside the preparation handler so cancellation cannot trigger a retry."""
+    outcome = "unknown"
+    try:
         outcome = await _release(db, task_id, generation, receipt)
+    finally:
         if outcome != "released":
             log.warning(
                 "stale_review_claim task=%s generation=%s release=%s",
@@ -141,7 +137,19 @@ async def finish_primary(
                 generation,
                 outcome,
             )
-        return None
+    if getattr(db, "outcome_unknown", False):
+        raise PreparationFailed("stale_review_claim")
+
+
+async def finish_primary(
+    db: aiosqlite.Connection,
+    task_id: int,
+    generation: int,
+    receipt: Claim,
+    principal_id: int | None,
+    order: ReviewOrder,
+) -> ReviewOrder:
+    """Only commit the code once the order and the pinned submission are ready."""
     if principal_id is None:
         if await read_claim(db, task_id, generation, receipt.rowid) != receipt:
             raise _ClaimMissing

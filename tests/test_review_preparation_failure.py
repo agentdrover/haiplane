@@ -578,8 +578,9 @@ async def test_cancel_with_rollback_failure(
 
 @pytest.mark.parametrize("persisted", [True, False])
 @pytest.mark.parametrize("repeat", [True, False])
+@pytest.mark.parametrize("stale", [False, True])
 async def test_lost_commit_disables_connection(
-    client, db, monkeypatch, provider, caplog, repeat, persisted
+    client, db, monkeypatch, provider, caplog, repeat, persisted, stale
 ):
     from hub.services import lifecycle
 
@@ -599,6 +600,10 @@ async def test_lost_commit_disables_connection(
 
     monkeypatch.setattr(services, "submit_for_review", capture)
     deny = _deny(monkeypatch)
+    if stale:
+        monkeypatch.setattr(
+            review_dispatch, "_submission_still_live", AsyncMock(return_value=False)
+        )
     release = repo.release_review_order
     commit = db.commit
     blocked = AsyncMock(side_effect=DatabaseOperationOutcomeUnknown(_CLEANUP))
@@ -626,7 +631,7 @@ async def test_lost_commit_disables_connection(
             assert view.status.value == "review"
         else:
             task_id = await _submitted(client, db, "disconnected")
-        deny.assert_awaited_once()
+        assert deny.await_count == int(not stale)
         assert db.outcome_unknown
         assert len(responses) == 1
         snapshot = responses[0]
@@ -637,7 +642,10 @@ async def test_lost_commit_disables_connection(
         assert snapshot.wait_baseline is not None
         blocked.assert_not_called()
     await db.rollback()
-    _diagnostic(caplog, task_id, "unknown")
+    if stale:
+        assert "stale_review_claim" in caplog.text and "release=unknown" in caplog.text
+    else:
+        _diagnostic(caplog, task_id, "unknown")
     await _unstarted(db, task_id, provider)
     assert await _claims(db, task_id) == ([] if persisted else [(1, "")])
 
@@ -736,3 +744,19 @@ async def test_same_second_replacement_during_preparation(
     await _unstarted(db, task, provider)
     assert await _claims(db, task) == [(1, "")]
     _diagnostic(caplog, task, "unknown")
+
+
+async def test_cancel_stale_cleanup_once(client, db, monkeypatch, provider, caplog):
+    stale = AsyncMock(return_value=False)
+    monkeypatch.setattr(review_dispatch, "_submission_still_live", stale)
+    commits = _fail_commit(db, monkeypatch, asyncio.CancelledError())
+    deleting = AsyncMock(wraps=repo.release_review_order)
+    monkeypatch.setattr(repo, "release_review_order", deleting)
+    with pytest.raises(asyncio.CancelledError):
+        await _submitted(client, db, "stale-cancel")
+    assert deleting.await_count == 1
+    assert commits == [True]
+    task_id = deleting.await_args.args[1]
+    assert await _claims(db, task_id) == [(1, "")]
+    await _unstarted(db, task_id, provider)
+    assert "stale_review_claim" in caplog.text and "release=unknown" in caplog.text

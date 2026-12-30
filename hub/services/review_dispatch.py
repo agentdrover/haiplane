@@ -4443,11 +4443,9 @@ async def _claim_the_order(
     db: aiosqlite.Connection,
     task_id: int,
     generation: int,
-    profile: str,
+    profile: str | None,
     replaces_dispatch_id: int | None,
     force_model: str,
-    *,
-    receipt: bool = False,
 ) -> bool | int:
     """Один облачный заказ профиля на сдачу (#1399).
 
@@ -4462,8 +4460,7 @@ async def _claim_the_order(
     """
     if replaces_dispatch_id is not None or force_model:
         return True
-    key = None if receipt else profile
-    if claim := await repo.claim_review_order(db, task_id, generation, key):
+    if claim := await repo.claim_review_order(db, task_id, generation, profile):
         return claim
     log.info(
         "review dispatch for task #%s gen %s (%s) skipped: claim_or_order_exists",
@@ -4528,7 +4525,8 @@ async def _prepare_claimed_order(
     primary = (
         not (managed or force_profile or force_model) and replaces_dispatch_id is None
     )
-    claim_id = await _claim_the_order(db, *claim_key, receipt=primary)
+    key = (task_id, generation, None, None, "") if primary else claim_key
+    claim_id = await _claim_the_order(db, *key)
     if not claim_id:
         return None
     receipt = None
@@ -4560,9 +4558,9 @@ async def _prepare_claimed_order(
             replaces_dispatch_id is not None
             and await repo.machine_reviews_of_generation(db, task_id, generation)
         )
-        if receipt is not None:
+        if live and receipt is not None:
             return await preparation.finish_primary(
-                db, task_id, generation, receipt, principal_id, order, live
+                db, task_id, generation, receipt, principal_id, order
             )
     except BaseException as error:
         if primary:
@@ -4571,8 +4569,11 @@ async def _prepare_claimed_order(
         await db.commit()
         raise
     if not live:
-        await _release_the_order(db, *claim_key)
-        await db.commit()
+        if receipt is not None:
+            await preparation.release_stale(db, task_id, generation, receipt)
+        else:
+            await _release_the_order(db, *claim_key)
+            await db.commit()
         return None
     return order
 
