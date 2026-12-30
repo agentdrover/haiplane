@@ -24,6 +24,7 @@
 # Commands (state comes from the environment):
 #   acquire       set the marker, wait for unfinished jobs, print the outcome
 #   recheck       renew, then wait again for jobs within the REMAINING budget
+#   verify        check our live marker under lock without renewing it
 #   renew-loop    renew the marker every DRAIN_RENEW_SECONDS until stopped;
 #                 prints "drain degraded (...)" if the marker could not be kept
 #                 alive
@@ -36,7 +37,11 @@
 # which the death of the caller causes under ANY uid, makes acquire/recheck
 # stop (acquire takes its own marker back) and renew-loop remove its marker.
 #
-# Outcomes, one line each, always exit 0 (a drain must never fail a deploy):
+# In ordinary mode acquire/recheck report a degraded drain without blocking
+# deploy. DRAIN_REQUIRE_IDLE=1 makes missing, expired or invalid leases,
+# timeouts and failed checks fatal. Verify always fails on loss of the marker.
+# Release is best effort. A required renewer must not revive an expired lease.
+# Outcomes:
 #   drain ok (...)          no unfinished job (or all finished in time)
 #   drain timeout (jobs)    budget spent, listed jobs still running
 #   drain degraded (why)    drain impossible or not guaranteed (no spool, no
@@ -52,12 +57,13 @@
 #   DRAIN_BUDGET_SECONDS    one budget for every wait, lock included (1800)
 #   DRAIN_DEADLINE          epoch end of that budget; set by the caller so that
 #                           acquire and recheck share ONE budget
-#   DRAIN_TTL_SECONDS       marker lifetime (2700)
+#   DRAIN_TTL_SECONDS       marker lifetime (2700, required mode 1..7200)
 #   DRAIN_RENEW_SECONDS     renewal period (TTL / 3)
 #   DRAIN_MAX_HOLD_SECONDS  the renew loop stops after this (budget + 3600)
 #   DRAIN_RENEW_LOCK_WAIT   lock wait of one renewal (20)
 #   DRAIN_PROGRESS_SECONDS  progress line period (30)
 #   DRAIN_POLL_SECONDS      pause between job counts (2)
+#   DRAIN_REQUIRE_IDLE      return nonzero if the queue cannot be drained (0)
 #
 # Runs as the hub's unix user (see remote-deploy.sh): the spool is
 # <hub user>:haiplane-review 2770 and the lock/marker are 0660 in that group.
@@ -72,10 +78,25 @@ LOCK="$SPOOL/.drain.lock"
 MARKER="$SPOOL/draining"
 BUDGET="${DRAIN_BUDGET_SECONDS:-1800}"
 TTL="${DRAIN_TTL_SECONDS:-2700}"
+# Match Hub's DRAIN_MARKER_MAX_AHEAD_SEC. A required drain may not
+# advertise a marker the running Hub would ignore. Release stays available.
+if [ "${DRAIN_REQUIRE_IDLE:-0}" = 1 ] && [ "${1:-}" != release ]; then
+  if ! [[ "$TTL" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$TTL" -gt 7200 ]; then
+    echo "drain degraded (срок проектного маркера должен быть от 1 до 7200 секунд)" >&2
+    exit 1
+  fi
+fi
 RENEW_EVERY="${DRAIN_RENEW_SECONDS:-$((TTL / 3))}"
+[ "$RENEW_EVERY" != 0 ] || RENEW_EVERY=0.25
 PROGRESS_EVERY="${DRAIN_PROGRESS_SECONDS:-30}"
 POLL="${DRAIN_POLL_SECONDS:-2}"
+REQUIRE_IDLE="${DRAIN_REQUIRE_IDLE:-0}"
 OWNER="${DRAIN_OWNER:-deploy-$$-$(date +%s)}"
+valid_owner() {
+  local LC_ALL=C
+  [ "${#OWNER}" -le 4000 ] && [[ "$OWNER" != *$'\n'* && "$OWNER" != *$'\r'* ]]
+}
+valid_owner || { echo "drain degraded (недопустимый владелец маркера)" >&2; exit 1; }
 DEADLINE="${DRAIN_DEADLINE:-$(($(date +%s) + BUDGET))}"
 MAX_HOLD="${DRAIN_MAX_HOLD_SECONDS:-$((BUDGET + 3600))}"
 # Lock wait of one renewal; a busy lock is retried on the next round.
@@ -108,18 +129,41 @@ lock_wait() {
 locked() {
   local wait="$1"
   shift
+  valid_lock || return 5
   (
     flock -w "$wait" 9 || exit 75
+    valid_lock && same_lock || exit 5
     "$@"
-  ) 9>>"$LOCK"
+  ) 9<>"$LOCK"
+}
+
+same_lock() {
+  # On macOS /dev/fd/9 has a different device. BSD stat without a path
+  # reports the file behind stdin, not the device node.
+  local named held
+  case "$OSTYPE" in
+    darwin*)
+      named="$(stat -f '%d:%i' "$LOCK")" || return 1
+      held="$(stat -f '%d:%i' <&9)" || return 1
+      [ "$named" = "$held" ] ;;
+    *) [ "$LOCK" -ef /dev/fd/9 ] ;;
+  esac
+}
+
+valid_lock() {
+  [ ! -L "$LOCK" ] && [ -f "$LOCK" ] && [ ! -s "$LOCK" ] || return 1
+  # Only the separate mandatory project spool uses an unanchored lock.
+  # The legacy queue can have a second, permanent name under #2675.
+  [ "$REQUIRE_IDLE" != 1 ] || single_service_file "$LOCK"
 }
 
 # The lock file is created once, here, and then only opened. 0660 + the group of
 # the (setgid) spool directory is what lets the hub and the deploy share it.
 ensure_lock() {
-  [ -e "$LOCK" ] && return 0
-  : >>"$LOCK" 2>/dev/null || return 1
-  chmod 0660 "$LOCK" 2>/dev/null || true
+  if [ ! -e "$LOCK" ] && [ ! -L "$LOCK" ]; then
+    (umask 007; set -C; : >"$LOCK") 2>/dev/null || valid_lock || return 1
+  fi
+  valid_lock
 }
 
 spool_problem() {
@@ -134,55 +178,143 @@ spool_problem() {
   fi
 }
 
-marker_field() {
-  [ -f "$MARKER" ] || return 1
-  sed -n "s/^$1=//p" "$MARKER" 2>/dev/null | head -n 1
+# Match Hub before *any* content read. The publisher marks the inode before
+# registration, so this also works after a rename and without opening Hub DB.
+single_service_file() {
+  python3 -I -B -S -c '
+import errno, os, stat, sys
+path = sys.argv[1]
+role = b"user.haiplane.cursor_input"
+try:
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit(1)
+    if sys.platform == "darwin":
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        rc = libc.getxattr(os.fsencode(path), role, None, 0, 0, 1)
+        sys.exit(0 if rc < 0 and ctypes.get_errno() == errno.ENOATTR else 1)
+    try:
+        os.getxattr(path, role, follow_symlinks=False)
+    except OSError as exc:
+        sys.exit(0 if exc.errno == errno.ENODATA else 1)
+except OSError:
+    pass
+sys.exit(1)
+' "$1"
 }
 
-# 0 when a marker of someone else is fresh. Prints its owner.
-foreign_fresh_marker() {
-  local owner expires
-  owner="$(marker_field owner || true)"
-  expires="$(marker_field expires || true)"
-  [ -n "$owner" ] || return 1
-  [ "$owner" != "$OWNER" ] || return 1
-  case "$expires" in
-    '' | *[!0-9]*) return 1 ;;
-  esac
-  [ "$expires" -gt "$(now)" ] || return 1
-  echo "$owner"
+# Read one complete lease. Errors and ambiguous values never grant ownership.
+marker_field() {
+  local body owner expires size
+  single_service_file "$MARKER" || return 1
+  size="$(wc -c <"$MARKER")" || return 1
+  [ "$size" -le 4096 ] || return 1
+  body="$(cat "$MARKER" 2>/dev/null)" || return 1
+  owner="${body%%$'\n'*}"
+  owner="${owner#owner=}"
+  expires="${body##*$'\n'}"
+  expires="${expires#expires=}"
+  [ -n "$owner" ] && [[ "$expires" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+  # Command substitution strips NUL and trailing newlines. Compare original bytes.
+  printf 'owner=%s\nexpires=%s\n' "$owner" "$expires" | cmp -s - "$MARKER" || return 1
+  if [ "$1" = owner ]; then printf '%s\n' "$owner"; else printf '%s\n' "$expires"; fi
+}
+
+# All checks of our marker are under the same job-admission lock as Hub.
+valid_expiry() {
+  local cutoff="$1" current
+  [[ "$cutoff" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+  current="$(now)" || return 1
+  [ "$cutoff" -gt "$current" ] && [ "$cutoff" -le "$((current + 7200))" ]
+}
+
+required_expiry() {
+  local expires
+  single_service_file "$MARKER" || return 5
+  expires="$(marker_field expires)" || return 5
+  # Reject duplicate fields: Hub reads the last value, not the first.
+  [ "$(cat "$MARKER")" = "$(printf 'owner=%s\nexpires=%s' "$OWNER" "$expires")" ] || return 5
+  valid_expiry "$expires" || return 5
+  echo "$expires"
 }
 
 # Atomic: write beside the marker, then rename. Needs the lock.
 write_marker() {
-  local tmp="$SPOOL/draining.tmp.$$"
+  local tmp previous="${1:-}"
+  tmp="$(mktemp "$SPOOL/draining.tmp.XXXXXXXX")" || return 1
   printf 'owner=%s\nexpires=%s\n' "$OWNER" "$(($(now) + TTL))" >"$tmp" || {
     rm -f "$tmp"
     return 1
   }
   chmod 0660 "$tmp" 2>/dev/null || true
+  if [ -n "$previous" ] && ! valid_expiry "$previous"; then
+    rm -f "$tmp"
+    return 5
+  fi
   mv -f "$tmp" "$MARKER" || {
     rm -f "$tmp"
     return 1
   }
+  # A slow rename can itself span expiry. Invalidate the replacement before
+  # unlocking: another renewer must never revive a broken lease.
+  if [ -n "$previous" ] && ! valid_expiry "$previous"; then
+    remove_own_marker
+    return 5
+  fi
+}
+
+# A shell test cannot distinguish a missing entry from a failed stat.
+# Count names only. Never follow links or open job directories.
+inventory() {
+  python3 -I -B -c '
+import os, re, sys
+try:
+    entries = os.listdir(sys.argv[1])
+except OSError:
+    sys.exit(5)
+if sys.argv[2] == "marker":
+    print(int("draining" in entries))
+else:
+    for name in entries:
+        if name.startswith("job-"):
+            print(name if re.fullmatch("job-[0-9a-f]{16}", name) else "unsettled")
+' "$SPOOL" "$1"
 }
 
 # Set our marker unless someone else's fresh one stands. rc 3 = foreign marker.
 set_marker_unless_foreign() {
-  local other
-  if other="$(foreign_fresh_marker)"; then
-    echo "$other" >&2
-    return 3
+  local other expires current present=0
+  if [ "$REQUIRE_IDLE" = 1 ]; then
+    present="$(inventory marker)" || return 5
+    [[ "$present" == 0 || "$present" == 1 ]] || return 5
+  elif [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
+    present=1
+  fi
+  if [ "$present" = 1 ]; then
+    other="$(marker_field owner)" || return 5
+    expires="$(marker_field expires)" || return 5
+    current="$(now)" || return 5
+    if [ "$other" != "$OWNER" ] && [ "$expires" -gt "$current" ]; then
+      echo "$other" >&2
+      return 3
+    fi
   fi
   write_marker
 }
 
 # Renew our marker, but never take over a foreign one. rc 4 = not ours.
 renew_marker() {
-  local owner
+  local owner previous=""
+  if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
+    single_service_file "$MARKER" || return 5
+  fi
   owner="$(marker_field owner || true)"
   if [ "$owner" = "$OWNER" ]; then
-    write_marker
+    if [ "$REQUIRE_IDLE" = 1 ]; then
+      previous="$(required_expiry)" || return 5
+    fi
+    write_marker "$previous"
     return $?
   fi
   return 4
@@ -195,6 +327,12 @@ remove_own_marker() {
 
 active_jobs() {
   local d name
+  if [ "$REQUIRE_IDLE" = 1 ]; then
+    required_expiry >/dev/null || return 5
+    inventory jobs || return 5
+    required_expiry >/dev/null || return 5
+    return 0
+  fi
   for d in "$SPOOL"/job-*; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     name="${d##*/}"
@@ -206,7 +344,15 @@ active_jobs() {
   done
 }
 
+verify_idle() {
+  local jobs
+  jobs="$(active_jobs)" || return 5
+  [ -z "$jobs" ] || return 5
+}
+
 emit() { echo "$*"; }
+
+drain_unavailable() { [ "$REQUIRE_IDLE" != 1 ]; }
 
 # Marker first: from here on the hub refuses new local orders. A foreign fresh
 # marker is waited out inside the budget (it is not ours to touch).
@@ -245,10 +391,12 @@ wait_for_jobs() {
     rc=$?
     if [ "$rc" -eq 75 ]; then
       emit "drain degraded (замок $LOCK занят дольше срока ${BUDGET} с, задания не пересчитаны)"
-      return 0
+      drain_unavailable
+      return $?
     elif [ "$rc" -ne 0 ]; then
       emit "drain degraded (задания в $SPOOL не пересчитаны, rc=$rc)"
-      return 0
+      drain_unavailable
+      return $?
     fi
     if [ -z "$jobs" ]; then
       emit "drain ok ($label: незавершённых заданий нет, осталось срока $(remaining) с)"
@@ -256,7 +404,8 @@ wait_for_jobs() {
     fi
     if [ "$(remaining)" -le 0 ]; then
       emit "drain timeout ($(echo "$jobs" | tr '\n' ' ' | sed 's/ $//'))"
-      return 0
+      drain_unavailable
+      return $?
     fi
     if [ $(($(now) - last_progress)) -ge "$PROGRESS_EVERY" ]; then
       emit "drain: ждём $(echo "$jobs" | wc -l | tr -d ' ') зад.: $(echo "$jobs" | tr '\n' ' ')осталось срока $(remaining) с"
@@ -284,7 +433,8 @@ cmd_acquire() {
   problem="$(spool_problem)"
   if [ -n "$problem" ]; then
     emit "drain degraded ($problem)"
-    return 0
+    drain_unavailable
+    return $?
   fi
   KEEP_MARKER=0
   MARKER_SET=0
@@ -298,10 +448,11 @@ cmd_acquire() {
   MARKER_SET=1
   take_marker || {
     MARKER_SET=0
-    return 0
+    drain_unavailable
+    return $?
   }
   emit "drain: маркер $MARKER поставлен (владелец $OWNER, срок $BUDGET с)"
-  wait_for_jobs acquire
+  wait_for_jobs acquire || return $?
   KEEP_MARKER=1
 }
 
@@ -325,16 +476,19 @@ cmd_recheck() {
   problem="$(spool_problem)"
   if [ -n "$problem" ]; then
     emit "drain degraded ($problem)"
-    return 0
+    drain_unavailable
+    return $?
   fi
   locked "$(lock_wait)" renew_marker
   rc=$?
   if [ "$rc" -eq 4 ]; then
     emit "drain degraded (повторная проверка: маркер не наш, повторная проверка заданий не гарантирует очередь)"
-    return 0
+    drain_unavailable
+    return $?
   elif [ "$rc" -ne 0 ]; then
     emit "drain degraded (повторная проверка: маркер не продлён, rc=$rc)"
-    return 0
+    drain_unavailable
+    return $?
   fi
   wait_for_jobs "перед restart"
 }
@@ -365,6 +519,7 @@ cmd_renew_loop() {
       rc=$?
       case "$rc" in
         0) owned=1; failed=0 ;;
+        5) emit "drain degraded (непрерывность проектного маркера потеряна)"; exit 1 ;;
         4) ;; # not ours (yet, or a foreign one stands): nothing to keep alive
         *)
           if [ "$owned" = 1 ] && [ "$failed" = 0 ]; then
@@ -404,10 +559,11 @@ main() {
   case "$cmd" in
     acquire) cmd_acquire ;;
     recheck) cmd_recheck ;;
+    verify) REQUIRE_IDLE=1; locked "$(lock_wait)" verify_idle ;;
     renew-loop) cmd_renew_loop ;;
     release) cmd_release ;;
     *)
-      echo "usage: review-drain.sh acquire|recheck|renew-loop|release" >&2
+      echo "usage: review-drain.sh acquire|recheck|verify|renew-loop|release" >&2
       return 2
       ;;
   esac

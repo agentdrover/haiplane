@@ -103,6 +103,7 @@ from hub.services import (
     ci_trust,
     critic_orders,
     epic_plan_submission,
+    task_subscription_review,
     epic_plan_submission_receipt,
     expected_sha_gate,
     expected_state,
@@ -3248,15 +3249,11 @@ async def _step_ci_before_submit(state: SubmitContext) -> None:
     перехода: отказ при require не создаёт поколения, записи и заказа ревью.
     Только pair-путь: на headless отказ запрещён решением #1122.
     """
-    from hub.services.project_policy import (
-        RED_TEST_OFF,
-        RED_TEST_REQUIRE,
-        ci_before_submit_of,
-        gate_policy_for_task,
+    await task_subscription_review.preflight(state)
+    mode = project_policy.ci_before_submit_of(
+        await project_policy.gate_policy_for_task(state.db, state.task_id)
     )
-
-    mode = ci_before_submit_of(await gate_policy_for_task(state.db, state.task_id))
-    if mode == RED_TEST_OFF:
+    if mode == project_policy.RED_TEST_OFF:
         return
     sha = state.submission_sha
     report = (
@@ -3273,7 +3270,7 @@ async def _step_ci_before_submit(state: SubmitContext) -> None:
     )
     if gap is None:
         return
-    if mode == RED_TEST_REQUIRE:
+    if mode == project_policy.RED_TEST_REQUIRE:
         raise HTTPException(
             422,
             detail=ci_before_submit_unproven_detail(
@@ -4068,6 +4065,7 @@ async def _guard_submission_transition(state: SubmitContext) -> dict[str, Any]:
     ):
         raise _SameShaRaced(live)  # #2057: тот же sha уже сдан под локом
     await state.guard_transition(live)
+    await task_subscription_review.guard_transition(state, live)
     return live
 
 

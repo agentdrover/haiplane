@@ -173,9 +173,9 @@ async def revoke(
         return view.model_copy(update={"revoked_at": revoked_at})
 
 
-async def _live_source(db, approval: aiosqlite.Row) -> source.Source:
+async def _live_source(db, approval: aiosqlite.Row, *, started=False) -> source.Source:
     view = _stored_view(approval)
-    if view.revoked_at or view.started_at:
+    if view.revoked_at or bool(view.started_at) != started or view.published_at:
         raise epic_plan.PlanRefusal("review_only_closed")
     _check_expiry(view.snapshot.expires_at)
     context = await source.read_source(
@@ -187,7 +187,11 @@ async def _live_source(db, approval: aiosqlite.Row) -> source.Source:
     if context.snapshot.version != view.version:
         raise epic_plan.PlanRefusal("review_only_signature_mismatch")
     current = await _require_approval(db, view.snapshot.task_id, view.version)
-    if current["revoked_at"] or current["started_at"]:
+    if (
+        current["revoked_at"]
+        or bool(current["started_at"]) != started
+        or current["published_at"]
+    ):
         raise epic_plan.PlanRefusal("review_only_closed")
     _check_expiry(view.snapshot.expires_at)
     return context
@@ -224,12 +228,12 @@ def _grant(snapshot: ReviewOnlySnapshot) -> authority.SpendingGrant:
     )
 
 
-def _pin_report(order, snapshot: ReviewOnlySnapshot):
+def pin_report(order, *, generation: int, sha: str, model: str):
     pin = json.dumps(
         {
-            "expected_generation": snapshot.generation,
-            "reviewed_sha": snapshot.sha,
-            "model": snapshot.model,
+            "expected_generation": generation,
+            "reviewed_sha": sha,
+            "model": model,
         },
         separators=(",", ":"),
     )
@@ -250,7 +254,12 @@ async def _insert_replacement(db, context: source.Source, order):
     grant = _grant(snapshot)
     work_id = await spend.record(db, grant)
     permit = await gates._issued_review_access(db, work_id, grant)
-    bound = _pin_report(cursor.bind_order_access(order, permit), snapshot)
+    bound = pin_report(
+        cursor.bind_order_access(order, permit),
+        generation=snapshot.generation,
+        sha=snapshot.sha,
+        model=snapshot.model,
+    )
     dispatch_id, _ = await review_dispatch._insert_local_dispatch(
         db,
         context.task,
@@ -451,6 +460,18 @@ async def require_report_binding(
         (task["id"], snapshot.generation),
     ):
         raise epic_plan.PlanRefusal("review_only_report_already_recorded")
+
+
+async def publication_current(db, request):
+    approval = await _approval(db, request.binding.task_id)
+    if (
+        not approval
+        or approval["work_id"] != request.work_id
+        or approval["replacement_dispatch_id"] != request.dispatch_id
+    ):
+        return False
+    context = await _live_source(db, approval, started=True)
+    return _grant(context.snapshot).binding == request.binding
 
 
 async def confirm_published(db, work_id: int, dispatch_id: int) -> bool:

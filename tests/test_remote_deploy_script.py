@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_review_drain import install_flock
+from tests.test_review_drain import _wait_for, install_flock
 
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy/remote-deploy.sh"
@@ -30,13 +30,19 @@ BACKUP = ROOT / "deploy/predeploy-backup.py"
 # падает громко. Снимок маркера пишется в момент rsync / pip / restart.
 _SUDO = r"""#!/usr/bin/env bash
 snap() {
-  local stamp="none" owner="none" backups
+  local stamp="none" owner="none" backups project="none" next_project="none"
   backups="$(ls "$BACKUP_DIR"/predeploy-*.db.gz 2>/dev/null | wc -l | tr -d ' ')"
   if [ -f "$SPOOL/draining" ]; then
     owner="$(sed -n 's/^owner=//p' "$SPOOL/draining")"
     stamp="$(( $(sed -n 's/^expires=//p' "$SPOOL/draining") - $(date +%s) ))"
   fi
-  echo "$1 owner=$owner ttl_left=$stamp backups=$backups" >>"$EVENTS"
+  if [ -n "${PROC_PROJECT_SPOOL:-}" ] && [ -f "$PROC_PROJECT_SPOOL/draining" ]; then
+    project="$(sed -n 's/^owner=//p' "$PROC_PROJECT_SPOOL/draining")"
+  fi
+  if [ -n "${NEXT_PROJECT_SPOOL:-}" ] && [ -f "$NEXT_PROJECT_SPOOL/draining" ]; then
+    next_project="$(sed -n 's/^owner=//p' "$NEXT_PROJECT_SPOOL/draining")"
+  fi
+  echo "$1 owner=$owner ttl_left=$stamp backups=$backups project=$project next_project=$next_project" >>"$EVENTS"
 }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -56,8 +62,9 @@ case "$1" in
         [ "${PROC_ENV_FAIL:-0}" = 1 ] && exit 1
         printf 'FOO=bar\0'
         [ -z "${PROC_DB:-}" ] || printf 'HAIPLANE_HUB_DB=%s\0' "$PROC_DB"
+        [ -z "${PROC_PROJECT_SPOOL:-}" ] || printf 'HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR=%s\0' "$PROC_PROJECT_SPOOL"
         ;;
-      *) cat "$2" ;;
+      *) exec cat "$2" ;;
     esac
     ;;
   /opt/haiplane-hub/venv/bin/pip)
@@ -68,6 +75,10 @@ case "$1" in
     case "$*" in *--require-hashes*) deps=1 ;; esac
     snap pip-start
     [ "$deps" = 1 ] && sleep "${PIP_DELAY:-0}"
+    if [ "$deps" = 1 ] && [ -n "${PIP_PROJECT_JOB:-}" ]; then
+      mkdir "$PIP_PROJECT_JOB"
+      printf '{}' >"$PIP_PROJECT_JOB/job.json"
+    fi
     snap pip-end
     if [ "$deps" = 1 ] && [ "${PIP_FAIL:-0}" = 1 ]; then
       echo "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE" >&2
@@ -88,6 +99,7 @@ exit 0
 
 _SYSTEMCTL = r"""#!/usr/bin/env bash
 if [ "$1" = show ]; then
+  [ "$4" != "${SHOW_FAIL:-}" ] || exit 1
   case "$*" in
     *MainPID*) echo "${MAINPID:-0}" ;;
     *EnvironmentFiles*) [ -z "${UNIT_ENVFILE:-}" ] || echo "$UNIT_ENVFILE (ignore_errors=no)" ;;
@@ -162,6 +174,7 @@ class Sandbox:
         env = {
             **os.environ,
             "HOME": str(self.home),
+            "TMPDIR": str(self.tmp),
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "SPOOL": str(self.spool),
             "EVENTS": str(self.events),
@@ -300,7 +313,11 @@ def test_the_drain_runs_as_the_hub_user_with_the_deploy_state(box) -> None:
     assert proc.returncode == 0, out
     text = DEPLOY.read_text()
     assert 'sudo -n -u "$SERVICE_USER" env' in text
-    assert 'bash -c "$(cat "$REVIEW_DRAIN_SCRIPT")" review-drain' in text
+    assert 'DRAIN_PROGRAM="$(cat "$REVIEW_DRAIN_SCRIPT")" || return 1' in text
+    assert 'bash -c "$DRAIN_PROGRAM" review-drain' in text
+    assert text.index("elif load_drain_program") < text.index(
+        'start_drain_renewer "$index"'
+    )
     assert text.index("drain_step acquire") < text.index("sudo rsync")
     assert text.index("drain_step recheck") < text.index("sudo systemctl restart")
 
@@ -341,19 +358,94 @@ def test_no_spool_anywhere_is_named_degraded_and_the_deploy_goes_on(box) -> None
 def test_a_killed_deploy_frees_its_marker_through_the_liveness_channel(box) -> None:
     """SIGKILL: ни trap, ни cleanup не работают. Продлитель (другой uid, kill
     ему недоступен) узнаёт о смерти деплоя по EOF трубы и снимает свой маркер."""
-    proc = box.start(PIP_DELAY="25")
+    project = box.tmp / "project"
+    project.mkdir()
+    project_marker = project / "draining"
+    proc = box.start(PIP_DELAY="25", PROC_PROJECT_SPOOL=str(project))
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline and not any(
         x.startswith("pip-start") for x in box.lines()
     ):
         time.sleep(0.05)
-    assert box.marker_file().exists()
+    assert box.marker_file().exists() and project_marker.exists()
     proc.send_signal(signal.SIGKILL)
     proc.wait(timeout=10)
     deadline = time.monotonic() + 8  # pip-шим ещё спит (25 с): fd канала ему не отданы
-    while time.monotonic() < deadline and box.marker_file().exists():
+    while time.monotonic() < deadline and (
+        box.marker_file().exists() or project_marker.exists()
+    ):
         time.sleep(0.1)
     assert not box.marker_file().exists(), "маркер убитого деплоя остался"
+    assert not project_marker.exists(), "убитый деплой оставил проектный маркер"
+
+
+def test_drain_protects_the_current_and_reconfigured_project_spools(box) -> None:
+    current, next_spool = box.tmp / "current-cursor", box.tmp / "next cursor"
+    for spool in (current, next_spool):
+        spool.mkdir()
+    old_job, next_job = _job(current), _job(next_spool)
+    unit_env = box.tmp / "hub.env"
+    unit_env.write_text(
+        f'HAIPLANE_EPIC_PLAN_CURSOR_PROJECT_REVIEW_SPOOL_DIR="{next_spool}"\nTOKEN=hidden-fixture-token\n'
+    )
+    proc = box.start(
+        PROC_PROJECT_SPOOL=str(current),
+        NEXT_PROJECT_SPOOL=str(next_spool),
+        UNIT_ENVFILE=str(unit_env),
+        DRAIN_BUDGET_SECONDS="20",
+    )
+    try:
+        assert _wait_for(lambda: (current / "draining").exists())
+        assert not box.lines(), "начался rsync, пока текущий заказ активен"
+        (old_job / "result.json").write_text("{}")
+        old_job.rename(old_job.with_name("settled-" + old_job.name))
+        assert _wait_for(lambda: (next_spool / "draining").exists())
+        assert not box.lines(), "начался rsync, пока заказ целевой очереди активен"
+        (next_job / "result.json").write_text("{}")
+        next_job.rename(next_job.with_name("settled-" + next_job.name))
+        out, _ = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.communicate(timeout=30)
+    assert proc.returncode == 0, out
+    for step in ("rsync", "restart"):
+        event = box.event(step)
+        assert event["owner"].startswith("deploy-")
+        assert event["owner"] == event["project"] == event["next_project"]
+    assert not any(
+        (spool / "draining").exists() for spool in (current, next_spool, box.spool)
+    )
+    assert "hidden-fixture-token" not in out
+
+
+def test_a_project_drain_timeout_stops_before_touching_sources(box) -> None:
+    project = box.tmp / "project"
+    project.mkdir()
+    active = _job(project)
+    proc = box.start(PROC_PROJECT_SPOOL=str(project), DRAIN_BUDGET_SECONDS="2")
+    out, _ = proc.communicate(timeout=30)
+    assert proc.returncode != 0
+    assert "drain timeout" in out and active.name in out
+    assert not box.lines(), "проектный timeout не заблокировал выкладку"
+    assert (active / "job.json").exists()
+    assert not (project / "draining").exists()
+
+
+def test_project_drain_rechecks_after_install_before_restart(box) -> None:
+    project = box.tmp / "project"
+    project.mkdir()
+    job = project / "job-fedcba9876543210"
+    proc = box.start(
+        PROC_PROJECT_SPOOL=str(project),
+        PIP_PROJECT_JOB=str(job),
+        DRAIN_BUDGET_SECONDS="4",
+    )
+    out, _ = proc.communicate(timeout=30)
+    assert proc.returncode != 0 and "drain timeout" in out
+    assert box.event("rsync")["project"].startswith("deploy-")
+    assert not any(line.startswith("restart ") for line in box.lines())
+    assert (job / "job.json").exists() and not (project / "draining").exists()
 
 
 # ---- #1590: проверенный снимок базы до замены кода ---------------------------
@@ -521,7 +613,8 @@ def test_failed_backup_blocks_the_restart(box, tmp_path) -> None:
         proc = box.start(**over)
         out, _ = proc.communicate(timeout=60)
         assert proc.returncode != 0, out
-        assert "backup: failed (" in out and "backup: skipped" not in out, out
+        reason = "drain degraded" if "PROC_ENV_FAIL" in over else "backup: failed ("
+        assert reason in out and "backup: skipped" not in out, out
         _no_restart(box)
 
     # --- сигнал во время снимка ---
@@ -680,3 +773,23 @@ def test_a_missing_or_broken_lock_export_stops_before_restart(box) -> None:
     assert "could not build editable" in out, out
     assert "deps: failed" in out and "restart not called" in out, out
     assert "пакетов (runtime" not in out
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["MainPID", "Environment", "EnvironmentFiles", "process", "file", "invalid_pid"],
+)
+def test_unknown_project_spool_stops_installation(box, source):
+    options = {
+        "process": {"PROC_ENV_FAIL": "1"},
+        "file": {"UNIT_ENVFILE": str(box.tmp / "unreadable.env")},
+        "invalid_pid": {"MAINPID": "unknown"},
+    }
+    proc = box.start(
+        DEPLOY_SKIP_BACKUP="1", **options.get(source, {"SHOW_FAIL": source})
+    )
+    out, _ = proc.communicate(timeout=60)
+    assert proc.returncode != 0 and "drain degraded" in out, out
+    assert not any(event.startswith(("rsync ", "restart ")) for event in box.lines())
+    assert not box.marker_file().exists()
+    assert "sekret-token-value" not in out

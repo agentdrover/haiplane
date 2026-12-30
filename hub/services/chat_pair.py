@@ -514,7 +514,12 @@ _SLOT_ORDER_GUARD: Final[str] = (
 
 _SPEND_CODE_SQL: Final[str] = (
     "UPDATE chat_pair_codes SET redeemed_at = datetime('now') "  # nosec B608 - constants
-    "WHERE id = ? AND redeemed_at IS NULL" + _SLOT_ORDER_GUARD
+    "WHERE id = ? AND redeemed_at IS NULL"
+    + _SLOT_ORDER_GUARD
+    + " AND NOT EXISTS (SELECT 1 FROM epic_plan_project_review_reservations r "
+    "WHERE r.reviewer_code_id=chat_pair_codes.id "
+    "AND NOT EXISTS (SELECT 1 FROM epic_plan_project_review_publications p "
+    "WHERE p.reservation_id=r.id))"
 )
 
 
@@ -559,8 +564,10 @@ async def _spend_code(
 ) -> dict[str, Any] | None:
     """Mark the code spent and mint the session; None if someone spent it first."""
     bound_task_id = row.get("bound_task_id")
+    from hub.services.task_subscription_intake import may_exchange
+
     cursor = await db.execute(_SPEND_CODE_SQL, (row["id"],))
-    if not cursor.rowcount:
+    if not cursor.rowcount or not await may_exchange(db, row):
         await db.rollback()
         return None
     if row.get("channel") == "slot" or (

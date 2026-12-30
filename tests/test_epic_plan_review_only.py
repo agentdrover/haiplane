@@ -32,6 +32,7 @@ from hub.services import (
     review_dispatch,
 )
 from tests import submit_dry_run_support as support
+from tests.cursor_sandbox_wire_support import seed_sandbox_heartbeat
 from tests.test_auto_verdict import _CLEAN_REVIEW
 from tests.test_epic_plan_control_after_47 import (
     independent as independent,
@@ -216,6 +217,7 @@ async def past_review(
         flow=flow,
         worker=worker,
         initial=initial,
+        db=db,
         old_dispatch=old_dispatch,
         owner=prepared[1],
         path=f"/api/tasks/{flow.task_id}/epic-plan/review-only",
@@ -252,15 +254,19 @@ async def _worker_job(
     *,
     public_commit: str | None = None,
     snapshot_status: int = 200,
+    before_snapshot=None,
     restore_snapshot_route=None,
 ):
     run = case.worker.await_args.kwargs["subscription_run"]
     prompt = case.worker.await_args.args[4]
     key = epic_plan_cursor_remote.configured_key()
     assert key is not None
+    from tests.test_epic_plan_cursor_remote import publish_bound
+
     holder = {
         "job": Path(
-            local_reviewer._submit_job_unless_draining(
+            await publish_bound(
+                case.db,
                 run.route.spool,
                 prompt,
                 60,
@@ -287,10 +293,35 @@ async def _worker_job(
             headers=headers,
         )
 
+    async def start():
+        proof = seed_sandbox_heartbeat(
+            Path(run.route.spool),
+            run.route.profile.evidence().terms_fingerprint,
+            holder,
+        )
+        return await call("start", **holder, sandbox=proof)
+
+    if snapshot_status == 409 and before_snapshot is None:
+        # A bad repository is now refused before claim, even on direct requests.
+        assert (await call("next")).json() == {"job": None}
+        assert (await call("claim", **holder)).status_code == 409
+        assert not (
+            Path(run.route.spool) / holder["job"] / local_reviewer.SPOOL_CLAIMED
+        ).exists()
+        descriptor = await call(
+            "input",
+            part="snapshot",
+            accept=epic_plan_cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE,
+            **holder,
+        )
+        assert descriptor.status_code == 409
+        return start, None
     assert (await call("next")).json() == {"job": holder["job"]}
     assert (await call("claim", **holder)).status_code == 200
     result = await call("input", part="prompt", **holder)
     assert result.status_code == 200 and result.text == prompt
+    if before_snapshot is not None:
+        await before_snapshot()
     if public_commit is not None:
         descriptor = await call(
             "input",
@@ -300,6 +331,9 @@ async def _worker_job(
         )
         assert descriptor.status_code == snapshot_status, descriptor.text
         if restore_snapshot_route is not None:
+            assert (await call("claim", **holder)).status_code == 503
+            stranger = dict(holder, nonce="f" * 32)
+            assert (await call("claim", **stranger)).status_code == 409
             await restore_snapshot_route()
             assert (await call("claim", **holder)).status_code == 200
             descriptor = await call(
@@ -311,9 +345,6 @@ async def _worker_job(
             assert descriptor.status_code == 200, descriptor.text
         if descriptor.status_code == 200:
             assert descriptor.json()["commit"] == public_commit
-
-    async def start():
-        return await call("start", **holder)
 
     return start, result.text
 
@@ -381,11 +412,11 @@ async def test_review_only_start_fences_original_dispatch_and_duplicate_approval
     continue_replay = asyncio.Event()
     original = review_only._live_source
 
-    async def order_after_first_signature_read(connection, approval):
+    async def order_after_first_signature_read(connection, approval, **kwargs):
         if not connection.in_transaction and not initial_read.is_set():
             initial_read.set()
             await asyncio.wait_for(continue_replay.wait(), timeout=10)
-        return await original(connection, approval)
+        return await original(connection, approval, **kwargs)
 
     monkeypatch.setattr(review_only, "_live_source", order_after_first_signature_read)
     delayed = asyncio.create_task(_action(client, case, version, "dispatch"))
@@ -594,7 +625,9 @@ async def test_other_tasks_do_not_read_review_only_approvals(db, monkeypatch):
     monkeypatch.setattr(epic_plan_gates, "begin_review_send", begin)
 
     assert await epic_plan_cursor.authorize_remote_send(db, authority)
-    assert await epic_plan_cursor.confirm_published_remote_send(db, authority)
+    # No task/dispatch was persisted by the stub. The pilot confirmation
+    # must now refuse it without touching the replacement approval table.
+    assert not await epic_plan_cursor.confirm_published_remote_send(db, authority)
     review_only_lookup.assert_not_awaited()
     active.assert_awaited_once_with(db, task_id=task_id)
     begin.assert_awaited_once()

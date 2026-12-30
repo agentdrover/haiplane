@@ -9,10 +9,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from hub import config
+from hub import config, epic_plan_cursor_api
 from hub.integrations import local_reviewer as local
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_cursor_remote as remote
+from hub.services.epic_plan_cursor_sandbox import SandboxReceipt
+from tests.cursor_sandbox_wire_support import sandbox_payload, seed_sandbox_heartbeat
 
 NOW = 1795959600
 TERMS = "a" * 64
@@ -268,7 +270,9 @@ async def test_remote_publication_and_timeout_share_job_id(
     assert not (tmp_path / visible_job).exists()
 
 
-async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkeypatch):
+async def test_worker_wire_scope_and_signed_start_fence(
+    client, tmp_path, monkeypatch, db
+):
     account = "b" * 64
     secret = "e" * 64
     headers = {"Authorization": f"Bearer {secret}"}
@@ -294,10 +298,11 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
     monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_REVIEW_SPOOL_DIR", str(tmp_path))
     monkeypatch.setattr(config, "CSRF_MODE", "require")
     authorize = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(cursor, "publication_current", AsyncMock(return_value=True))
     monkeypatch.setattr(cursor, "authorize_remote_send", authorize)
     published = AsyncMock(return_value=True)
     monkeypatch.setattr(cursor, "confirm_published_remote_send", published)
-    job = submit(tmp_path, authority=b"fixture bound authority")
+    job = await fixture_job(db, tmp_path, monkeypatch, b"fixture bound authority", 1)
     holder = {"job": job, "nonce": FIRST}
 
     async def call(action, **fields):
@@ -314,33 +319,89 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
     assert (await call("heartbeat", account="c" * 64, terms=TERMS)).status_code == 403
     assert (await call("heartbeat", account=account, terms=TERMS)).status_code == 200
     assert local.runner_capabilities(str(tmp_path)).subscription_remote
+    assert (await call("next")).json() == {"job": None}
+
+    async def heartbeat(proof):
+        response = await call("heartbeat", account=account, terms=TERMS, sandbox=proof)
+        assert response.status_code == 200
+
+    proof = sandbox_payload(NOW, attempt=holder)
     for part, name in (
         ("prompt", local.SPOOL_PROMPT),
         ("snapshot", local.SPOOL_SNAPSHOT),
     ):
-        empty_job = submit(tmp_path, authority=b"fixture bound authority")
-        (tmp_path / empty_job / name).write_bytes(b"")
+        empty_job = await fixture_job(
+            db,
+            tmp_path,
+            monkeypatch,
+            part.encode(),
+            2 if part == "prompt" else 3,
+            empty=name,
+        )
+        assert (tmp_path / empty_job / name).read_bytes() == b""
         empty_holder = {"job": empty_job, "nonce": SECOND}
+        empty_proof = sandbox_payload(NOW, attempt=empty_holder)
+        await heartbeat(empty_proof)
         assert (await call("claim", **empty_holder)).status_code == 200
         assert (await call("input", **empty_holder, part=part)).status_code == 409
-        assert (await call("start", **empty_holder)).status_code == 409
+        refused = await call("start", **empty_holder, sandbox=empty_proof)
+        assert refused.json()["detail"]["reason"] == "cursor_worker_operation_refused"
         assert not (tmp_path / empty_job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
     authorize.assert_not_awaited()
+    await heartbeat(proof)
+    marker = tmp_path / local.SPOOL_DRAIN_MARKER
+    for broken in (False, True):
+        if broken:
+            marker.symlink_to(tmp_path / "not-readable")
+        else:
+            marker.write_text(
+                f"owner=deploy-test\nexpires={int(local.time.time()) + 300}\n"
+            )
+        assert (await call("next")).json() == {"job": None}
+        assert (await call("claim", **holder)).status_code == 409
+        assert not (tmp_path / job / local.SPOOL_CLAIMED).exists()
+        marker.unlink()
     assert (await call("next")).json() == {"job": job}
     assert (await call("claim", **holder)).status_code == 200
+    marker.write_text(f"owner=deploy-test\nexpires={int(local.time.time()) + 300}\n")
+    assert (await call("input", **holder, part="prompt")).status_code == 409
+    assert (await call("start", **holder, sandbox=proof)).status_code == 409
+    authorize.assert_not_awaited()
+    marker.unlink()
     response = await call("input", **holder, part="prompt")
     assert response.content == b"fixture prompt"
     assert response.headers["X-Content-SHA256"] == sha256(response.content).hexdigest()
     assert response.headers["Cache-Control"] == "no-store"
-    assert (await call("start", job=job, nonce=SECOND)).status_code == 409
+    assert (
+        await call("start", job=job, nonce=SECOND, sandbox=proof)
+    ).status_code == 409
     assert authorize.await_count == 0
-    assert (await call("start", **holder)).status_code == 409
-    assert (await call("start", **holder)).status_code == 200
+    for bad in (
+        None,
+        {**proof, "worker": "f" * 64},
+        {**proof, "checked_at": NOW - 30},
+        {**proof, "helper": "f" * 64},
+        {**proof, "profile": "f" * 64},
+        {**proof, "uid": 993},
+    ):
+        refused = await call("start", **holder, sandbox=bad)
+        assert refused.status_code == 409
+        assert (
+            refused.json()["detail"]["reason"]
+            == "cursor_worker_sandbox_preflight_failed"
+        )
+        assert not (tmp_path / job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+    authorize.assert_not_awaited()
+    assert (await call("start", **holder, sandbox=proof)).status_code == 409
+    assert (await call("start", **holder, sandbox=proof)).status_code == 200
     assert authorize.await_args.args[1] == b"fixture bound authority"
     published.assert_awaited_once()
     assert published.await_args.args[1] == b"fixture bound authority"
-    assert (await call("start", **holder)).status_code == 409
+    assert (await call("start", **holder, sandbox=proof)).status_code == 409
     assert authorize.await_count == 2
+    assert (await call("state", **holder)).status_code == 200
+    await heartbeat({**proof, "checked_at": NOW - 31})
+    assert (await call("next")).json() == {"job": None}
     assert (await call("state", **holder)).status_code == 200
     assert (await call("input", **holder, part="prompt")).status_code == 409
     receipt = dict(
@@ -361,7 +422,7 @@ async def test_worker_wire_scope_and_signed_start_fence(client, tmp_path, monkey
 
 
 async def test_snapshot_reference_is_opt_in_bound_and_compatible(
-    client, tmp_path, monkeypatch
+    client, tmp_path, monkeypatch, db
 ):
     secret = "e" * 64
     headers = {"Authorization": f"Bearer {secret}"}
@@ -376,8 +437,12 @@ async def test_snapshot_reference_is_opt_in_bound_and_compatible(
     )
     eligibility = AsyncMock(side_effect=["a" * 40, None, cursor.PublicSnapshotRefused])
     monkeypatch.setattr(cursor, "public_snapshot_commit", eligibility)
-    job = submit(tmp_path, authority=b"fixture authority")
-    assert remote.claim(tmp_path, job, FIRST, TERMS, NOW)
+    job = await fixture_job(db, tmp_path, monkeypatch, b"fixture authority", 1)
+    seed_sandbox_heartbeat(tmp_path, TERMS, {"job": job, "nonce": FIRST})
+    claimed = await client.post(
+        path, json={"action": "claim", "job": job, "nonce": FIRST}, headers=headers
+    )
+    assert claimed.status_code == 200
     payload = {"action": "input", "part": "snapshot", "job": job, "nonce": FIRST}
     offered = {**headers, "Accept": cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE}
 
@@ -458,6 +523,67 @@ async def test_same_hub_review_waits_for_de_and_then_accepts_receipt(
     assert result is not None and result.rc == 0
 
 
+@pytest.mark.parametrize("at", ["authorization", "handoff", "expiry"])
+async def test_sandbox_drift_before_atomic_start_refuses_publication(
+    tmp_path, monkeypatch, at, db
+):
+    job = await fixture_job(db, tmp_path, monkeypatch, b"fixture", 1)
+    seal = await epic_plan_cursor_api._lookup(db, tmp_path, job, None)
+    assert seal
+    proof = SandboxReceipt.model_validate(
+        sandbox_payload(NOW, attempt={"job": job, "nonce": FIRST})
+    )
+    assert remote.heartbeat(tmp_path, TERMS, NOW, proof)
+    await epic_plan_cursor_api._claim(
+        db,
+        tmp_path,
+        TERMS,
+        None,
+        epic_plan_cursor_api._Claim(action="claim", job=job, nonce=FIRST),
+        seal,
+    )
+
+    def revoke_receipt():
+        assert remote.heartbeat(
+            tmp_path, TERMS, NOW, sandbox_failure="cursor_sandbox_preflight_failed"
+        )
+
+    async def authorize(_db, _authority):
+        if at == "authorization":
+            revoke_receipt()
+        return True
+
+    original_handoff = epic_plan_cursor_api.run_in_threadpool
+
+    async def interleave(func, *args):
+        if at == "handoff" and func.__name__ in {"start", "start_with_sandbox"}:
+            revoke_receipt()
+        return await original_handoff(func, *args)
+
+    publish = remote._publish_once
+
+    def delay_publish(path, *args):
+        if at == "expiry" and path.name == local.SPOOL_SUBSCRIPTION_STARTED:
+            monkeypatch.setattr(local.time, "time", lambda: NOW + 30)
+        return publish(path, *args)
+
+    monkeypatch.setattr(cursor, "publication_current", AsyncMock(return_value=True))
+    monkeypatch.setattr(cursor, "authorize_remote_send", authorize)
+    monkeypatch.setattr(epic_plan_cursor_api, "run_in_threadpool", interleave)
+    monkeypatch.setattr(remote, "_publish_once", delay_publish)
+    confirm = AsyncMock()
+    monkeypatch.setattr(cursor, "confirm_published_remote_send", confirm)
+    request = SimpleNamespace(state=SimpleNamespace(db=db))
+    op = epic_plan_cursor_api._Start(
+        action="start", job=job, nonce=FIRST, sandbox=proof
+    )
+    with pytest.raises(epic_plan_cursor_api.HTTPException) as refused:
+        await epic_plan_cursor_api._start(request, tmp_path, TERMS, op, seal)
+    assert refused.value.detail == {"reason": "cursor_worker_sandbox_preflight_failed"}
+    assert not (tmp_path / job / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+    confirm.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_expired_unaccepted_hub_review_is_cancelled(tmp_path, monkeypatch):
     job = submit(tmp_path, deadline=NOW + 1, authority=b"fixture")
@@ -469,3 +595,163 @@ async def test_expired_unaccepted_hub_review_is_cancelled(tmp_path, monkeypatch)
     assert result is None
     assert (folder / local.SPOOL_CANCEL).is_file()
     assert not remote.start(tmp_path, job, FIRST, TERMS, NOW + 2)
+
+
+async def publish_bound(
+    db, spool, prompt, limit, snapshot, *, subscription, dispatch_id=None
+):
+    """Stage with the same independent database fence as the real publisher."""
+    import asyncio
+    from dataclasses import replace
+    from hub.services import cursor_spool_binding as queue
+
+    generation, route = 1, "fixture"
+    if dispatch_id is None:
+        request = cursor.RemoteAuthority.model_validate_json(subscription.authority)
+        dispatch_id = request.dispatch_id
+        generation, route = request.binding.generation, type(request.binding).__name__
+    seal = queue.publisher(
+        None,
+        db,
+        dispatch_id,
+        generation,
+        route,
+        subscription.authority,
+        prompt,
+        snapshot,
+    )
+    return await asyncio.to_thread(
+        local._submit_job_unless_draining,
+        str(spool),
+        prompt,
+        limit,
+        snapshot,
+        subscription=replace(subscription, seal=seal),
+    )
+
+
+async def fixture_job(db, path, monkeypatch, authority, dispatch_id, *, empty=None):
+    # Opaque test authorities model the wire protocol only. The signed
+    # review-only tests exercise the actual grant validator separately.
+    monkeypatch.setattr(cursor, "queue_eligible", AsyncMock(return_value=True))
+    return Path(
+        await publish_bound(
+            db,
+            path,
+            "" if empty == local.SPOOL_PROMPT else "fixture prompt",
+            60,
+            b"" if empty == local.SPOOL_SNAPSHOT else b"fixture archive",
+            subscription=local.SubscriptionJob(TERMS, NOW + 30, authority),
+            dispatch_id=dispatch_id,
+        )
+    ).name
+
+
+@pytest.mark.parametrize("action", ["claim", "start"])
+def test_deadline_during_fsync_never_publishes(tmp_path, monkeypatch, action):
+    import os
+
+    clock = [NOW]
+    name = submit(tmp_path, authority=b"fixture", deadline=NOW + 1)
+    if action == "start":
+        assert remote.claim(tmp_path, name, FIRST, TERMS, NOW)
+    flush = os.fsync
+
+    def delayed(fd):
+        flush(fd)
+        clock[0] = NOW + 1
+
+    monkeypatch.setattr(remote.time, "time", lambda: clock[0])
+    monkeypatch.setattr(os, "fsync", delayed)
+    operation = remote.claim if action == "claim" else remote.start
+    assert not operation(tmp_path, name, FIRST, TERMS, NOW)
+    assert clock[0] == NOW + 1
+    marker = (
+        local.SPOOL_CLAIMED if action == "claim" else local.SPOOL_SUBSCRIPTION_STARTED
+    )
+    assert not (tmp_path / name / marker).exists()
+
+
+def test_receipt_expires_during_final_metadata_read(tmp_path, monkeypatch):
+    name = submit(tmp_path, deadline=NOW + 60, authority=b"fixture")
+    proof = SandboxReceipt.model_validate(
+        sandbox_payload(NOW, attempt={"job": name, "nonce": FIRST})
+    )
+    assert remote.heartbeat(tmp_path, TERMS, NOW, proof)
+    assert remote.claim(tmp_path, name, FIRST, TERMS, NOW)
+    clock = [NOW]
+    read = remote._read
+    original = remote._check_publication
+
+    def last_read(path, limit):
+        data = read(path, limit)
+        if path.name == local.SPOOL_JOB:
+            clock[0] = NOW + 30
+        return data
+
+    def check(path, data):
+        with monkeypatch.context() as patch:
+            patch.setattr(remote, "_read", last_read)
+            return original(path, data)
+
+    monkeypatch.setattr(remote.time, "time", lambda: clock[0])
+    monkeypatch.setattr(remote, "_check_publication", check)
+    with pytest.raises(remote.SandboxPreflightRefused):
+        remote.start_with_sandbox(tmp_path, name, FIRST, TERMS, proof)
+    assert clock[0] == NOW + 30
+    assert not (tmp_path / name / local.SPOOL_SUBSCRIPTION_STARTED).exists()
+
+
+@pytest.mark.parametrize("action", ["claim", "start"])
+@pytest.mark.parametrize("cancel_first", [True, False])
+def test_cancellation_and_link_are_serialized(
+    tmp_path, monkeypatch, action, cancel_first
+):
+    import fcntl
+    import os
+
+    name = submit(tmp_path, authority=b"fixture")
+    job = tmp_path / name
+    if action == "start":
+        assert remote.claim(tmp_path, name, FIRST, TERMS, NOW)
+    marker = (
+        local.SPOOL_CLAIMED if action == "claim" else local.SPOOL_SUBSCRIPTION_STARTED
+    )
+    check, link = remote._check_publication, remote._publish_exclusive
+    observations = []
+
+    def after_sync(path, data):
+        deadline = check(path, data)
+        if cancel_first:
+            local._cancel_job(str(job), withdraw=False)
+            observations.append("cancel")
+        return deadline
+
+    def assert_exclusive():
+        fd = os.open(job, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    write = local._write_spool_file
+
+    def observe_cancel(folder, part, data):
+        assert part == local.SPOOL_CANCEL
+        assert_exclusive()
+        return write(folder, part, data)
+
+    def observe_link(source, target, **kwargs):
+        if target == job / marker:
+            assert_exclusive()
+            observations.append("link")
+        return link(source, target, **kwargs)
+
+    monkeypatch.setattr(local, "_write_spool_file", observe_cancel)
+    monkeypatch.setattr(remote, "_check_publication", after_sync)
+    monkeypatch.setattr(remote, "_publish_exclusive", observe_link)
+    operation = remote.claim if action == "claim" else remote.start
+    assert operation(tmp_path, name, FIRST, TERMS, NOW) is not cancel_first
+    assert observations == (["cancel"] if cancel_first else ["link"])
+    assert (job / marker).exists() is not cancel_first

@@ -34,6 +34,7 @@ from hub.services import (
     review_dispatch,
 )
 from tests import submit_dry_run_support as support
+from tests.cursor_sandbox_wire_support import sandbox_payload
 from tests.test_auto_verdict import _CLEAN_REVIEW
 from tests.test_epic_plan_dispatch import _new_connection
 from tests.test_epic_plan_production_transport import keys as keys, pilot as pilot
@@ -121,8 +122,18 @@ async def test_subscription_contract_in_reviewer_rules(
 
 @pytest.fixture
 async def approved_flow(
-    client, db, db_dsn, keys, production_canary, prepared, tmp_path, monkeypatch
+    client,
+    db,
+    db_dsn,
+    keys,
+    production_canary,
+    prepared,
+    tmp_path,
+    monkeypatch,
+    request,
 ):
+    if getattr(request, "param", False):
+        monkeypatch.setenv("HAIPLANE_EPIC_PLAN_CURSOR_WORKER_KEY", "c" * 64)
     target, owner, _ = production_canary
     return await build_approved_flow(
         client,
@@ -190,12 +201,13 @@ async def build_approved_flow(
     (tmp_path / local_reviewer.SPOOL_HEARTBEAT).write_text(
         json.dumps(
             {
+                "sandbox": sandbox_payload(),
                 "capabilities": {
                     "job_versions": [local_reviewer.JOB_VERSION_SUBSCRIPTION],
                     "subscription_terms_fingerprint": profile.evidence().terms_fingerprint,
                     "subscription_remote": epic_plan_cursor_remote.configured_key()
                     is not None,
-                }
+                },
             }
         )
     )
@@ -222,16 +234,46 @@ async def build_approved_flow(
             snapshot=SnapshotArchive(tip, b"synthetic-checkout"),
         )
 
-    async def authorize_review(authority):
-        # The worker endpoint opens its own connection for each request.
-        async with _new_connection(db_dsn) as connection:
-            return await epic_plan_cursor.authorize_remote_send(connection, authority)
+    async def verify_initial_grant(connection, authority):
+        bound = epic_plan_cursor.RemoteAuthority.model_validate_json(authority)
+        row = dict(
+            dispatch_id=bound.dispatch_id,
+            generation=bound.binding.generation,
+            route=type(bound.binding).__name__,
+        )
+        eligible = epic_plan_cursor.queue_eligible
+        assert await eligible(connection, authority, row)
+        for gate, result in [
+            ("_steward_stop", True),
+            ("_trusted_ci", False),
+            ("_reviewer_still_independent", False),
+        ]:
+            with monkeypatch.context() as scope:
+                scope.setattr(epic_plan_gates, gate, AsyncMock(return_value=result))
+                assert not await eligible(connection, authority, row), gate
 
     async def synthetic_review(prompt, timeout, archive, **kwargs):
+        from tests.test_cursor_queue_binding import signed_worker_with_lost_finish
+
         subscription = kwargs["subscription"]
-        if subscription.authority is not None:
-            assert await authorize_review(subscription.authority)
-            assert not await authorize_review(subscription.authority)
+        if subscription.authority is None:
+            await post_report(prompt)
+        else:
+            async with _new_connection(db_dsn) as connection:
+                await verify_initial_grant(connection, subscription.authority)
+            await signed_worker_with_lost_finish(
+                client,
+                profile,
+                kwargs["spool"],
+                prompt,
+                timeout,
+                archive,
+                subscription,
+                post_report,
+            )
+        return local_reviewer.LocalRun(0, "", 0, False, 1)
+
+    async def post_report(prompt):
         code = re.search(r'"code":"([^"]+)"', prompt).group(1)
         redeemed = await client.post("/api/auth/chat-pair/redeem", json={"code": code})
         assert redeemed.status_code == 200
@@ -247,7 +289,6 @@ async def build_approved_flow(
             },
         )
         assert report.status_code == 200
-        return local_reviewer.LocalRun(0, "", 0, False, 1)
 
     # Synthetic forge/snapshot and provider boundary. The gates, dispatch,
     # credentials and report intake are exercised through their real paths.
@@ -514,6 +555,9 @@ async def test_signed_dry_run_refuses_untrusted_ci(client, db, flow, bad_proof):
     flow.grok.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "approved_flow", [False, True], indirect=True, ids=["direct", "remote"]
+)
 async def test_subscription_order_delivers_one_review(client, db, db_dsn, flow):
     headers, payload = await _run_to_submit(client, db, flow)
     await support.post_ci(client, flow.forge, flow.task_id, flow.tip)
@@ -544,6 +588,10 @@ async def test_subscription_order_delivers_one_review(client, db, db_dsn, flow):
     await review_dispatch.wait_for_local_runs()
     flow.codex.assert_awaited_once()
     flow.grok.assert_awaited_once()
+    subscription = flow.grok.await_args.kwargs["subscription"]
+    assert bool(subscription.authority) == bool(
+        epic_plan_cursor_remote.configured_key()
+    )
     [report] = await fetchall(
         db,
         "SELECT principal_id,reviewed_sha,submission_generation,pin_verified,incomplete "

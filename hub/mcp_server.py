@@ -30,6 +30,7 @@ from hub import brand, config
 from hub.actionable_errors import normalize_api_error_detail
 from hub.expected_sha import put_expected_sha_in
 from hub.mcp_handoff import HandoffInput
+from hub.mcp_epic_plan import hub_epic_plan
 from hub.mcp_http_compat import mounted_mcp_request
 from hub.mcp_internal_auth import identity_context_get, identity_is_human
 from hub.services.mcp_telemetry import record_call
@@ -4126,22 +4127,7 @@ async def hub_executor_slots() -> CallToolResult:
     return structured_echo_result("\n".join(format_occupancy(data)), **data)
 
 
-@mcp.tool()
-async def hub_epic_plan(
-    epic_id: int, review_only: bool = False, review_successor: bool = False
-) -> CallToolResult:
-    """Read a signed plan, review_only grant, or review_successor by task ID."""
-    path = f"/api/tasks/{epic_id}/epic-plan"
-    if review_only or review_successor:
-        path += "/review-only"
-    if review_successor:
-        path += "/successor"
-    try:
-        data = await _api_get(path)
-    except HubApiError as exc:
-        return _error_result(exc)
-    key = "version" if review_only or review_successor else "reason"
-    return structured_echo_result(data[key], **data)
+mcp.tool()(hub_epic_plan)
 
 
 @mcp.tool()

@@ -69,22 +69,30 @@ import fcntl
 import json
 import logging
 import grp
+from hashlib import sha256
 import os
 import pwd
+import re
 import secrets
 import shlex
 import shutil
 import stat
 import tempfile
 import time
-from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 from typing import Any, NamedTuple
 from pathlib import Path
 
 from hub import config
 from hub.integrations import cursor_window_hold, review_snapshot
+from hub.integrations.protocols import AdvisorJobResult as AdvisorJobResult
+from hub.integrations.protocols import CAPABILITIES_KEY as CAPABILITIES_KEY
+from hub.integrations.protocols import parse_capabilities as parse_capabilities
+from hub.integrations.protocols import check_service, service_bytes
+from hub.integrations.protocols import LocalRun as LocalRun
+from hub.integrations.protocols import RunnerCapabilities as RunnerCapabilities
 from hub.integrations.protocols import SnapshotArchive
+from hub.integrations.protocols import SubscriptionJob as SubscriptionJob
 from hub.process_kill import kill_process_group
 
 log = logging.getLogger(__name__)
@@ -105,38 +113,6 @@ TIMEOUT_RC = 124
 # указывают в каталог-однодневку: агентские CLI пишут туда кэш и временные
 # файлы, и без этого они пойдут писать в домашний каталог хаба.
 _ENV_PASSTHROUGH: tuple[str, ...] = ("PATH", "LANG", "LC_ALL", "LC_CTYPE")
-
-
-@dataclass(frozen=True)
-class LocalRun:
-    """Что вернул прогон. ``timed_out`` — это НЕ ``rc != 0``.
-
-    Разница несущая: упавший ревьюер сказал о себе хоть что-то, снятый по
-    таймауту не сказал ничего, и в ленте это две разные причины. Слить их в
-    одну значило бы отправить человека читать пустой вывод в поисках ошибки,
-    которой там нет.
-
-    ``output`` — оба потока вместе, обрезанные ДО ``OUTPUT_CAP`` (найдено
-    ревью, находка 30a65c79): раздельные stdout и stderr означали бы двух
-    читателей и вдвое больше способов заблокировать ребёнка на полной трубе,
-    а разделять их всё равно некому — обе стороны идут в одну и ту же ленту.
-    ``dropped`` считает выброшенное, потому что «вывод кончился» и «вывод
-    обрезан» — разные факты.
-    """
-
-    rc: int
-    output: str
-    dropped: int
-    timed_out: bool
-    duration_ms: int
-    # Транспорт runner (#1571): хаб никого не убивает, он ПРОСИТ службу снять
-    # прогон. ``None`` — снятия не было или оно прямое (direct: убивает сам
-    # хаб); ``True`` — служба ответила признаком снятия; ``False`` — просьба
-    # отправлена, подтверждения за срок ожидания нет.
-    cancel_confirmed: bool | None = None
-    # Прогон снят по просьбе хаба (#1649: закрытие строки советника), а не по
-    # сроку. Отличие несущее: ``timed_out`` обвиняет прогон, ``cancelled`` — нет.
-    cancelled: bool = False
 
 
 def transport() -> str:
@@ -1092,7 +1068,6 @@ PROFILE_ADVISOR = "advisor"
 JOB_FIELDS_ADVISOR = ("version", "timeout_sec", "profile", "model")
 # Блок возможностей в heartbeat службы (JSON): версии заданий, профили,
 # закреплённая модель советника и сроки.
-CAPABILITIES_KEY = "capabilities"
 
 # Heartbeat старше этого — служба считается мёртвой (она пишет раз в 5 с).
 RUNNER_HEARTBEAT_MAX_AGE_SEC = 30
@@ -1139,20 +1114,19 @@ def _fresh_drain_marker(spool: str) -> str | None:
 
     Просроченный маркер игнорируется (и называется в логе): потерянный
     владелец лечится сроком, а не чьей-то уборкой. Файл читается
-    без следования по ссылкам. Нечитаемый или битый маркер маркером не
-    считается: деплой пишет его атомарно, так что «битый» значит «чужой».
+    без следования по ссылкам. Если файл есть, но его нельзя безопасно
+    прочитать, выдача остаётся закрыта до сверки.
     """
     path = os.path.join(spool, SPOOL_DRAIN_MARKER)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
+        data = service_bytes(Path(path), 4097)
+        if len(data) > 4096 or b"\0" in data:
+            return "?"
+        raw = data.decode("utf-8", "replace")
+    except FileNotFoundError:
         return None
-    try:
-        raw = os.read(fd, 4096).decode("utf-8", "replace")
     except OSError:
-        return None
-    finally:
-        os.close(fd)
+        return "?"
     fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
     owner = fields.get("owner", "").strip()
     try:
@@ -1201,14 +1175,49 @@ def _take_drain_lock(fd: int) -> None:
             time.sleep(DRAIN_LOCK_POLL_SEC)
 
 
-@dataclass(frozen=True)
-class SubscriptionJob:
-    terms_fingerprint: str
-    start_before: int
-    authority: bytes | None = None
-    dispatch_id: int | None = None
-    sha: str = ""
-    generation: int = 0
+def valid_spool_lock(spool: str, fd: int | None = None) -> bool:
+    path = Path(spool)
+    anchored = cursor_window_hold.protected(path)
+    lock = path / SPOOL_DRAIN_LOCK
+    try:
+        info = lock.lstat()
+        if anchored:
+            # Reject replaced files before open. Keep #2675 admission under lock.
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 2:
+                return False
+            if not os.path.samestat(info, cursor_window_hold._anchor(path).lstat()):
+                return False
+            for marker in (
+                cursor_window_hold._pin(path),
+                cursor_window_hold._head(path),
+                cursor_window_hold._journal(),
+            ):
+                check_service(marker.lstat(), marker)
+        else:
+            check_service(info, lock)
+        return info.st_size == 0 and (
+            fd is None or os.path.samestat(info, os.fstat(fd))
+        )
+    except FileNotFoundError:
+        return fd is None and not anchored
+    except OSError:
+        return False
+
+
+def acquire_spool_lock(spool: str) -> int | None:
+    if not valid_spool_lock(spool):
+        raise DrainActive()
+    fd = cursor_window_hold.open_publication_lock(spool)
+    if fd is None:
+        return None
+    try:
+        _take_drain_lock(fd)
+        if not valid_spool_lock(spool, fd):
+            raise DrainActive()
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _submit_job_unless_draining(
@@ -1243,9 +1252,9 @@ def _submit_job_unless_draining(
     fd = None
     try:
         try:
-            fd = cursor_window_hold.open_publication_lock(spool)
-            if fd is not None:
-                _take_drain_lock(fd)
+            fd = acquire_spool_lock(spool)
+            if fd is None and subscription and subscription.authority is not None:
+                raise DrainActive()
             cursor_window_hold.admit(Path(spool), fd, "publish")
         except cursor_window_hold.Closed as exc:
             raise DrainActive(DRAIN_REASON) from exc
@@ -1420,30 +1429,37 @@ def _submit_job(
                 _write_spool_file(
                     jobdir, SPOOL_SUBSCRIPTION_AUTHORITY, subscription.authority
                 )
-        _write_spool_file(jobdir, SPOOL_JOB, json.dumps(job).encode())
+        raw = json.dumps(job).encode()
+        if subscription and subscription.seal:
+            _write_spool_file(jobdir, SPOOL_JOB, raw, seal=subscription.seal)
+        else:
+            _write_spool_file(jobdir, SPOOL_JOB, raw)
     except OSError:
         shutil.rmtree(jobdir, ignore_errors=True)
         raise
     return jobdir
 
 
-def _write_spool_file(jobdir: str, name: str, data: bytes) -> None:
-    tmp = os.path.join(jobdir, name + ".tmp")
+def _write_spool_file(jobdir: str, name: str, data: bytes, *, seal=None) -> None:
+    tmp = os.path.join(jobdir, f"{name}.{secrets.token_hex(12)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
     try:
         os.fchmod(fd, 0o660)  # nosec B103 - группе хаба и службы, не миру
         view = memoryview(data)
         while view:
             view = view[os.write(fd, view) :]
+        if name == SPOOL_RESULT:
+            os.fsync(fd)
     finally:
         os.close(fd)
+    if seal:
+        seal(jobdir, tmp, data)
     os.replace(tmp, os.path.join(jobdir, name))
 
 
 def _read_result(jobdir: str) -> dict[str, Any] | None:
     try:
-        with open(os.path.join(jobdir, SPOOL_RESULT), "rb") as handle:
-            raw = handle.read(SPOOL_RESULT_MAX_BYTES)
+        raw = service_bytes(Path(jobdir) / SPOOL_RESULT, SPOOL_RESULT_MAX_BYTES)
     except OSError:
         return None
     try:
@@ -1480,7 +1496,35 @@ def _result_to_run(result: dict[str, Any], started: float) -> LocalRun | None:
         return None
 
 
+@contextlib.contextmanager
+def locked_job(jobdir: str | Path):
+    """Serialize input retirement and cancellation with marker publication."""
+    fd = os.open(jobdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def _cancel_job(jobdir: str, *, withdraw: bool) -> None:
+    with contextlib.suppress(OSError), locked_job(jobdir):
+        _cancel_locked(jobdir, withdraw=withdraw)
+
+
+def _never_picked_up(jobdir: str) -> bool:
+    # Only ENOENT proves absence. An unresolved claim or a surviving start
+    # or finish keeps the directory available for reconciliation.
+    for name in (SPOOL_CLAIMED, SPOOL_SUBSCRIPTION_STARTED, SPOOL_RESULT):
+        try:
+            (Path(jobdir) / name).lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
+def _cancel_locked(jobdir: str, *, withdraw: bool) -> None:
     """Попросить службу снять прогон. ``withdraw`` — хаб уходит и не вернётся.
 
     Остановка хаба: служба должна и убить процесс, и убрать за хабом, а
@@ -1488,7 +1532,7 @@ def _cancel_job(jobdir: str, *, withdraw: bool) -> None:
     отзывается (job.json и prompt.txt удаляются). Ещё не взятое задание
     уносится целиком: снимать там нечего.
     """
-    if withdraw and not os.path.exists(os.path.join(jobdir, SPOOL_CLAIMED)):
+    if withdraw and _never_picked_up(jobdir):
         shutil.rmtree(jobdir, ignore_errors=True)
         return
     with contextlib.suppress(OSError):
@@ -1542,6 +1586,24 @@ async def _await_result(
         await asyncio.sleep(RUNNER_POLL_SEC)
 
 
+def finish_receipt(data: bytes) -> bytes:
+    return json.dumps({"receipt_sha256": sha256(data).hexdigest()}).encode()
+
+
+def _retire_remote(jobdir: str) -> None:
+    """Keep the holder and a digest for exact finish replay, never the input."""
+    with contextlib.suppress(OSError), locked_job(jobdir) as fd:
+        _cancel_locked(jobdir, withdraw=True)
+        receipt = Path(jobdir) / SPOOL_RESULT
+        if receipt.is_file() and (Path(jobdir) / SPOOL_SUBSCRIPTION_STARTED).is_file():
+            data = service_bytes(receipt, SPOOL_RESULT_MAX_BYTES + 1)
+            if len(data) <= SPOOL_RESULT_MAX_BYTES and not re.fullmatch(
+                rb'\{"receipt_sha256": "[0-9a-f]{64}"\}', data
+            ):
+                _write_spool_file(jobdir, SPOOL_RESULT, finish_receipt(data))
+        os.fsync(fd)
+
+
 async def _await_remote_review(
     jobdir: str, limit: int, started: float, start_before: int
 ) -> LocalRun | None:
@@ -1554,7 +1616,7 @@ async def _await_remote_review(
         if time.monotonic() >= deadline:
             return await _time_out(jobdir, started)
         if time.time() >= start_before and not os.path.exists(accepted):
-            _cancel_job(jobdir, withdraw=False)
+            await asyncio.to_thread(_cancel_job, jobdir, withdraw=False)
             log.info("cursor_review_expired job=%s", os.path.basename(jobdir))
             _REFUSAL.set("Cursor review start permission expired while waiting for k8")
             return None
@@ -1566,7 +1628,7 @@ async def _time_out(
     jobdir: str, started: float, *, cancelled: bool = False
 ) -> LocalRun:
     """Лимит истёк (или хаб просит снять): пишет снятие и ждёт подтверждения службы, но не вечно."""
-    _cancel_job(jobdir, withdraw=False)
+    await asyncio.to_thread(_cancel_job, jobdir, withdraw=False)
     end = time.monotonic() + RUNNER_GRACE_SEC
     answer = _read_result(jobdir)
     while answer is None and time.monotonic() < end:
@@ -1621,7 +1683,10 @@ async def _run_via_runner(
         with contextlib.suppress(DrainActive, OSError, asyncio.CancelledError):
             published = await publishing
         if published:
-            _cancel_job(published, withdraw=True)
+            if subscription is not None and subscription.authority is not None:
+                await asyncio.to_thread(_retire_remote, published)
+            else:
+                _cancel_job(published, withdraw=True)
         raise
     except DrainActive as exc:
         _REFUSAL.set(exc.reason)
@@ -1650,12 +1715,16 @@ async def _run_via_runner(
         return run
     except asyncio.CancelledError:
         # Хаб останавливают: снять прогон через службу и не оставить промт.
-        _cancel_job(jobdir, withdraw=True)
-        jobdir = ""
+        if subscription is None or subscription.authority is None:
+            _cancel_job(jobdir, withdraw=True)
+            jobdir = ""
         raise
     finally:
         if jobdir:
-            shutil.rmtree(jobdir, ignore_errors=True)
+            if subscription is not None and subscription.authority is not None:
+                await asyncio.to_thread(_retire_remote, jobdir)
+            else:
+                shutil.rmtree(jobdir, ignore_errors=True)
 
 
 def _old_runner_hint(reason: str) -> str:
@@ -1684,53 +1753,6 @@ def _old_runner_hint(reason: str) -> str:
 # проверяет по heartbeat, что служба ЭТО объявила, и ждёт результата.
 
 
-@dataclass(frozen=True)
-class RunnerCapabilities:
-    """Что служба объявила в heartbeat: версии, профили, модель советника, сроки."""
-
-    job_versions: tuple[int, ...] = ()
-    profiles: tuple[str, ...] = ()
-    advisor_model: str = ""
-    advisor_timeout_sec: int = 0
-    review_timeout_sec: int = 0
-    max_timeout_sec: int = 0
-    problem: str = ""
-    subscription_terms_fingerprint: str = ""
-    subscription_remote: bool = False
-
-
-def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
-    """Возможности из тела heartbeat, или ``None`` (старая служба, мусор, нет блока).
-
-    Отсутствие блока — это «служба старая», а не «возможностей нет»: старая
-    служба пишет ``{"pid", "time"}`` и профиль advisor не знает.
-    """
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    block = data.get(CAPABILITIES_KEY) if isinstance(data, dict) else None
-    if not isinstance(block, dict):
-        return None
-    try:
-        timeouts = block.get("timeouts") or {}
-        return RunnerCapabilities(
-            job_versions=tuple(int(v) for v in block.get("job_versions") or ()),
-            profiles=tuple(str(p) for p in block.get("profiles") or ()),
-            advisor_model=str(block.get("advisor_model") or ""),
-            advisor_timeout_sec=int(timeouts.get("advisor_sec") or 0),
-            review_timeout_sec=int(timeouts.get("review_sec") or 0),
-            max_timeout_sec=int(timeouts.get("max_sec") or 0),
-            problem=str(block.get("advisor_problem") or ""),
-            subscription_terms_fingerprint=str(
-                block.get("subscription_terms_fingerprint") or ""
-            ),
-            subscription_remote=block.get("subscription_remote") is True,
-        )
-    except (TypeError, ValueError, AttributeError):
-        return None
-
-
 def runner_capabilities(spool: str | None = None) -> RunnerCapabilities | None:
     """Возможности службы по её heartbeat в spool; ``None`` — не прочитать."""
     if spool is None:
@@ -1738,18 +1760,9 @@ def runner_capabilities(spool: str | None = None) -> RunnerCapabilities | None:
     if not spool:
         return None
     try:
-        fd = os.open(
-            os.path.join(spool, SPOOL_HEARTBEAT),
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-        )
+        raw = service_bytes(Path(spool) / SPOOL_HEARTBEAT, 16384)
     except OSError:
         return None
-    try:
-        raw = os.read(fd, 16384)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
     return parse_capabilities(raw)
 
 
@@ -1798,18 +1811,6 @@ def advisor_path_problem(model: str) -> tuple[str, str] | None:
             f"настроен на {model!r}; автоподмены модели нет",
         )
     return None
-
-
-@dataclass(frozen=True)
-class AdvisorJobResult:
-    """Итог задания советника: опубликовано ли, остановил ли дренаж, что вернула служба."""
-
-    published: bool
-    drained: bool
-    run: LocalRun | None
-    reason: str = ""
-    #: Заказ сняли, пока публикация ждала замок: задание не опубликовано.
-    aborted: bool = False
 
 
 async def run_advisor_job(
