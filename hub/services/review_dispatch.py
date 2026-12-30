@@ -4465,7 +4465,7 @@ async def _claim_the_order(
     if await repo.claim_review_order(db, task_id, generation, profile):
         return True
     log.info(
-        "review dispatch for task #%s gen %s (%s) skipped: already ordered",
+        "review dispatch for task #%s gen %s (%s) skipped: claim_or_order_exists",
         task_id,
         generation,
         profile or "primary",
@@ -4509,10 +4509,10 @@ async def _prepare_claimed_order(
     раньше отказа брони, оставлял уже оплаченного ревьюера с мёртвым кодом.
     Ключ брони — ``force_profile``: у первичного заказа профиль ещё не выбран.
 
-    Любой отказ после брони её снимает, в том числе исключение подготовки:
-    иначе сдача стояла бы без ревью весь срок брони.
+    При сбое подготовки снимаем только свою бронь. Пока нет подтверждения
+    очистки, пропуск нового заказа не доказывает, что первый был отправлен.
     """
-    from hub.services import epic_plan_gates
+    from hub.services import epic_plan_gates, review_preparation_failure
 
     task_id = int(task["id"])
     managed = await epic_plan_gates.managed(db, task_id)
@@ -4523,22 +4523,22 @@ async def _prepare_claimed_order(
     )
     if model is None:
         return None
-    if not await _claim_the_order(
-        db, task_id, generation, force_profile, replaces_dispatch_id, force_model
-    ):
+    claim_key = (task_id, generation, force_profile, replaces_dispatch_id, force_model)
+    if not await _claim_the_order(db, *claim_key):
         return None
+    primary = (
+        not (managed or force_profile or force_model) and replaces_dispatch_id is None
+    )
+    receipt = None
     try:
+        if primary:
+            receipt = await review_preparation_failure.read_claim(
+                db, task_id, generation
+            )
         if await _forced_deep_over_cap(
             db, task, generation, force_profile, force_model
         ):
-            await _release_the_order(
-                db,
-                task_id,
-                generation,
-                force_profile,
-                replaces_dispatch_id,
-                force_model,
-            )
+            await _release_the_order(db, *claim_key)
             await db.commit()
             return None
         order = await prepare_review_order(
@@ -4560,16 +4560,16 @@ async def _prepare_claimed_order(
             replaces_dispatch_id is not None
             and await repo.machine_reviews_of_generation(db, task_id, generation)
         )
-    except BaseException:
-        await _release_the_order(
-            db, task_id, generation, force_profile, replaces_dispatch_id, force_model
-        )
+    except BaseException as error:
+        if primary:
+            await review_preparation_failure.report_failure(
+                db, task_id, generation, receipt, error
+            )
+        await _release_the_order(db, *claim_key)
         await db.commit()
         raise
     if not live:
-        await _release_the_order(
-            db, task_id, generation, force_profile, replaces_dispatch_id, force_model
-        )
+        await _release_the_order(db, *claim_key)
         await db.commit()
         return None
     return order

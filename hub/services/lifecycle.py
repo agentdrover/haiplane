@@ -166,6 +166,7 @@ from hub.services.review_limit import (
     refuse_opening_over_review_limit,
     run_allowed_by_review_limit,
 )
+from hub.services.review_preparation_failure import PreparationFailed
 from hub.services.risk_class import derive_risk_class
 from hub.services.session_project_check import SessionProjectGuard
 from hub.services.sessions import note_session_task
@@ -4017,8 +4018,9 @@ async def _dispatch_cross_model_review(db: aiosqlite.Connection, task_id: int) -
         from hub.services.review_dispatch import maybe_dispatch_review
 
         await maybe_dispatch_review(db, task_id)
-    except Exception:  # noqa: BLE001 - dispatch must never break a submit
-        log.exception("cross-model review dispatch failed for task #%s", task_id)
+    except Exception as exc:  # noqa: BLE001 - dispatch must never break a submit
+        if not isinstance(exc, PreparationFailed):
+            log.exception("cross-model review dispatch failed for task #%s", task_id)
 
 
 async def _warn_on_branch_stacking(
