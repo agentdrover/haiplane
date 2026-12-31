@@ -34,8 +34,8 @@ from tests.ci_trust_support import FakeGitHub, install_fake_github
 from tests.test_ci_trust import SHA, _evidence, _standing, _task
 from tests.test_stack_advisory import FakeStackingGitOps
 
-CEILING = 0.2
-SLOW = 0.5  # одна операция базы заведомо дольше дедлайна
+CEILING = 10.0  # сам не истечёт: срок кончается только по ``_Base.expire``
+SLOW = 0.3  # петля успевает отменить операцию, если та под дедлайном
 
 
 class _Base:
@@ -46,6 +46,17 @@ class _Base:
         self.slowed = 0
         self.started = 0
         self.finished = 0
+        self._loop = asyncio.get_running_loop()
+        self._clock = self._loop.time
+        self._skew = 0.0
+
+    def now(self) -> float:
+        return self._clock() + self._skew
+
+    def expire(self) -> None:
+        """Срок вышел ровно здесь, как бы медленно ни шёл тест."""
+        self._skew += CEILING * 2  # меньше 30 с: у запроса к базе есть свой предел
+        self._loop.call_soon_threadsafe(lambda: None)  # разбудить петлю
 
 
 @pytest.fixture
@@ -53,6 +64,9 @@ async def base(
     db, db_dsn, monkeypatch, request
 ) -> AsyncIterator[tuple[RemoteConnection, _Base]]:
     state = _Base()
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", state.now)
+    monkeypatch.setattr(observations, "time", SimpleNamespace(monotonic=state.now))
+    monkeypatch.setattr(observations, "SWEEP_BUDGET_SECONDS", CEILING * 100)
     run = db_worker.Session.run
 
     def slow_run(self: Any, message: dict[str, Any]) -> dict[str, Any]:
@@ -61,6 +75,7 @@ async def base(
         if state.slow_on and state.slow_on in text:
             state.slow_on = ""
             state.slowed += 1
+            state.expire()
             time.sleep(SLOW)
         result = run(self, message)
         state.finished += 1
@@ -131,6 +146,7 @@ async def test_gate_deadline_keeps_connection(db, base, monkeypatch, slow: str):
     async def probe(branch: str, *_args: Any, **_kwargs: Any) -> bool:
         asked.append(branch)
         if hung:
+            state.expire()
             await asyncio.Event().wait()
         return False
 
@@ -184,6 +200,7 @@ async def test_ci_trust_deadline_keeps_connection(db, base, monkeypatch, slow: s
     async def asking(*args: Any) -> Any:
         asked.append(1)
         if slow == "github":
+            state.expire()
             await asyncio.Event().wait()
         answer = await ask(*args)
         state.slow_on = {"write": "UPDATE", "commit": "commit"}.get(slow, "")
@@ -353,7 +370,7 @@ async def test_an_answer_that_beats_the_timer_is_still_late(db, base, monkeypatc
     async def slow(*args: Any) -> Any:
         answer = await ask(*args)
         answered.append(1)
-        time.sleep(CEILING * 2)  # без await: отмена по таймеру не успевает
+        state.expire()  # без await: отмена по таймеру не успевает
         return answer
 
     monkeypatch.setattr(ci_trust, "_ask_github", slow)
@@ -366,12 +383,14 @@ async def test_an_answer_that_beats_the_timer_is_still_late(db, base, monkeypatc
     assert (await _evidence(db, task_id))[0] == []
 
     async def late_git() -> str:
-        time.sleep(CEILING)
+        state.expire()
         return "clear"
 
     with pytest.raises(TimeoutError):
-        await observations._Deadline(60).run(late_git, CEILING / 2)
-    assert await observations._Deadline(60).run(late_git, CEILING * 50) == "clear"
+        await observations._Deadline(CEILING * 9).run(late_git, CEILING)
+    assert (
+        await observations._Deadline(CEILING * 9).run(late_git, CEILING * 5) == "clear"
+    )
 
 
 @pytest.mark.parametrize("late", [True, False], ids=["after", "before"])
