@@ -35,6 +35,7 @@ from hub.services.connection_halt import (
     OutcomeUnresolved,
     halt_on_unknown,
     outcome_unknown,
+    pass_cancellation,
     stop_if_unresolved,
 )
 from hub.services.dispatch_log import extract_agent_summary, extract_review_from_log
@@ -238,8 +239,9 @@ async def _task_isolation(db, stage: str, task_id: Any) -> AsyncIterator[None]:
     """
     try:
         yield
-    except (Exception, OutcomeUnresolved):  # another connection's loss is ordinary
-        stop_if_unresolved(db)
+    except (Exception, OutcomeUnresolved) as error:
+        stop_if_unresolved(db)  # another connection's loss is an ordinary failure
+        pass_cancellation(error)
         log.exception("Poll: %s failed for task #%s — tick continues", stage, task_id)
         if db.in_transaction:
             await db.rollback()
@@ -2565,23 +2567,23 @@ async def _poll_running_tasks(app: FastAPI) -> None:
     reconnect would act before anyone checked what the lost operation did.
     """
     async with _own_connection(app) as db:
-        halt_on_unknown(db)
-        while True:
-            await asyncio.sleep(POLL_INTERVAL)
-            stage = "end of tick"
-            try:
-                stage = await _poll_once(db) or stage
-            except Exception:
-                log.exception("Poll error")
-            if outcome_unknown(db):
-                if (me := asyncio.current_task()) and me.cancelling():
-                    raise asyncio.CancelledError  # shutdown lost the reply itself
-                log.critical(
-                    "Poll: STOPPED in %s — outcome of a database operation unknown; "
-                    "reconcile the database and orders before restarting the hub",
-                    stage,
-                )
-                return
+        with halt_on_unknown(db):
+            while True:
+                await asyncio.sleep(POLL_INTERVAL)
+                stage = "end of tick"
+                try:
+                    stage = await _poll_once(db) or stage
+                except Exception:
+                    log.exception("Poll error")
+                if outcome_unknown(db):
+                    if (me := asyncio.current_task()) and me.cancelling():
+                        raise asyncio.CancelledError  # shutdown lost the reply itself
+                    log.critical(
+                        "Poll: STOPPED in %s — outcome of a database operation unknown; "
+                        "reconcile the database and orders before restarting the hub",
+                        stage,
+                    )
+                    return
 
 
 async def _poll_once(db) -> str | None:
@@ -2596,8 +2598,9 @@ async def _poll_once(db) -> str | None:
     for sweep in SWEEPS:
         try:
             await sweep.run(db)
-        except (Exception, OutcomeUnresolved):
+        except (Exception, OutcomeUnresolved) as error:
             if not outcome_unknown(db):
+                pass_cancellation(error)
                 log.exception("Poll: sweep %s failed — tick continues", sweep.name)
         if outcome_unknown(db):
             return sweep.name

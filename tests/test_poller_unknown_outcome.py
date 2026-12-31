@@ -94,6 +94,7 @@ class _Bench:
         self.worker = worker
         self.opened: list[RemoteConnection] = []
         self.local: list[str] = []  # вошло в методы соединения, до его проверок
+        self.after_loss: list[str] = []  # вход в метод уже потерянного соединения
         self.closed = 0
         self.issued: list[str] = []
 
@@ -106,7 +107,10 @@ class _Bench:
 
         def counted(name: str, call: Callable[..., Any]) -> Callable[..., Any]:
             def entered(*args: Any, **kwargs: Any) -> Any:
-                self.local.append(name)
+                if db.outcome_unknown:
+                    self.after_loss.append(name)
+                if name != "execute_fetchall":  # он сам войдёт в execute
+                    self.local.append(name)
                 return call(*args, **kwargs)
 
             return entered
@@ -120,7 +124,7 @@ class _Bench:
             self.closed += 1
             await close()
 
-        for name in public:
+        for name in (*public, "execute_fetchall"):
             setattr(db, name, counted(name, getattr(db, name)))
         db.request = counted_request  # type: ignore[method-assign]
         db.close = counted_close  # type: ignore[method-assign]
@@ -256,6 +260,7 @@ async def test_unknown_stops_passes(
     assert bench.worker.frames == sent, "передачи после потери подтверждения"
     assert bench.worker.applied.count(operation) == (moment == "after")
     assert bench.local[at_loss[0] :] == [], "локальные вызовы после потери"
+    assert bench.after_loss == []
     assert len(bench.opened) == 1, "переподключение"
     assert bench.issued == []
     assert stopped and count[0] == 1
@@ -366,8 +371,8 @@ async def test_healthy_sweep_isolation(
     # Чужое соединение с неизвестным исходом этому циклу не помеха, даже
     # защищённое: его остановка чужая.
     foreign = await bench.connect()
-    if guarded:
-        halt_on_unknown(foreign)
+    protection = halt_on_unknown(foreign) if guarded else contextlib.nullcontext()
+    protection.__enter__()
     foreign.outcome_unknown = True
     tick, enough, count = _drive(TICKS)
 
@@ -401,14 +406,14 @@ async def test_healthy_sweep_isolation(
     async with asyncio.timeout(20):
         while sorted(rounds.values()) != [0, TICKS]:
             await asyncio.sleep(0)
-    await asyncio.wait(pair, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait(pair, return_when=asyncio.FIRST_COMPLETED)
     assert sorted(t.done() for t in pair) == [False, True]
     for one in pair:
         await _finish(one)
 
     # Копия без проверки состояния повторяет обращения: контроль AC-1 не пустой.
     monkeypatch.setattr(poller, "outcome_unknown", lambda _db: False)
-    monkeypatch.setattr(poller, "halt_on_unknown", lambda _db: None)
+    monkeypatch.setattr(poller, "halt_on_unknown", contextlib.nullcontext)
     bench.worker.lose = lambda m: "after" if m["method"] == "commit" else ""
     tick, enough, count = _drive(TICKS)
     _sweeps(monkeypatch, tick, later)
@@ -435,7 +440,7 @@ async def test_real_stage_ends_at_the_lost_operation(
     for position in range(1, 41):
         bench.local.clear()
         caplog.clear()
-        monkeypatch.setattr(poller, "_last_delivery_scan", 0.0)
+        monkeypatch.setattr(poller, "_last_delivery_scan", float("-inf"))
         fatal: list[int] = []
 
         def lose(message: dict[str, Any], at: int = position) -> str:
@@ -467,6 +472,7 @@ async def test_real_stage_ends_at_the_lost_operation(
         lost += 1
         assert stopped, f"стадия пережила потерю операции {position}"
         assert len(bench.local) == position, "операции после потери подтверждения"
+        assert bench.after_loss == []
         (event,) = _errors(caplog)[fatal[0] :]  # после потери — одно событие
         assert event in _stops(caplog) and sweep.name in event.getMessage()
         assert event.exc_info is None
@@ -477,7 +483,17 @@ async def test_swallowed_loss_does_not_reach_the_next_operation(
     bench: _Bench, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     """Перехват внутри записи релиза и отмена внутри транзакции."""
-    bench.worker.lose = lambda m: "after" if m["method"] == "execute" else ""
+    bench.worker.lose = lambda m: (
+        "after" if m.get("sql", "").startswith("SAVEPOINT") else ""
+    )
+    notified: list[int] = []
+    notify = poller.watch_notices.notify_steward
+
+    async def notifying(*args: Any, **kwargs: Any) -> bool:
+        notified.append(1)
+        return await notify(*args, **kwargs)
+
+    monkeypatch.setattr(poller.watch_notices, "notify_steward", notifying)
 
     async def release(db: Any) -> None:
         event = {"project_id": 1, "payload": {}}
@@ -487,8 +503,9 @@ async def test_swallowed_loss_does_not_reach_the_next_operation(
     _sweeps(monkeypatch, release)
     async with asyncio.timeout(20):
         await _start()
-    assert bench.local == ["execute"] and bench.issued == []
-    assert _errors(caplog) == _stops(caplog)
+    assert notified and bench.worker.frames[-1] == "execute" and bench.issued == []
+    assert bench.after_loss == [], "уведомление откатывало и записывало отказ"
+    assert len(_stops(caplog)) == 1 and _errors(caplog) == _stops(caplog)
 
     bench.local.clear()
     bench.worker.lose = lambda m: (
@@ -508,10 +525,14 @@ async def test_swallowed_loss_does_not_reach_the_next_operation(
     assert task.cancelled(), "откат подменил отмену"
     assert bench.local == ["execute", "execute"]
 
-    # Завершение, которое само трогает базу, отмену тоже не подменяет.
-    bench.worker.held.clear()
-    bench.local.clear()
 
+@pytest.mark.parametrize("operation", ["execute_fetchall", "executemany", "commit"])
+async def test_cleanup_neither_reaches_the_connection_nor_replaces_a_shutdown(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch, operation: str
+):
+    """Завершение стадии, которое само трогает базу."""
+    bench.worker.lose = lambda m: "hold" if m["method"] == "execute" else ""
+    arguments = {"execute_fetchall": (WRITE, ("x",)), "executemany": (WRITE, [("x",)])}
     tidied: list[int] = []
 
     async def tidying(db: Any) -> None:
@@ -519,7 +540,7 @@ async def test_swallowed_loss_does_not_reach_the_next_operation(
             await db.execute(WRITE, (PARAM_CANARY,))
         finally:
             tidied.append(1)
-            await db.commit()
+            await getattr(db, operation)(*arguments.get(operation, ()))
 
     _sweeps(monkeypatch, tidying)
     task = _start()
@@ -529,6 +550,62 @@ async def test_swallowed_loss_does_not_reach_the_next_operation(
         await asyncio.wait({task})
     assert task.cancelled(), "завершение стадии подменило отмену"
     assert tidied and bench.local == ["execute"], "завершение обратилось к соединению"
+    assert bench.after_loss == []
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["sweep", "per-task"])
+async def test_shutdown_during_an_operation_of_another_guarded_connection(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch, isolated: bool
+):
+    """Остановка хаба не превращается в обычный отказ чужого соединения."""
+    bench.worker.lose = lambda m: "hold" if m["method"] == "commit" else ""
+    foreign = await bench.connect()
+    later_ran: list[int] = []
+
+    async def touches_foreign(db: Any) -> None:
+        if isolated:
+            async with _task_isolation(db, "foreign", 1):
+                await foreign.commit()
+        else:
+            await foreign.commit()
+
+    async def later(_db: Any) -> None:
+        later_ran.append(1)
+        await asyncio.Event().wait()
+
+    _sweeps(monkeypatch, touches_foreign, later)
+    with halt_on_unknown(foreign):
+        task = _start()
+        async with asyncio.timeout(20):
+            await bench.worker.held.wait()
+            task.cancel()
+            await asyncio.wait({task}, timeout=2)
+        stopped = task.cancelled()
+        await _finish(task)
+    assert stopped and later_ran == [], "остановка подавлена"
+
+
+async def test_a_borrowed_connection_gets_its_own_methods_back(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch
+):
+    """Без DSN цикл берёт соединение приложения: защита кончается вместе с ним."""
+    borrowed = await bench.connect()
+    before = dict(vars(borrowed))
+    seen: list[Any] = []
+    enough = asyncio.Event()
+
+    async def look(db: Any) -> None:
+        seen.append(db.execute)
+        enough.set()
+        await asyncio.Event().wait()
+
+    _sweeps(monkeypatch, look)
+    app = SimpleNamespace(state=SimpleNamespace(dsn=None, db=borrowed))
+    task = asyncio.create_task(_poll_running_tasks(app))  # type: ignore[arg-type]
+    assert not await _until(task, enough)
+    await _finish(task)
+    assert seen != [before["execute"]], "защита не была включена"
+    assert dict(vars(borrowed)) == before
 
 
 @pytest.mark.parametrize("caught", ["in-task", "in-stage", "nowhere"])
@@ -555,14 +632,14 @@ async def test_deadline_loss_without_another_operation(
         if caught == "nowhere":
             await late(db)
         elif caught == "in-stage":
-            with contextlib.suppress(TimeoutError):
+            with contextlib.suppress(BaseException):
                 await late(db)
         else:
             for task_id in (1, 2):
                 async with _task_isolation(db, "stage", task_id):
                     began.append(task_id)
                     if task_id == 1:
-                        with contextlib.suppress(TimeoutError):
+                        with contextlib.suppress(BaseException):
                             await late(db)
 
     async def later(_db: Any) -> None:
