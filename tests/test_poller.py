@@ -14,6 +14,7 @@ from hub.integrations.noop import NoopDispatch, NoopGitOps
 from hub.integrations.protocols import CIProbeOutcome, CIProbeResult
 from hub.integrations.registry import plugins
 from hub.poller import _poll_running_tasks
+from hub.services.dispatch_log import extract_review_from_log
 
 
 class _BreakLoop(Exception):
@@ -2025,7 +2026,6 @@ async def test_a_job_still_running_is_left_alone(db):
 # из двенадцати веток».
 
 from hub.poller import (  # noqa: E402 - тесты дописаны после разреза
-    _extract_review_from_log,
     _record_merge_and_tidy,
     _request_review_fixes,
     _seconds_since,
@@ -2201,8 +2201,8 @@ async def test_retention_sweeps_commit_only_when_something_was_pruned(db):
 
 def test_review_text_survives_json_log_format():
     log_text = '"text": "Короткая",\n"text": "Достаточно длинное замечание ревьюера",'
-    assert "Достаточно длинное" in _extract_review_from_log(log_text)
-    assert _extract_review_from_log('"text": не-json') == ""
+    assert "Достаточно длинное" in extract_review_from_log(log_text)
+    assert extract_review_from_log('"text": не-json') == ""
 
 
 def test_seconds_since_rejects_garbage_timestamps():

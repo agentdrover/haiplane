@@ -10,6 +10,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
 from dataclasses import dataclass
 from enum import Enum
+import contextvars
+import ctypes
+import errno
+import json
+import os
+import stat
+import sys
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import aiosqlite
@@ -87,6 +95,178 @@ class SnapshotArchive:
         if self.data is not None:
             return "ok"
         return "empty" if self.empty else "absent"
+
+
+@dataclass(frozen=True)
+class LocalRun:
+    """Что вернул прогон. ``timed_out`` — это НЕ ``rc != 0``.
+
+    Разница несущая: упавший ревьюер сказал о себе хоть что-то, снятый по
+    таймауту не сказал ничего, и в ленте это две разные причины. Слить их в
+    одну значило бы отправить человека читать пустой вывод в поисках ошибки,
+    которой там нет.
+
+    ``output`` — оба потока вместе, обрезанные ДО ``OUTPUT_CAP`` (найдено
+    ревью, находка 30a65c79): раздельные stdout и stderr означали бы двух
+    читателей и вдвое больше способов заблокировать ребёнка на полной трубе,
+    а разделять их всё равно некому — обе стороны идут в одну и ту же ленту.
+    ``dropped`` считает выброшенное, потому что «вывод кончился» и «вывод
+    обрезан» — разные факты.
+    """
+
+    rc: int
+    output: str
+    dropped: int
+    timed_out: bool
+    duration_ms: int
+    # Транспорт runner (#1571): хаб никого не убивает, он ПРОСИТ службу снять
+    # прогон. ``None`` — снятия не было или оно прямое (direct: убивает сам
+    # хаб); ``True`` — служба ответила признаком снятия; ``False`` — просьба
+    # отправлена, подтверждения за срок ожидания нет.
+    cancel_confirmed: bool | None = None
+    # Прогон снят по просьбе хаба (#1649: закрытие строки советника), а не по
+    # сроку. Отличие несущее: ``timed_out`` обвиняет прогон, ``cancelled`` — нет.
+    cancelled: bool = False
+
+
+@dataclass(frozen=True)
+class RunnerCapabilities:
+    """Что служба объявила в heartbeat: версии, профили, модель советника, сроки."""
+
+    job_versions: tuple[int, ...] = ()
+    profiles: tuple[str, ...] = ()
+    advisor_model: str = ""
+    advisor_timeout_sec: int = 0
+    review_timeout_sec: int = 0
+    max_timeout_sec: int = 0
+    problem: str = ""
+    subscription_terms_fingerprint: str = ""
+    subscription_remote: bool = False
+
+
+CAPABILITIES_KEY = "capabilities"
+
+
+def parse_capabilities(raw: bytes | str) -> RunnerCapabilities | None:
+    """Возможности из тела heartbeat, или ``None`` (старая служба, мусор, нет блока).
+
+    Отсутствие блока — это «служба старая», а не «возможностей нет»: старая
+    служба пишет ``{"pid", "time"}`` и профиль advisor не знает.
+    """
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    block = data.get(CAPABILITIES_KEY) if isinstance(data, dict) else None
+    if not isinstance(block, dict):
+        return None
+    try:
+        timeouts = block.get("timeouts") or {}
+        return RunnerCapabilities(
+            job_versions=tuple(int(v) for v in block.get("job_versions") or ()),
+            profiles=tuple(str(p) for p in block.get("profiles") or ()),
+            advisor_model=str(block.get("advisor_model") or ""),
+            advisor_timeout_sec=int(timeouts.get("advisor_sec") or 0),
+            review_timeout_sec=int(timeouts.get("review_sec") or 0),
+            max_timeout_sec=int(timeouts.get("max_sec") or 0),
+            problem=str(block.get("advisor_problem") or ""),
+            subscription_terms_fingerprint=str(
+                block.get("subscription_terms_fingerprint") or ""
+            ),
+            subscription_remote=block.get("subscription_remote") is True,
+        )
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+# File identities from the independent publisher, scoped to one API
+# invocation or one remote supervisor. Never authorize an input by its name.
+registered_inputs: contextvars.ContextVar[set[tuple[int, ...]] | None] = (
+    contextvars.ContextVar("registered_inputs", default=None)
+)
+
+
+# Negative file-role marker for readers without Hub DB access. Never a grant.
+_INPUT_ROLE = b"user.haiplane.cursor_input"
+
+
+def mark_input(path):
+    """Require a fresh inode and xattr support before publisher registration."""
+    if sys.platform == "darwin":
+        # Darwin libc: position=0, XATTR_NOFOLLOW | XATTR_CREATE.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.setxattr(
+            os.fsencode(path), _INPUT_ROLE, b"1", ctypes.c_size_t(1), 0, 3
+        ):
+            raise OSError(ctypes.get_errno(), "cannot mark cursor input")
+    else:
+        os.setxattr(
+            path, _INPUT_ROLE, b"1", flags=os.XATTR_CREATE, follow_symlinks=False
+        )
+
+
+def require_unmarked(path):
+    """Only explicit absence permits a service open. No input bytes are read."""
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.getxattr(os.fsencode(path), _INPUT_ROLE, None, 0, 0, 1) < 0:
+            if ctypes.get_errno() == errno.ENOATTR:
+                return
+            raise OSError(ctypes.get_errno(), "cannot determine file role")
+    else:
+        try:
+            os.getxattr(path, _INPUT_ROLE, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno == errno.ENODATA:
+                return
+            raise
+    raise OSError("cursor input used as a service file")
+
+
+def check_service(info, path=None):
+    active = registered_inputs.get()
+    if active and (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) in active:
+        raise OSError("registered input used as a service file")
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("invalid spool service file")
+    if path is not None:
+        require_unmarked(path)
+
+
+def service_bytes(path: Path, limit: int) -> bytes:
+    expected = path.lstat()
+    check_service(expected, path)
+    with os.fdopen(
+        os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+    ) as stream:
+        info = os.fstat(stream.fileno())
+        check_service(info)
+        if not os.path.samestat(expected, info):
+            raise OSError("spool file replaced")
+        return stream.read(limit)
+
+
+@dataclass(frozen=True)
+class AdvisorJobResult:
+    """Итог задания советника: опубликовано ли, остановил ли дренаж, что вернула служба."""
+
+    published: bool
+    drained: bool
+    run: LocalRun | None
+    reason: str = ""
+    #: Заказ сняли, пока публикация ждала замок: задание не опубликовано.
+    aborted: bool = False
+
+
+@dataclass(frozen=True)
+class SubscriptionJob:
+    terms_fingerprint: str
+    start_before: int
+    authority: bytes | None = None
+    dispatch_id: int | None = None
+    sha: str = ""
+    generation: int = 0
+    seal: Callable[[str, str, bytes], None] | None = None
 
 
 @dataclass(frozen=True)

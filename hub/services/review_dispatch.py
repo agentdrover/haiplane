@@ -55,7 +55,7 @@ from hub.models import (
     RiskClass,
 )
 from hub.services import call_sites, ci_integrity, ladder_attempts, project_policy
-from hub.services import report_binding
+from hub.services import report_binding, task_subscription_dispatch as single_review
 from hub.services import review_ci_gate
 from hub.services.auto_approve import decider_hits
 from hub.services.metrics_scope import Scope
@@ -3790,6 +3790,7 @@ async def prepare_review_order(
     cloud: bool = False,
     inline_diff: bool = False,
     defer_access_code: bool = False,
+    pinned_review=None,
 ) -> ReviewOrder:
     """Собрать заказ: профиль по диффу, правила, предмет ревью, доступ.
 
@@ -3813,15 +3814,14 @@ async def prepare_review_order(
     model_id = force_model or pick_review_model(
         (task.get("submission_model") or "").strip()
     )
-    # #820: the profile is decided against the SUBMITTED diff, not against the
-    # areas the author declared — self-assessment cannot exempt work from
-    # oversight (#582). An unreadable diff buys deep, it does not excuse it.
-    diff = await _submission_diff(db, task_id, branch)
-    # #874: which base the reviewer diffs against. Unknown base falls back to
-    # the configured one rather than to nothing — a command the reviewer cannot
-    # run would send it back to inventing its own, which is what we are fixing.
+    # #820/#874: only the legacy path permits a missing diff or fallback base.
     ctx = await _git_context(db, task_id)
-    base = ctx[1] if ctx else config.PAIR_BASE_BRANCH
+    if pinned_review:
+        base = pinned_review.base_sha
+        diff = await single_review.pinned_diff(ctx, pinned_review)
+    else:
+        base = ctx[1] if ctx else config.PAIR_BASE_BRANCH
+        diff = await _submission_diff(db, task_id, branch)
     # #880: a resubmission reads what changed since the previous generation,
     # not the whole branch again. Every reason the delta cannot be trusted
     # falls back to the full diff and says so.
@@ -3843,7 +3843,11 @@ async def prepare_review_order(
         )
     rules_block, rules_note = await collect_review_rules(db, task_id, diff)
     prior, deferred = await previous_findings(db, task_id, generation)
-    plan_diff, plan_branch = await _subject_diff(db, task, branch, diff, inline_diff)
+    plan_diff, plan_branch = (
+        (diff, pinned_review.sha)
+        if pinned_review
+        else await _subject_diff(db, task, branch, diff, inline_diff)
+    )
     snapshot = await _order_snapshot(task, ctx, branch) if inline_diff else None
     # #1933: тесты AC задачи — ревьюеру о них говорится раньше диффа.
     ac_refs = task_ac_test_refs(
@@ -4713,10 +4717,12 @@ def _note_unknown_reviewer(task_id: int, expected_principal: int | None) -> None
 
 async def _automation_not_applicable_to_review(db, task):
     from hub.services.epic_plan_cursor import uses_subscription_route
+    from hub.services.epic_plan_project_review_reservation import owns_slot
     from hub.services.network_receipt import dedicated_worker_required
 
     return (
         automation_not_applicable(task)
+        or await owns_slot(db, task)
         or (db.in_transaction and await uses_subscription_route(db, task["id"]))
         or await dedicated_worker_required(db, task["id"])
     )
@@ -4744,6 +4750,7 @@ async def _review_before_cloud(
         force_profile=force_profile,
         force_model=force_model,
         replaces_dispatch_id=replaces_dispatch_id,
+        cloud_after_local=cloud_after_local,
     )
     if included is not None:
         return included
@@ -5527,6 +5534,8 @@ async def dispatch_local_review(
         return False
     from hub.services.epic_plan_gates import managed
 
+    if await single_review.protected(db, task_id):
+        return False
     if await managed(db, task_id):
         if local_first:
             raise _LocalFirstDeclined(
@@ -5620,6 +5629,7 @@ async def _insert_local_dispatch(
     second_door: bool,
     *,
     subscription_reservation: Any = None,
+    project_reservation: bool = False,
 ) -> tuple[int | None, str]:
     """Строка локального заказа, лента и событие — одна транзакция (#1653).
 
@@ -5632,6 +5642,9 @@ async def _insert_local_dispatch(
 
     Подписочный Cursor коммитит заказ вместе с допуском и одноразовым кодом.
     """
+    location = single_review.dispatch_note(
+        db, subscription_reservation, why, project_reservation, second_door
+    )
     task_id = int(task["id"])
     try:
         if second_door:
@@ -5667,9 +5680,7 @@ async def _insert_local_dispatch(
             task_id,
             "hub",
             "status",
-            f"Машинное ревью запущено ЛОКАЛЬНО: {why}, "
-            f"прогон идёт на хосте хаба под песочницей (#1180). "
-            f"Профиль {order.profile}{_named_local_model(order.model)}, "
+            location + f"Профиль {order.profile}{_named_local_model(order.model)}, "
             f"прогон {run_id}. Правила репозитория: "
             f"{order.rules_note} (#873). Предмет ревью: {order.diff_note} (#874). "
             f"{snapshot_note(order.snapshot)}"
@@ -5692,12 +5703,8 @@ async def _insert_local_dispatch(
             },
         )
         if subscription_reservation is not None:
-            from hub.services import epic_plan_gates
-
-            await epic_plan_gates.attach_dispatch(
-                db, subscription_reservation, dispatch_id
-            )
-        else:
+            await single_review.attach(db, subscription_reservation, dispatch_id)
+        elif not project_reservation:
             await db.commit()
         return dispatch_id, run_id
     except BaseException:
@@ -6107,7 +6114,7 @@ async def _close_cancelled_run(handle: _LocalRunHandle) -> None:
         rows = await fetchall(
             conn, "SELECT * FROM review_dispatches WHERE id = ?", (handle.dispatch_id,)
         )
-        if not rows:
+        if not rows or await single_review.settle(conn, dict(rows[0])):
             return
         # Строку читаем целиком, а не подставляем один id: сопоставление
         # отчёта с прогоном идёт по принципалу ревьюера (#1025), и заглушка
@@ -6298,7 +6305,9 @@ async def _supervise_local_run(
                 "local review #%s finished with nowhere to record it", dispatch_id
             )
             return
-        await _settle_local_run(target, dispatch_id, task_id, generation, run)
+        await _settle_local_run(
+            target, dispatch_id, task_id, generation, run, subscription_run is not None
+        )
     except Exception:  # noqa: BLE001 - фон не имеет права уронить хаб
         log.exception("could not settle the local review of task #%s", task_id)
     finally:
@@ -6312,6 +6321,7 @@ async def _settle_local_run(
     task_id: int,
     generation: int,
     run: local_reviewer.LocalRun | None,
+    subscription: bool = False,
 ) -> None:
     """Закрыть локальный прогон: отчёт по контракту, текстом или причина.
 
@@ -6329,6 +6339,8 @@ async def _settle_local_run(
     if review is not None:
         await repo.set_review_dispatch_status(db, dispatch_id, "done")
         await db.commit()
+        return
+    if await single_review.settle(db, dispatch, subscription=subscription):
         return
     from hub.services.machine_review_intake import ORIGIN_LOCAL_TEXT
 
@@ -6531,9 +6543,9 @@ async def _dispatch_report(
     author's numbers to the usage cross-check (#1011).
     """
     if dispatch is not None and dispatch.get("channel") == LOCAL_CHANNEL:
-        from hub.services.epic_plan_gates import subscription_dispatch_report
+        from hub.services.task_subscription_intake import dispatch_report
 
-        subscribed, report = await subscription_dispatch_report(db, dispatch["id"])
+        subscribed, report = await dispatch_report(db, dispatch["id"])
         if subscribed:
             return report
     expected = _expected_principal(dispatch)
@@ -6936,7 +6948,7 @@ async def _sweep_orphan_local(
         "AND created_at <= datetime('now', ?)",
         (dispatch_id, f"-{minutes} minutes"),
     )
-    if not grace:
+    if not grace or await single_review.settle(db, dispatch):
         return
     await repo.add_task_update(
         db,

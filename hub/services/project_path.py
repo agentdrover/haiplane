@@ -127,7 +127,14 @@ _resolver = oq.project_resolver
 
 
 async def _load_graph(db: aiosqlite.Connection, project: Any) -> Graph:
+    from hub.services import parent_preserving_merge as gate
+
     tasks = {int(r["id"]): dict(r) for r in await fetchall(db, _TASKS_SQL)}
+    # Keep a single grouped scan for the entire graph. Only the protected
+    # return needs a separate live journal and approval check.
+    target = tasks.get(gate.TARGET)
+    if target and target["merges"] and await gate.unproved(db, gate.TARGET):
+        target["merges"] = 0
     deps: dict[int, list[int]] = {}
     for row in await fetchall(
         db,
@@ -658,14 +665,18 @@ def _queue_groups(
 async def _delivered_count(
     db: aiosqlite.Connection, graph: Graph, days: int
 ) -> dict[str, Any]:
+    from hub.services import parent_preserving_merge as gate
+
     rows = await fetchall(
         db,
         "SELECT DISTINCT task_id FROM pipeline_merges "
         "WHERE task_id IS NOT NULL AND merged_at >= datetime('now', ?)",
         (f"-{int(days)} days",),
     )
-    count = sum(1 for r in rows if int(r["task_id"]) in graph.own)
-    return {"days": int(days), "count": count}
+    delivered = graph.own.intersection(int(r["task_id"]) for r in rows)
+    if gate.TARGET in delivered and await gate.unproved(db, gate.TARGET):
+        delivered.remove(gate.TARGET)
+    return {"days": int(days), "count": len(delivered)}
 
 
 def _summary_line(groups: list[dict[str, Any]], nxt: dict[str, Any]) -> str:

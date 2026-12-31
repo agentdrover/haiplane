@@ -209,7 +209,10 @@ def _same_submission(a: ReviewOnlySnapshot, b: ReviewOnlySnapshot) -> bool:
 
 
 async def _closed_successor(
-    db: aiosqlite.Connection, submission: ReviewOnlySnapshot
+    db: aiosqlite.Connection,
+    submission: ReviewOnlySnapshot,
+    *,
+    historical_authority_source: str | None = None,
 ) -> bool:
     """Prove the exact revoked #1612, including its original closed ancestor."""
     row = await source.one(
@@ -258,9 +261,14 @@ async def _closed_successor(
     ):
         return False
     permit = grant(previous)
+    authority_source = (
+        spend.source_for(permit)
+        if historical_authority_source is None
+        else historical_authority_source
+    )
     return bool(
         row["authority_ref"] == permit.reference
-        and row["authority_source"] == spend.source_for(permit)
+        and row["authority_source"] == authority_source
         and await closed_predecessor(db, previous) is not None
     )
 
@@ -513,7 +521,12 @@ async def _insert_dispatch(db, signed, context, order):
         )
     except ValueError:
         raise epic_plan.PlanRefusal("review_only_previous_code_live") from None
-    bound = review_only._pin_report(cursor.bind_order_access(order, permit), submission)
+    bound = review_only.pin_report(
+        cursor.bind_order_access(order, permit),
+        generation=submission.generation,
+        sha=submission.sha,
+        model=submission.model,
+    )
     dispatch_id, _ = await review_dispatch._insert_local_dispatch(
         db,
         context.task,
@@ -735,6 +748,25 @@ async def begin_send(
     return True
 
 
+async def publishing_work(db, work_id, dispatch_id, binding):
+    work = await _linked_work(db, work_id, dispatch_id)
+    if (
+        work is None
+        or not work["signed_started"]
+        or work["signed_started"] != work["review_send_started_at"]
+    ):
+        return None
+    permit = await _checked_grant(db, work, dispatch_id, binding)
+    if (
+        work["authority_ref"] != permit.reference
+        or work["authority_source"] != spend.source_for(permit)
+        or permit.binding
+        != spend.binding_of(work, binding_type=ReviewOnlySuccessorBinding)
+    ):
+        return None
+    return work
+
+
 async def confirm_published(
     db: aiosqlite.Connection,
     work_id: int,
@@ -746,20 +778,8 @@ async def confirm_published(
         return False
     try:
         async with write_transaction(db):
-            work = await _linked_work(db, work_id, dispatch_id)
-            if (
-                work is None
-                or not work["signed_started"]
-                or work["signed_started"] != work["review_send_started_at"]
-            ):
-                return False
-            permit = await _checked_grant(db, work, dispatch_id, binding)
-            if (
-                work["authority_ref"] != permit.reference
-                or work["authority_source"] != spend.source_for(permit)
-                or permit.binding
-                != spend.binding_of(work, binding_type=ReviewOnlySuccessorBinding)
-            ):
+            work = await publishing_work(db, work_id, dispatch_id, binding)
+            if work is None:
                 return False
             marked = await db.execute(
                 _predecessor(work["signed_predecessor_id"]).writes.publish,

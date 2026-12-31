@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Подписочное ревью #{{ proof.task_id }}{% endblock %}
+{% block content %}
+<header class="page-header">
+    <a href="/tasks/{{ proof.task_id }}">К задаче #{{ proof.task_id }}</a>
+    <h1>Ревью через Cursor CLI на K8</h1>
+    <p>Один запуск в рамках подписки. Без доплаты, расхода кредитов, автопополнения и перехода в Cursor Cloud.</p>
+</header>
+<dl>
+    <dt>Задача и сдача</dt><dd>{{ proof.project }} #{{ proof.task_id }} · редакция {{ proof.statement }} · поколение {{ proof.generation }}</dd>
+    <dt>Проверяемый PR</dt><dd>{{ proof.repo }} #{{ proof.pr }} · {{ proof.branch }} → {{ proof.base }}</dd>
+    <dt>Коммит</dt><dd><code>{{ proof.sha }}</code></dd>
+    <dt>База</dt><dd><code>{{ proof.base_sha }}</code></dd>
+    <dt>CI</dt><dd>{{ proof.ci_run }} · попытка {{ proof.ci_attempt }}</dd>
+    <dt>Владелец / автор / ревьюер</dt><dd>{{ proof.owner_id }} / {{ proof.author_id }} / {{ proof.reviewer_id }}</dd>
+    <dt>Модель</dt><dd>{{ proof.model }}</dd>
+    <dt>Отпечатки аккаунта и условий</dt><dd><code>{{ proof.account }}</code><br><code>{{ proof.terms }}</code></dd>
+    <dt>Зафиксированный остаток</dt><dd>{{ proof.remaining }} на {{ proof.checked_at }}</dd>
+    <dt>Наблюдение действительно до</dt><dd>{{ proof.expires_at }}</dd>
+    <dt>Версия</dt><dd><code>{{ proof.version }}</code></dd>
+    {% if decision %}
+    <dt>Подтверждение владельца</dt><dd>{{ decision.approved_at }} UTC</dd>
+    <dt>Владелец разрешил старт до</dt><dd>{{ decision.approved_until }}</dd>
+    <dt>Заказ</dt><dd>{{ decision.dispatch_id or "Нет записи" }}</dd>
+    <dt>Разрешение старта</dt><dd>{{ decision.started_at or "Не подтверждено" }}</dd>
+    <dt>Публикация разрешения</dt><dd>{{ decision.published_at or "Не подтверждена" }}</dd>
+    {% if decision.revoked_at %}<dt>Отозвано</dt><dd>{{ decision.revoked_at }} UTC</dd>{% endif %}
+    {% endif %}
+</dl>
+{% if not decision or not decision.revoked_at %}
+<form method="post">
+    {{ csrf_field() }}
+    <input type="hidden" name="version" value="{{ proof.version }}">
+    {% if decision %}
+    <p>Отзыв не отменяет уже разрешённый запуск. Сверьте его по номеру заказа. Повторная отправка закрыта.</p>
+    <button type="submit" name="action" value="revoke">Отозвать допуск</button>
+    {% else %}
+    <label>Разрешить старт до указанного времени UTC
+        <input name="until" required value="{{ observed_until }}" aria-describedby="deadline-help">
+    </label>
+    <p id="deadline-help">Срок можно сократить в формате ISO 8601 с зоной +00:00. После истечения понадобится сверка.</p>
+    <p>Подтверждение закрепляет маршрут этой задачи. Заказ возможен только после сдачи. Возврат к обычной очереди автоматически не выполняется.</p>
+    <button type="submit" name="action" value="approve">Разрешить одно ревью</button>
+    {% endif %}
+</form>
+{% endif %}
+{% endblock %}

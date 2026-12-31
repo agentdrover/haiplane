@@ -1,4 +1,4 @@
-"""Автоповтор доставки принятой (completed) задачи после base_updated (#1999).
+"""Автоповтор после base_updated (#1999) и ожидания защищённого возврата (#3664).
 
 Прод 22.10 (#1989): ``deliver_on_disposition`` (decide accept/deliver, доставка
 из реестра) получил ``base_updated`` - гейт влил базу в ветку PR, мерж "следующим
@@ -9,7 +9,7 @@
 
 1. ``note_refusal`` (из ``deliver_on_disposition``, единой точки трёх входов:
    decide accept, force-complete, доставка из реестра) вооружает задачу строкой
-   ``accepted_delivery_retries``, когда отказ - ``base_updated``.
+   ``accepted_delivery_retries``, при ``base_updated`` или временном ожидании защищённого возврата.
 2. ``sweep`` (из ``scan_completed_deliveries``, раз в ``DELIVERY_SCAN_MINUTES``)
    по каждой вооружённой строке: стоп (поколение, PR, одобрение, лимиты) ->
    проба CI головы PR (идёт - ждём без расхода) -> бронь попытки одним UPDATE и
@@ -35,6 +35,7 @@ from hub import repository as repo
 from hub import repository_accepted_delivery_retry as journal
 from hub import repository_delivery_rerun as rerun_journal
 from hub.db import write_transaction
+from hub.services import parent_return_wait as waits
 from hub.integrations.protocols import CIProbeOutcome
 
 log = logging.getLogger("hub")
@@ -72,7 +73,10 @@ async def note_refusal(
     """
     from hub.services.orchestration import BASE_UPDATED_PREFIX
 
-    if via == RETRY_VIA or not (reason or "").startswith(BASE_UPDATED_PREFIX):
+    is_return = waits.temporary(reason or "")
+    if via == RETRY_VIA or not (
+        is_return or (reason or "").startswith(BASE_UPDATED_PREFIX)
+    ):
         return
     project = await repo.resolve_project_for_task(db, int(task["id"]))
     created = await journal.arm(
@@ -90,7 +94,9 @@ async def note_refusal(
             int(task["id"]),
             "hub",
             "status",
-            _armed_text(int(task.get("pr_number") or 0)),
+            f"Гейт повторит проверки возврата. Лимит — {_LIMITS}."
+            if is_return
+            else _armed_text(int(task.get("pr_number") or 0)),
         )
 
 
@@ -108,6 +114,13 @@ def refusal_line(via: str, reason: str) -> tuple[str, str]:
         TRANSIENT_GATE_PREFIXES,
     )
 
+    if waits.temporary(reason or ""):
+        return (
+            "status",
+            f"Доставка отложена ({reason}). {waits.wait_hint(reason)}".rstrip(),
+        )
+    if (reason or "").startswith("merge_gate_error: parent_return_"):
+        return "alert", f"Возврат не подтверждён ({reason}). Требуется сверка с форжем."
     if via == RETRY_VIA and (reason or "").startswith(TRANSIENT_GATE_PREFIXES):
         unverified = (
             MERGE_UNCONFIRMED,
@@ -130,10 +143,12 @@ def refusal_line(via: str, reason: str) -> tuple[str, str]:
 async def _armed_row(
     db: aiosqlite.Connection, task_id: int, reason: str
 ) -> dict[str, Any] | None:
-    """Строка автоповтора для ручного отказа ``base_updated``; иначе None."""
+    """Строка автоповтора для поддерживаемого временного отказа; иначе None."""
     from hub.services.orchestration import BASE_UPDATED_PREFIX
 
-    if not (reason or "").startswith(BASE_UPDATED_PREFIX):
+    if not (
+        waits.temporary(reason or "") or (reason or "").startswith(BASE_UPDATED_PREFIX)
+    ):
         return None
     return await journal.latest(db, task_id)
 
@@ -141,16 +156,20 @@ async def _armed_row(
 async def refusal_hint(db: aiosqlite.Connection, task_id: int, reason: str) -> str:
     """``actor_hint`` ручного отказа: "none", пока автоповтор вооружён, иначе "human"."""
     row = await _armed_row(db, task_id, reason)
+    if waits.needs_operator(reason or ""):
+        return "human"
     return "none" if row and row["state"] != journal.CLOSED else "human"
 
 
 async def refusal_note(db: aiosqlite.Connection, task_id: int, reason: str) -> str:
-    """Фраза к ручному отказу ``base_updated``: что хаб повторит сам и когда встанет."""
+    """Фраза к ручному отказу: что хаб повторит сам и когда встанет."""
     row = await _armed_row(db, task_id, reason)
     if row is None:
         return ""
     if row["state"] == journal.CLOSED:
         return f" Автоповтор остановлен ({row['outcome']}): дальше решает человек."
+    if waits.temporary(reason):
+        return f" Гейт повторит проверки возврата. Лимит — {_LIMITS}. {waits.wait_hint(reason)}".rstrip()
     left = max(MAX_ATTEMPTS - int(row["attempts"]), 0)
     return (
         " Автоповтор вооружён: хаб сам повторит доставку, когда CI новой головы "
@@ -206,6 +225,8 @@ def _stop_reason(
 
 
 async def _step(db: aiosqlite.Connection, row: dict[str, Any]) -> None:
+    from hub.services import parent_preserving_merge as gate
+
     async with write_transaction(db):
         await journal.touch(db, int(row["id"]))
     await db.commit()
@@ -215,8 +236,15 @@ async def _step(db: aiosqlite.Connection, row: dict[str, Any]) -> None:
     if task is None or stop is not None:
         await _stop(db, row, *(stop or ("task_missing", "задачи больше нет")))
         return
-    if await repo.pipeline_merge_recorded(db, task["id"], int(row["pr_number"])):
+    if await repo.pipeline_merge_recorded(
+        db, task["id"], int(row["pr_number"])
+    ) and not await gate.unproved(db, task["id"]):
         await _delivered(db, row, "доставлено другим путём гейта")
+        return
+    # The protected return enforces exact CI before dispatch. An aggregate
+    # probe of a now-closed PR must not prevent read-only reconciliation.
+    if await gate.reserved(db, task):
+        await _attempt(db, row, task)
         return
     go = await _ci_allows_attempt(db, task)
     if go == "stop":

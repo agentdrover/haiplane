@@ -595,6 +595,10 @@ async def merged_into_base_detail(
     заново: потребителей два, вопрос один, и разъехавшиеся формулировки — уже
     случившийся дефект, а не гипотеза (см. константы выше).
     """
+    from hub.services import parent_preserving_merge
+
+    if await parent_preserving_merge.unproved(db, task_row.get("id", 0)):
+        return None, parent_preserving_merge.UNPROVED
     sha = (task_row.get("submission_sha") or "").strip()
     if not sha:
         return (None, "")
@@ -763,6 +767,15 @@ async def blocker_delivery(db: Any, blocker: dict[str, Any]) -> dict[str, Any]:
     (#534) has its own opinion about them. Hiding that would trade one silent
     wrong answer for another.
     """
+    from hub.services import parent_preserving_merge
+
+    if await parent_preserving_merge.unproved(db, blocker["task_id"]):
+        return {
+            **blocker,
+            "delivered": False,
+            "delivery_path": "unknown",
+            "reason": parent_preserving_merge.UNPROVED,
+        }
     pending = await registered_intake_pending(db, blocker["task_id"])
     if pending is not None:
         return {
@@ -900,6 +913,15 @@ async def task_delivery(db: Any, task: dict[str, Any]) -> dict[str, Any]:
     pr_raw = task.get("pr_number")
     pr_number = int(pr_raw) if pr_raw is not None else None
 
+    from hub.services import parent_preserving_merge
+
+    if await parent_preserving_merge.unproved(db, task_id):
+        return _task_answer(
+            UNKNOWN,
+            parent_preserving_merge.UNPROVED,
+            pr_number=pr_number,
+            delivery_path="unknown",
+        )
     if await registered_intake_pending(db, task_id, task):
         return _task_answer(
             UNKNOWN,

@@ -160,7 +160,19 @@ async def _route_pending_report(
     still_open_note = await lc.unanswered_findings_note(db, task)
     if still_open_note:
         await repo.add_task_update(db, task_id, "hub", "alert", still_open_note)
-    if lc.completion_requires_review(task):
+    from hub.services import parent_preserving_merge as gate
+    from hub.services.orchestration import review_approved_for_current_submission
+
+    protected = await gate.reserved(db, task)
+    if protected and review_approved_for_current_submission(task):
+        # Resume delivery after the done savepoint, like an approved pair.
+        # The deferred runner rechecks generation and approval before dispatch.
+        await repo.update_task(db, task_id, status="running")
+        await lc.transition_after_agent_done(
+            db, {**task, "status": "running"}, has_done=True
+        )
+        return
+    if protected or lc.completion_requires_review(task):
         # Universal Review Gate (#306): even the pending_report path may not
         # complete unreviewed work — the done report becomes a submission.
         # #1953: приём облачной сдачи - до bump, в этой же транзакции (422 откатит).

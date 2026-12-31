@@ -126,13 +126,15 @@ async def _has_conflicting_review(
     replacement_dispatch_id: int | None,
     successor_dispatch_id: int | None,
     recovery_predecessor_id: int | None = None,
+    *,
+    prior_failed_dispatch_id: int | None = None,
 ) -> bool:
     target = TARGET
     return bool(
         await one(
             db,
             """SELECT 1 FROM review_dispatches r
-            WHERE r.task_id=? AND r.submission_generation=? AND r.id NOT IN (?, ?, ?, ?)
+            WHERE r.task_id=? AND r.submission_generation=? AND r.id NOT IN (?, ?, ?, ?, ?)
             UNION ALL
            SELECT 1 FROM machine_reviews m
             WHERE m.task_id=? AND m.submission_generation=? LIMIT 1""",
@@ -143,6 +145,7 @@ async def _has_conflicting_review(
                 replacement_dispatch_id or 0,
                 successor_dispatch_id or 0,
                 recovery_predecessor_id or 0,
+                prior_failed_dispatch_id or 0,
                 target.task_id,
                 target.generation,
             ),

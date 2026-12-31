@@ -11,6 +11,10 @@ def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
         match args.action:
             case "show":
                 data = api("GET", path)
+            case "project-review-evidence":
+                data = api("GET", path + "/project-review-evidence")
+            case "project-review-dispatch":
+                data = api("POST", path + "/project-review-dispatch", {})
             case "approve":
                 data = api("POST", path + "/approve", {"version": args.version})
             case state:
@@ -28,7 +32,14 @@ def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
         description=description,
     )
     actions = plan.add_subparsers(dest="action", required=True)
-    for name in ("show", "approve", "stopped", "revoked"):
+    for name in (
+        "show",
+        "approve",
+        "stopped",
+        "revoked",
+        "project-review-evidence",
+        "project-review-dispatch",
+    ):
         action = actions.add_parser(
             name,
             help="Show signed terms, k8 runtime pins and any predecessor evidence"
@@ -36,12 +47,40 @@ def add_parser(sub: Any, api: Any, *, description: str | None = None) -> None:
             else None,
         )
         action.add_argument("epic_id", type=int)
-        if name != "show":
+        if name in {"approve", "stopped", "revoked"}:
             action.add_argument("--version", required=True)
         if name in {"stopped", "revoked"}:
             action.add_argument("--reason", required=True)
         action.set_defaults(func=run)
     _add_review_only_actions(actions, api)
+    _add_project_review_policy_action(actions, api)
+
+
+def _add_project_review_policy_action(actions: Any, api: Any) -> None:
+    action = actions.add_parser(
+        "project-review-policy", help="Show or decide the standing Cursor review policy"
+    )
+    direction = action.add_mutually_exclusive_group()
+    direction.add_argument("--enable", dest="enabled", action="store_const", const=True)
+    direction.add_argument(
+        "--disable", dest="enabled", action="store_const", const=False
+    )
+    action.add_argument("--version")
+
+    def run(args: Any) -> int:
+        path = "/api/projects/receipt-split-calculator/epic-plan/review-policy"
+        if args.version:
+            if args.enabled is None:
+                action.error("--version requires --enable or --disable")
+            data = api("POST", path, {"enabled": args.enabled, "version": args.version})
+        else:
+            if args.enabled is not None:
+                path += "?" + urlencode({"enabled": str(args.enabled).lower()})
+            data = api("GET", path)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    action.set_defaults(func=run)
 
 
 def _add_review_only_actions(actions: Any, api: Any) -> None:

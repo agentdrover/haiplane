@@ -3,7 +3,6 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
@@ -14,7 +13,9 @@ from hub.epic_plan_view import ReviewOnlyPreSendEvidence
 from hub.services import epic_plan_canary as canary
 from hub.services import epic_plan_cursor as cursor
 from hub.services import epic_plan_review_only_successor as recovery
-from hub.services import review_dispatch
+from tests.epic_plan_review_successor_wire_support import (
+    assert_worker_publishes_reserved_code,
+)
 from tests.test_auto_verdict import _CLEAN_REVIEW
 from tests.test_epic_plan_review_only import (
     _action,
@@ -222,47 +223,6 @@ async def exercise_second_successor(client, db, case, monkeypatch):
     case.flow.grok.assert_not_called()
 
 
-async def assert_worker_publishes_reserved_code(db, case, monkeypatch):
-    args = case.worker.await_args
-    _, dispatch_id, task_id, generation, prompt, code, principal_id, snapshot = (
-        args.args
-    )
-    run = args.kwargs["subscription_run"]
-    runner = AsyncMock(return_value=None)
-    monkeypatch.setattr(cursor.local_reviewer, "_run_via_runner", runner)
-
-    async def prompt_at_slot(ready):
-        return await review_dispatch._prompt_at_slot(
-            "",
-            db,
-            prompt=ready,
-            code=code,
-            task_id=task_id,
-            generation=generation,
-            principal_id=principal_id,
-            dispatch_id=dispatch_id,
-        )
-
-    await cursor.run_review(
-        run,
-        prompt,
-        snapshot=snapshot,
-        prompt_at_slot=prompt_at_slot,
-        db_path="",
-        live_db=db,
-        dispatch_id=dispatch_id,
-    )
-    runner.assert_awaited_once()
-    kept_reserved_code = code in runner.await_args.args[0]
-    assert kept_reserved_code, "worker replaced the reserved report code"
-    [stored] = await fetchall(
-        db,
-        "SELECT id,dispatch_id FROM chat_pair_codes WHERE id=?",
-        (run.permit.code_id,),
-    )
-    assert tuple(stored) == (run.permit.code_id, dispatch_id)
-
-
 async def test_second_successor_keeps_signature_usable_when_dispatch_repository_changes(
     client, db, successor_case, monkeypatch
 ):
@@ -323,7 +283,8 @@ async def test_second_successor_retries_only_snapshot_input_for_the_existing_dis
             )
         await db.commit()
 
-    await set_drift(True)
+    async def suspend_route():
+        await set_drift(True)
 
     async def restore_snapshot_route():
         [still_waiting] = await fetchall(
@@ -342,6 +303,7 @@ async def test_second_successor_retries_only_snapshot_input_for_the_existing_dis
         1613,
         public_commit=case.flow.tip,
         snapshot_status=503,
+        before_snapshot=suspend_route,
         restore_snapshot_route=restore_snapshot_route,
     )
     assert (await start()).status_code == 200
@@ -436,13 +398,17 @@ async def test_second_successor_rechecks_at_start(
             return permit
 
         with monkeypatch.context() as patch:
-            patch.setattr(recovery, "_checked_grant", change_after_grant)
+
+            async def drift_on_read():
+                patch.setattr(recovery, "_checked_grant", change_after_grant)
+
             start, _ = await _worker_job(
                 client,
                 case,
                 dispatch_id,
                 public_commit=case.flow.tip,
                 snapshot_status=503,
+                before_snapshot=drift_on_read,
             )
         assert (await start()).status_code == 409
         return

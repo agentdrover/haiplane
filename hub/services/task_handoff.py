@@ -189,19 +189,53 @@ async def exchange(
             raise HandoffError(
                 409, "handoff_target_changed", "проект или держатель изменился"
             )
-        # A repeated idempotency key can return another writer's newer page.
-        if note.author == identity.username:
+        # A replay can return a newer page by the same author, even one from
+        # a former project. Only attest the fields this holder actually sent.
+        if (
+            note.author == identity.username
+            and note.current_state == body.current_state
+            and note.first_next_step == body.first_next_step
+        ):
             await _record_page(db, task_id, target, identity.username, note.page_id)
     return note
+
+
+def _page_payload(task_id: int, page_id: str) -> dict[str, str]:
+    # v2 receipts attest both fields against POST. Legacy receipts checked
+    # only the author and cannot authorize forwarding after a project move.
+    revision = hashlib.sha256(page_id.encode()).hexdigest()
+    return {"link": f"/api/tasks/{task_id}/handoff#v2-{revision}"}
+
+
+async def recorded_for_project(
+    db: aiosqlite.Connection, task_id: int, target: Target, note: Handoff
+) -> bool:
+    """An outbound transfer needs a receipt for this exact page and project.
+
+    A space may have changed owners. A missing or expired receipt is not
+    evidence of ownership. It does not affect direct authenticated reads.
+    """
+    rows = await fetchall(
+        db,
+        "SELECT project_id, actor FROM events "
+        "WHERE task_id=? AND kind='handoff_written' AND payload=? "
+        "AND created_at >= datetime('now', ?)",
+        (
+            task_id,
+            json.dumps(_page_payload(task_id, note.page_id)),
+            f"-{repo.EVENTS_RETENTION_DAYS} days",
+        ),
+    )
+    return bool(rows) and all(
+        row["project_id"] == target.project_id and row["actor"] == note.author
+        for row in rows
+    )
 
 
 async def _record_page(
     db: aiosqlite.Connection, task_id: int, target: Target, actor: str, page_id: str
 ) -> None:
-    # On a repeated key the service returns the current page. The fragment
-    # identifies that revision without copying untrusted page data into events.
-    revision = hashlib.sha256(page_id.encode()).hexdigest()
-    payload = {"link": f"/api/tasks/{task_id}/handoff#{revision}"}
+    payload = _page_payload(task_id, page_id)
     seen = await fetchall(
         db,
         "SELECT 1 FROM events WHERE task_id=? AND project_id=? AND kind='handoff_written' AND payload=? LIMIT 1",

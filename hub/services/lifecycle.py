@@ -93,6 +93,7 @@ from hub.models import (
     TaskView,
 )
 from hub.services import (
+    parent_preserving_merge as return_gate,
     accepted_delivery_retry,
     archive_guard,
     behavior_snapshot,
@@ -102,6 +103,7 @@ from hub.services import (
     ci_trust,
     critic_orders,
     epic_plan_submission,
+    task_subscription_review,
     epic_plan_submission_receipt,
     expected_sha_gate,
     expected_state,
@@ -3247,15 +3249,11 @@ async def _step_ci_before_submit(state: SubmitContext) -> None:
     перехода: отказ при require не создаёт поколения, записи и заказа ревью.
     Только pair-путь: на headless отказ запрещён решением #1122.
     """
-    from hub.services.project_policy import (
-        RED_TEST_OFF,
-        RED_TEST_REQUIRE,
-        ci_before_submit_of,
-        gate_policy_for_task,
+    await task_subscription_review.preflight(state)
+    mode = project_policy.ci_before_submit_of(
+        await project_policy.gate_policy_for_task(state.db, state.task_id)
     )
-
-    mode = ci_before_submit_of(await gate_policy_for_task(state.db, state.task_id))
-    if mode == RED_TEST_OFF:
+    if mode == project_policy.RED_TEST_OFF:
         return
     sha = state.submission_sha
     report = (
@@ -3272,7 +3270,7 @@ async def _step_ci_before_submit(state: SubmitContext) -> None:
     )
     if gap is None:
         return
-    if mode == RED_TEST_REQUIRE:
+    if mode == project_policy.RED_TEST_REQUIRE:
         raise HTTPException(
             422,
             detail=ci_before_submit_unproven_detail(
@@ -4067,6 +4065,7 @@ async def _guard_submission_transition(state: SubmitContext) -> dict[str, Any]:
     ):
         raise _SameShaRaced(live)  # #2057: тот же sha уже сдан под локом
     await state.guard_transition(live)
+    await task_subscription_review.guard_transition(state, live)
     return live
 
 
@@ -6598,7 +6597,7 @@ async def refresh_task(
         raise HTTPException(404, "task not found")
     task = dict(row)
     job_id = task.get("job_id")
-    if not job_id:
+    if not job_id or await return_gate.preserve_completion(db, task):
         return row_to_task(row)
 
     job = plugins.dispatch.get_job(job_id)
@@ -6965,7 +6964,10 @@ async def deliver_on_disposition(
         # to refuse anything (AC-3); the true cause is named instead.
         ok, reason = False, delivery_pr.reason
     else:
-        ok, reason = await merge_before_completion(db, task)
+        if await return_gate.reserved(db, task):
+            ok, reason = await merge_before_completion(db, task, explicit=True)
+        else:
+            ok, reason = await merge_before_completion(db, task)
         await accepted_delivery_retry.note_refusal(db, task, reason, via)  # #1999
         # #1428: PR влит, не легла только строка реестра — это доставка, а не
         # «PR остался открытым». Задача уже завершена, свип её не вернёт.

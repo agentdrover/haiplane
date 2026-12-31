@@ -6,7 +6,8 @@ import json
 import os
 import time
 from dataclasses import dataclass, replace
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
 
 import aiosqlite
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -15,11 +16,16 @@ from hub import config, db as hub_db
 from hub import repository as repo
 from hub.integrations import git_ops, local_reviewer, review_snapshot
 from hub.services import (
+    cursor_spool_binding as queue,
     epic_plan_cursor_remote as remote,
     epic_plan_gates as gates,
     epic_plan_subscription as subscription,
 )
 from hub.services.epic_plan_authority import ReviewOnlySuccessorBinding, WorkBinding
+from hub.services import task_subscription_dispatch as ordinary
+
+if TYPE_CHECKING:
+    from hub.services.epic_plan_project_review_transport import ProjectRun
 
 
 class RemoteAuthority(BaseModel):
@@ -27,10 +33,10 @@ class RemoteAuthority(BaseModel):
 
     work_id: int = Field(gt=0)
     dispatch_id: int = Field(gt=0)
-    binding: WorkBinding | ReviewOnlySuccessorBinding
+    binding: WorkBinding | ReviewOnlySuccessorBinding | ordinary.TaskBinding
 
 
-PUBLIC_SNAPSHOT_REPOSITORY = "agentdrover/receipt-split-calculator"
+PUBLIC_SNAPSHOT_REPOSITORY: Final = "agentdrover/receipt-split-calculator"
 PUBLIC_SNAPSHOT_MEDIA_TYPE = "application/vnd.haiplane.public-review-snapshot.v1+json"
 _PUBLIC_SNAPSHOT_TASKS = {2377, 2378, 2379, 2380, 2518}
 
@@ -90,6 +96,10 @@ async def public_snapshot_commit(
     except ValidationError:
         raise PublicSnapshotRefused from None
     binding = request.binding
+    if isinstance(binding, ordinary.TaskBinding):
+        if not await ordinary.allow_snapshot(db, request):
+            raise PublicSnapshotRefused
+        return None
     recovery = isinstance(binding, ReviewOnlySuccessorBinding) and binding.attempt == 4
     if binding.task_id not in _PUBLIC_SNAPSHOT_TASKS:
         return None
@@ -166,6 +176,8 @@ async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> b
     try:
         request = RemoteAuthority.model_validate_json(authority)
         binding = request.binding
+        if isinstance(binding, ordinary.TaskBinding):
+            return await ordinary.mark(db, request, published=False)
         if isinstance(binding, ReviewOnlySuccessorBinding):
             return await epic_plan_review_only_successor.begin_send(
                 db, request.work_id, request.dispatch_id, binding
@@ -191,6 +203,94 @@ async def authorize_remote_send(db: aiosqlite.Connection, authority: bytes) -> b
     )
 
 
+async def _pilot_current(db, request, *, started=True):
+    from hub.services import epic_plan
+
+    binding = request.binding
+    task = await repo.get_task(db, binding.task_id)
+    if (
+        not task
+        or task["status"] != "review"
+        or task["risk_class"] not in {"R0", "R1", "R2"}
+    ):
+        return False
+    decision, work, reason = await gates._scope(db, task)
+    if not decision or reason:
+        return False
+    grant = subscription.grant(decision, binding)
+    row = await gates._one(
+        db,
+        """SELECT w.* FROM epic_plan_work w
+        JOIN review_dispatches r ON r.id=w.review_dispatch_id
+        WHERE w.id=? AND r.id=? AND r.status='active' AND r.channel='local'
+        AND r.task_id=w.task_id AND r.submission_generation=w.generation
+        AND r.reviewer_principal_id=w.principal_id AND r.model=w.model""",
+        (request.work_id, request.dispatch_id),
+    )
+    if not row or not grant or bool(row["review_send_started_at"]) != started:
+        return False
+    if not started and not gates._matches_unsent_review(
+        row, grant, request.dispatch_id
+    ):
+        return False
+    from hub.services import epic_plan_review_only
+
+    if await epic_plan_review_only.owns_slot(
+        db, row["task_id"], row["generation"], row["sha"]
+    ):
+        return False
+    return bool(
+        decision.version == row["plan_version"]
+        and task["submission_generation"] == row["generation"]
+        and task["submission_sha"] == row["sha"]
+        and row["authority_ref"] == grant.reference
+        and row["authority_source"] == gates.spend.source_for(grant)
+        and gates.spend.binding_of(row) == binding
+        and grant.expires_at > epic_plan._now()
+        and not gates.spend.subscription_refusal(decision, grant)
+        and await gates._trusted_ci(db, task)
+        and not await gates._steward_stop(db, task)
+        and await gates._reviewer_still_independent(
+            db, decision, work, row["principal_id"]
+        )
+    )
+
+
+async def publication_current(db, authority, job, nonce):
+    from fastapi import HTTPException
+    from hub.services import (
+        epic_plan,
+        epic_plan_review_only,
+        epic_plan_review_only_successor,
+    )
+
+    try:
+        request = RemoteAuthority.model_validate_json(authority)
+        binding = request.binding
+        if isinstance(binding, ordinary.TaskBinding):
+            row = await ordinary._linked(db, request)
+            return bool(
+                row["started_at"]
+                and not row["published_at"]
+                and row["input_parts"] == 7
+                and row["input_holder"] == ordinary.holder(job, nonce)
+            )
+        if isinstance(binding, ReviewOnlySuccessorBinding):
+            return (
+                await epic_plan_review_only_successor.publishing_work(
+                    db, request.work_id, request.dispatch_id, binding
+                )
+                is not None
+            )
+        if await epic_plan_review_only.is_replacement(
+            db, binding.task_id, request.work_id
+        ):
+            return await epic_plan_review_only.publication_current(db, request)
+        return await _pilot_current(db, request)
+    except (ValidationError, epic_plan.PlanRefusal, HTTPException):
+        return False
+
+
 async def confirm_published_remote_send(
     db: aiosqlite.Connection, authority: bytes
 ) -> bool:
@@ -200,6 +300,8 @@ async def confirm_published_remote_send(
         request = RemoteAuthority.model_validate_json(authority)
     except ValidationError:
         return False
+    if isinstance(request.binding, ordinary.TaskBinding):
+        return await ordinary.mark(db, request, published=True)
     if isinstance(request.binding, ReviewOnlySuccessorBinding):
         return await epic_plan_review_only_successor.confirm_published(
             db, request.work_id, request.dispatch_id, request.binding
@@ -207,7 +309,12 @@ async def confirm_published_remote_send(
     if not await epic_plan_review_only.is_replacement(
         db, request.binding.task_id, request.work_id
     ):
-        return True
+        from hub.services import epic_plan
+
+        try:
+            return await _pilot_current(db, request)
+        except epic_plan.PlanRefusal:
+            return False
     return await epic_plan_review_only.confirm_published(
         db, request.work_id, request.dispatch_id
     )
@@ -247,6 +354,8 @@ def configured_route() -> CursorRoute | None:
     spool, profile = route.spool, route.profile
     if local_reviewer.runner_problem(spool):
         return None
+    if route.remote and remote.sandbox_receipt(Path(spool), time.time()) is None:
+        return None
     capabilities = local_reviewer.runner_capabilities(spool)
     if (
         capabilities is None
@@ -277,9 +386,18 @@ async def dispatch_if_managed(
     force_profile: str,
     force_model: str,
     replaces_dispatch_id: int | None,
+    cloud_after_local: bool = False,
 ) -> bool | None:
     from hub.services import review_dispatch
 
+    if await ordinary.protected(db, task["id"]):
+        task_retry = bool(
+            force_profile
+            or force_model
+            or replaces_dispatch_id is not None
+            or cloud_after_local
+        )
+        return await ordinary.dispatch(db, task["id"], retry=task_retry)
     if not await uses_subscription_route(db, task["id"]):
         return None
     if db.in_transaction:
@@ -287,11 +405,19 @@ async def dispatch_if_managed(
         return False
     route = configured_route()
     if route is None:
+        configured = configured_profile_spool()
+        sandbox_unready = (
+            configured is not None
+            and configured.remote
+            and remote.sandbox_receipt(Path(configured.spool), time.time()) is None
+        )
         await gates.note_review_blocker(
             db,
             task,
             gates.ReviewBlocker(
-                "pilot_cursor_subscription_unavailable",
+                "pilot_cursor_sandbox_unavailable"
+                if sandbox_unready
+                else "pilot_cursor_subscription_unavailable",
                 "operator",
                 "restore_subscription_runner",
             ),
@@ -388,7 +514,9 @@ def bind_order_access(order, permit: gates.ReviewPermit):
     )
 
 
-async def prepare_bound_order(db, task, branch, generation, profile, principal, model):
+async def prepare_bound_order(
+    db, task, branch, generation, profile, principal, model, *, pinned=None
+):
     from hub.services import review_dispatch
 
     order = await review_dispatch.prepare_review_order(
@@ -401,6 +529,7 @@ async def prepare_bound_order(db, task, branch, generation, profile, principal, 
         force_model=model,
         inline_diff=True,
         defer_access_code=True,
+        **({"pinned_review": pinned} if pinned else {}),
     )
     if (
         order.model != model
@@ -434,7 +563,7 @@ async def _begin(db_path, live_db, dispatch_id, run: CursorRun) -> bool:
 
 
 async def run_review(
-    run: CursorRun,
+    run: CursorRun | ProjectRun | ordinary.TaskRun,
     prompt: str,
     *,
     snapshot,
@@ -443,6 +572,21 @@ async def run_review(
     live_db,
     dispatch_id,
 ) -> local_reviewer.LocalRun | None:
+    async with queue.service_scope(live_db, db_path):
+        return await _supervise_review(
+            run, prompt, snapshot, prompt_at_slot, db_path, live_db, dispatch_id
+        )
+
+
+async def _supervise_review(
+    run, prompt, snapshot, prompt_at_slot, db_path, live_db, dispatch_id
+):
+    from hub.services import epic_plan_project_review_transport
+
+    if isinstance(run, epic_plan_project_review_transport.ProjectRun):
+        return await epic_plan_project_review_transport.run_review(
+            run, prompt, snapshot, dispatch_id, db_path=db_path, live_db=live_db
+        )
     local_reviewer._REFUSAL.set("")
     if snapshot is None or snapshot.sha != run.permit.grant.binding.sha:
         local_reviewer._REFUSAL.set("снимок исходников не соответствует SHA допуска")
@@ -466,7 +610,9 @@ async def run_review(
             return None
         # A successor publishes the exact report code bound to its reservation.
         fresh_prompt = prompt
-        if not isinstance(run.permit.grant.binding, ReviewOnlySuccessorBinding):
+        if not isinstance(
+            run.permit.grant.binding, (ReviewOnlySuccessorBinding, ordinary.TaskBinding)
+        ):
             fresh_prompt = await prompt_at_slot(prompt)
             if fresh_prompt == prompt:
                 local_reviewer._REFUSAL.set("не удалось обновить код доставки отчёта")
@@ -476,14 +622,40 @@ async def run_review(
                 "маршрут подписочного ревью изменился или недоступен"
             )
             return None
-        if not run.route.remote and not await _begin(
-            db_path, live_db, dispatch_id, run
+        if isinstance(run, ordinary.TaskRun) and not run.route.remote:
+            return None
+        if (
+            isinstance(run, CursorRun)
+            and not run.route.remote
+            and not await _begin(db_path, live_db, dispatch_id, run)
         ):
             local_reviewer._REFUSAL.set("допуск к отправке подписочного ревью отклонён")
             return None
         bound_prompt = review_snapshot.resolve_path(
             fresh_prompt, snapshot.placeholder, review_snapshot.RUNNER_PATH
         )
+        binding = run.permit.grant.binding
+        authority = None
+        seal = None
+        if run.route.remote:
+            authority = json.dumps(
+                dict(
+                    work_id=run.permit.id,
+                    dispatch_id=dispatch_id,
+                    binding=binding.model_dump(mode="json"),
+                ),
+                separators=(",", ":"),
+            ).encode()
+            seal = queue.publisher(
+                db_path,
+                live_db,
+                dispatch_id,
+                binding.generation,
+                type(binding).__name__,
+                authority,
+                bound_prompt,
+                data,
+            )
         return await local_reviewer._run_via_runner(
             bound_prompt,
             config.LOCAL_REVIEW_TIMEOUT_SEC,
@@ -497,17 +669,47 @@ async def run_review(
                 start_before=int(
                     min(run.permit.grant.expires_at.timestamp(), time.time() + 120)
                 ),
-                authority=(
-                    json.dumps(
-                        {
-                            "work_id": run.permit.id,
-                            "dispatch_id": dispatch_id,
-                            "binding": run.permit.grant.binding.model_dump(mode="json"),
-                        },
-                        separators=(",", ":"),
-                    ).encode()
-                    if run.route.remote
-                    else None
-                ),
+                seal=seal,
+                authority=authority,
             ),
         )
+
+
+async def queue_eligible(db, authority, row):
+    """Check the live grant without spending it or reserving a second order."""
+    from hub.services import (
+        epic_plan,
+        epic_plan_review_only,
+        epic_plan_review_only_successor,
+    )
+
+    try:
+        request = RemoteAuthority.model_validate_json(authority)
+        binding = request.binding
+        if (request.dispatch_id, binding.generation, type(binding).__name__) != (
+            row["dispatch_id"],
+            row["generation"],
+            row["route"],
+        ):
+            return False
+        if isinstance(binding, ordinary.TaskBinding):
+            return await ordinary.eligible(db, request)
+        if binding.phase != "review" or binding.host != "local":
+            return False
+        if isinstance(binding, ReviewOnlySuccessorBinding):
+            return (
+                await epic_plan_review_only_successor._unsent_work(
+                    db, request.work_id, request.dispatch_id, binding
+                )
+                is not None
+            )
+        if await epic_plan_review_only.is_replacement(
+            db, binding.task_id, request.work_id
+        ):
+            candidate = await epic_plan_review_only.live_replacement(
+                db, request.work_id, request.dispatch_id, binding
+            )
+            return candidate is not None and candidate[2] > epic_plan._now()
+        return await _pilot_current(db, request, started=False)
+    except (ValidationError, epic_plan.PlanRefusal):
+        return False

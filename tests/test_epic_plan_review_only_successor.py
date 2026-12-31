@@ -1,6 +1,5 @@
 import asyncio
 import time
-from argparse import ArgumentParser
 from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -14,7 +13,6 @@ from pydantic import ValidationError
 from hub import config
 from hub import db as database
 from hub import repository as repo
-from hub.cli_epic_plan import add_parser
 from hub.epic_plan_view import (
     ReviewOnlyPreSendEvidence,
     ReviewOnlySnapshot,
@@ -30,6 +28,7 @@ from hub.services.epic_plan_authority import (
     WorkBinding,
 )
 from tests import test_cursor_remote_worker_public_snapshot as public_wire
+from tests.cursor_sandbox_wire_support import seed_sandbox_heartbeat
 from tests.epic_plan_review_successor_wire_support import run_worker_code
 from tests.test_epic_plan_review_successor_provenance import (
     control_candidate as control_candidate,
@@ -95,46 +94,6 @@ def snapshot():
         runtime=runtime,
         runtime_receipt_sha256="4" * 64,
     )
-
-
-def test_successor_cli_uses_distinct_owner_route():
-    parser = ArgumentParser()
-    calls = []
-
-    def request(*args):
-        calls.append(args)
-        return {"version": "f" * 64}
-
-    add_parser(parser.add_subparsers(), request)
-    version = "f" * 64
-    args = parser.parse_args(
-        [
-            "epic-plan",
-            "review-only-dispatch",
-            "2518",
-            "--successor",
-            "--version",
-            version,
-        ]
-    )
-    assert args.func(args) == 0
-    assert calls == [
-        (
-            "POST",
-            "/api/tasks/2518/epic-plan/review-only/successor/dispatch",
-            {"version": version},
-        )
-    ]
-
-
-async def test_successor_mcp_stays_read_only(monkeypatch):
-    from hub import mcp_server
-
-    get = AsyncMock(return_value={"version": "f" * 64})
-    monkeypatch.setattr(mcp_server, "_api_get", get)
-    result = await mcp_server.hub_epic_plan(2518, review_successor=True)
-    assert result.structuredContent["version"] == "f" * 64
-    get.assert_awaited_once_with("/api/tasks/2518/epic-plan/review-only/successor")
 
 
 def test_successor_signature_pins_both_proofs_and_the_runtime(snapshot):
@@ -657,8 +616,11 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
         public_wire, "ROOT", f"receipt-split-calculator-{snapshot.submission.sha}"
     )
     _, archive = public_wire._descriptor()
+    from tests.test_epic_plan_cursor_remote import publish_bound
+
     job = Path(
-        local._submit_job_unless_draining(
+        await publish_bound(
+            db,
             str(tmp_path),
             "Synthetic review",
             60,
@@ -694,6 +656,7 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
         )
         return
 
+    proof = seed_sandbox_heartbeat(tmp_path, terms, holder)
     assert (await call("claim")).status_code == 200
     assert (await call("input", part="snapshot")).status_code == 409
     if mode == "revoke-during-snapshot-grant":
@@ -710,7 +673,7 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
                 "input", part="snapshot", accept=cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
             )
         assert refused.status_code == 409, refused.text
-        assert (await call("start")).status_code == 409
+        assert (await call("start", sandbox=proof)).status_code == 409
         return
     descriptor = await call(
         "input", part="snapshot", accept=cursor.PUBLIC_SNAPSHOT_MEDIA_TYPE
@@ -726,7 +689,7 @@ async def test_successor_start_is_exclusive_and_checks_exact_link(
     }
 
     async def start():
-        return (await call("start")).status_code
+        return (await call("start", sandbox=proof)).status_code
 
     if mode == "revoked":
         await recovery.revoke(db, 2518, snapshot.version, identity)

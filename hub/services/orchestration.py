@@ -31,7 +31,7 @@ from hub.db import (
     log_activity,
     write_transaction,
 )
-from hub.services import delivery_ci
+from hub.services import delivery_ci, parent_preserving_merge, parent_return_wait
 from hub.services import spec_archive
 from hub.services.behavior_snapshot import refusal_for_moved_head
 from hub.services.prevention_gate import hold_completion
@@ -2806,11 +2806,73 @@ class _UnansweredRows:
         )
 
 
+async def _judge_stacking_candidates(
+    walker: Callable[..., Any],
+    task_id: int,
+    branch: str,
+    candidates: list[tuple[dict[str, Any], str]],
+    base: str,
+    repo_path: str | None,
+    stranded: set[int],
+    terminal: set[int],
+) -> StackAssessment:
+    """The git half of the assessment: no database here, so it may be cancelled."""
+    unanswered = _UnansweredRows()
+    # #1186 round 2: a match that says "the OTHER branch stands on ME" is
+    # benign — but only for that pair. The walk answers with the first match
+    # it finds, and while every match meant a refusal that was safe: order
+    # could not change the outcome. The moment one shape started meaning
+    # "merge", first-match became a way to merge without looking at the rest.
+    # Three tasks D <- X <- C, X delivering: if C's row comes first (rows are
+    # ordered by id, and id does not track git topology) X reads "I am the
+    # base", merges, and carries D's unmerged commits under its own number —
+    # the incident this whole condition exists to prevent, re-entered through
+    # its own fix. So a benign match is REMEMBERED and the walk continues; it
+    # stands only if nothing dangerous is found anywhere.
+    benign: StackAssessment | None = None
+    async for other, other_branch, result in _walk_stacking_candidates(
+        walker, task_id, branch, candidates, base, repo_path
+    ):
+        if result is None:
+            # The probe raised. Not an answer either — and not a verdict about
+            # the rows it never reached, which is why the walk goes on.
+            unanswered.raised(other_branch)
+            continue
+        if result.outcome is StackProbeOutcome.stacked:
+            other_id = other["id"]
+            other_status = other.get("status") or ""
+            relation = await _stack_ancestry(task_id, branch, other_branch, repo_path)
+            found = StackAssessment(
+                outcome=STACK_STACKED,
+                reason=result.reason,
+                base_task_id=other_id,
+                base_task_branch=other_branch,
+                base_task_status=other_status,
+                relation=relation,
+                base_can_deliver_itself=other_id not in stranded | terminal,
+                base_delivery_state=other.get("delivery_state") or "",
+                message=_stacking_message(
+                    relation, branch, other_branch, other_id, other_status, base
+                ),
+            )
+            if relation == git_ops_mod.STACK_ANCESTRY_HEAD_IS_ANCESTOR:
+                benign = benign or found
+                continue
+            return found
+        if result.outcome is not StackProbeOutcome.clear:
+            unanswered.file(other, other_branch, result, stranded, terminal)
+    answer = unanswered.best(benign)
+    if answer is not None:
+        return answer
+    return StackAssessment(outcome=STACK_CLEAR, reason="no_unmerged_branch_shares")
+
+
 async def assess_branch_stacking(
     db: aiosqlite.Connection,
     task_id: int,
     branch: str,
     statuses: list[str] | None = None,
+    net: Callable[..., Any] | None = None,
 ) -> StackAssessment:
     """Is ``branch`` stacked on another task's unmerged branch — or unknown (#1186)?
 
@@ -2835,6 +2897,9 @@ async def assess_branch_stacking(
     #1183's number. The order is deliberate — a single ``unknown`` anywhere in
     the walk outranks the ``clear`` verdicts around it, because one branch we
     could not look at is exactly the one that might be underneath us.
+
+    ``net`` (#3741) runs the git half under the caller's deadline; the database
+    is read before it and is never cancelled.
     """
     branch = (branch or "").strip()
     if not branch:
@@ -2884,19 +2949,6 @@ async def assess_branch_stacking(
             db, exclude_task_id=task_id, statuses=statuses or STACK_ADVISORY_STATUSES
         )
     )
-    unanswered = _UnansweredRows()
-    # #1186 round 2: a match that says "the OTHER branch stands on ME" is
-    # benign — but only for that pair. The walk answers with the first match
-    # it finds, and while every match meant a refusal that was safe: order
-    # could not change the outcome. The moment one shape started meaning
-    # "merge", first-match became a way to merge without looking at the rest.
-    # Three tasks D <- X <- C, X delivering: if C's row comes first (rows are
-    # ordered by id, and id does not track git topology) X reads "I am the
-    # base", merges, and carries D's unmerged commits under its own number —
-    # the incident this whole condition exists to prevent, re-entered through
-    # its own fix. So a benign match is REMEMBERED and the walk continues; it
-    # stands only if nothing dangerous is found anywhere.
-    benign: StackAssessment | None = None
     # The rows worth asking git about, settled BEFORE any git call (#1205): a row
     # with no branch or our own, and a row of another project. Another project is
     # another REPOSITORY, so its branch names mean nothing here: probing one would
@@ -2915,47 +2967,19 @@ async def assess_branch_stacking(
             continue
         candidates.append((other, other_branch))
 
-    async for other, other_branch, result in _walk_stacking_candidates(
-        walker, task_id, branch, candidates, base, repo_path
-    ):
-        if result is None:
-            # The probe raised. Not an answer either — and not a verdict about
-            # the rows it never reached, which is why the walk goes on.
-            unanswered.raised(other_branch)
-            continue
-        if result.outcome is StackProbeOutcome.stacked:
-            other_id = other["id"]
-            other_status = other.get("status") or ""
-            relation = await _stack_ancestry(task_id, branch, other_branch, repo_path)
-            found = StackAssessment(
-                outcome=STACK_STACKED,
-                reason=result.reason,
-                base_task_id=other_id,
-                base_task_branch=other_branch,
-                base_task_status=other_status,
-                relation=relation,
-                base_can_deliver_itself=other_id not in stranded | terminal,
-                base_delivery_state=other.get("delivery_state") or "",
-                message=_stacking_message(
-                    relation, branch, other_branch, other_id, other_status, base
-                ),
-            )
-            if relation == git_ops_mod.STACK_ANCESTRY_HEAD_IS_ANCESTOR:
-                benign = benign or found
-                continue
-            return found
-        if result.outcome is not StackProbeOutcome.clear:
-            unanswered.file(other, other_branch, result, stranded, terminal)
-    answer = unanswered.best(benign)
-    if answer is not None:
-        return answer
-    return StackAssessment(outcome=STACK_CLEAR, reason="no_unmerged_branch_shares")
+    async def judge() -> StackAssessment:
+        return await _judge_stacking_candidates(
+            walker, task_id, branch, candidates, base, repo_path, stranded, terminal
+        )
+
+    return await (judge() if net is None else net(judge))
 
 
 async def detect_branch_stacking(
     db: aiosqlite.Connection,
     task_id: int,
     branch: str,
+    net: Callable[..., Any] | None = None,
 ) -> dict[str, Any] | None:
     """Advisory branch-stacking detection at submission time (#438).
 
@@ -2968,7 +2992,7 @@ async def detect_branch_stacking(
     Advisory by design: a stack can be a deliberate decision, so this never
     blocks and never raises.
     """
-    assessment = await assess_branch_stacking(db, task_id, branch)
+    assessment = await assess_branch_stacking(db, task_id, branch, net=net)
     advisory = assessment.as_advisory()
     # #1913: за этот ответ заплачено сетью — показ скажет его с возрастом.
     # Запоминается и «спросили, ответа не было» — с причиной: иначе показ
@@ -3749,6 +3773,8 @@ BASE_UPDATE_REFUSED_PREFIX = "base_update_refused"
 # узнаёт красный CI на свежей базе и потраченное обновление (одно на прогон CI).
 GATE_BRANCH_UPDATE_EVENT = "gate_branch_update"
 TRANSIENT_GATE_PREFIXES = (
+    parent_return_wait.WAIT,
+    parent_return_wait.RECONCILE,
     f"ci_{CIProbeOutcome.pending.value}",
     f"ci_{CIProbeOutcome.unavailable.value}",
     f"ci_{CIProbeOutcome.missing_run.value}",
@@ -4270,6 +4296,9 @@ async def merge_if_approval_stands(
     красный CI, и тогда зелёный CI этого прохода относится не к тому, что ляжет в
     базу. Закрепление сменилось — отказ без вызова форжа (``HEAD_MOVED``).
     """
+    if await parent_preserving_merge.reserved(db, task):
+        ok, detail = await parent_preserving_merge.deliver(db, task, ctx, checked_sha)
+        return (MergeStep.MERGED if ok else MergeStep.REFUSED), detail
     key = (int(task["id"]), int(task["pr_number"]))
     while True:
         if hold := await delivery_rerun.merge_hold(db, task, ctx):  # #1956, каждый круг
@@ -4344,6 +4373,8 @@ async def record_delivery_outcome(
         # The read and the first SQL of ``write`` share one write transaction:
         # a verdict writer on another connection cannot land between them.
         stands = await approval_stands(db, task)
+        if merged and await parent_preserving_merge.reserved(db, task):
+            stands = stands and await parent_preserving_merge.delivered(db, task)
         gap = await merged_delivery.completion_gap(db, task) if stands else ""
         if gap:
             await merged_delivery.note_completion_wait(db, task, gap)
@@ -4832,7 +4863,7 @@ async def _code_pr_refusal(
 
 
 async def merge_before_completion(
-    db: aiosqlite.Connection, task: dict[str, Any]
+    db: aiosqlite.Connection, task: dict[str, Any], *, explicit: bool = False
 ) -> tuple[bool, str]:
     """Deliver the task's PR before letting it complete (#605).
 
@@ -4859,7 +4890,7 @@ async def merge_before_completion(
         # safety: GitHub refuses the second merge and the refusal would flip
         # a DELIVERED task into needs_decision (#363's exactly-once guard
         # caught precisely this).
-        decision = await _existing_delivery(db, task, int(pr_num))
+        decision = await _existing_delivery(db, task, int(pr_num), explicit=explicit)
         if decision is not None:
             return decision
 
@@ -5020,11 +5051,19 @@ async def _recorded_pr_state(
 
 
 async def _existing_delivery(
-    db: aiosqlite.Connection, task: dict[str, Any], pr_num: int
+    db: aiosqlite.Connection,
+    task: dict[str, Any],
+    pr_num: int,
+    *,
+    explicit: bool = False,
 ) -> tuple[bool, str] | None:
     from hub.services import merged_delivery
 
     task_id = int(task["id"])
+    if await parent_preserving_merge.reserved(db, task):
+        return await parent_preserving_merge.deliver_current(
+            db, task, explicit=explicit
+        )
     if await repository_pr_intake.registered(db, task_id):
         ctx = await project_git_context(db, task_id)
         return await merged_delivery.reconcile(
@@ -5131,6 +5170,8 @@ async def ensure_delivery_pr(
     """
     if not branch or not diff_paths:
         return None, ""
+    if await parent_preserving_merge.reserved(db, task):
+        return None, "parent_return_missing_pr"
     task_id = int(task["id"])
     if await repository_pr_intake.registered(db, task_id):
         return None, "registered external PR requires reconciliation"
@@ -5189,6 +5230,12 @@ async def pr_for_delivery(db: aiosqlite.Connection, task: dict[str, Any]) -> Del
     """
     branch = (task.get("branch") or "").strip()
     recorded = int(task["pr_number"]) if task.get("pr_number") else None
+    if await parent_preserving_merge.reserved(db, task):
+        return (
+            DeliveryPR(recorded)
+            if recorded
+            else DeliveryPR(None, "parent_return_missing_pr", unusable=True)
+        )
     if intake := await repository_pr_intake.registered(db, int(task["id"])):
         number = json.loads(intake["snapshot"])["number"]
         if recorded != number:
@@ -5359,6 +5406,8 @@ def _transient_wait_cause(detail: str, delivery_pr: DeliveryPR) -> str:
     Вынесено из _deliver_completed_pair_task по бюджету сложности (#1407):
     каждая новая причина ожидания добавляла ветку в лесенку диспетчера.
     """
+    if hint := parent_return_wait.wait_hint(detail):
+        return hint
     for prefixes, hint in _TRANSIENT_WAIT_HINTS:
         if detail.startswith(prefixes):
             return hint
@@ -5535,6 +5584,9 @@ async def _deliver_completed_pair_task(
         ok, detail = await merge_before_completion(db, task)
     if not ok:
         return await _record_gate_refusal(db, task, detail, delivery_pr)
+    if await parent_preserving_merge.reserved(db, task):
+        # No release request during proof replay or the fenced return window.
+        return None
     # #812: delivery succeeded, so the release range grew. Opening or
     # refreshing the release PR is best-effort and never blocks the
     # done report: the report answers about this task, and a release
@@ -5624,12 +5676,17 @@ async def _complete_without_review(
     # Bound before the branch: the refusal below reads it, and a name that
     # exists only on one path is a trap for the next edit.
     delivery_pr = DeliveryPR()
-    if not task.get("job_id"):
+    # A completed dispatch can have received client-side review. Its job id
+    # does not prove that the protected return has already been delivered.
+    needs_gate = not task.get("job_id") or await parent_preserving_merge.reserved(
+        db, task
+    )
+    if needs_gate:
         delivery_pr = await pr_for_delivery(db, task)
         if delivery_pr.number:
             task = {**task, "pr_number": delivery_pr.number}
         pr_note = delivery_pr.reason
-        if not task.get("pr_number"):
+        if not task.get("pr_number") and not delivery_pr.unusable:
             # #967: the lookup finding nothing is no longer the end of the
             # question. When git positively confirms commits on the branch,
             # completing without a PR knowingly strands them — the state
@@ -5673,7 +5730,9 @@ async def _complete_without_review(
         actor=task.get("assigned_agent") or "agent",
     ):
         return "needs_decision"
-    if task.get("pr_number") and not task.get("job_id"):
+    if needs_gate and (
+        task.get("pr_number") or delivery_pr.reason == "parent_return_missing_pr"
+    ):
         if _running_deferred.get():
             # #1430: заметки выше (pr_note, «PR открыт хабом») не должны
             # держать лок на время мержа. Здесь чужой транзакции нет по
@@ -5750,6 +5809,10 @@ async def _write_completed(
         if await hold_completion(db, task_id, via="report_done_write", actor="hub"):
             return None
         row = await repo.get_task(db, task_id)
+        if await parent_preserving_merge.reserved(db, task) and (
+            row is None or not await parent_preserving_merge.delivered(db, dict(row))
+        ):
+            return False
         if row is not None and dict(row)["status"] == "needs_decision":
             return None  # другой вход удержал задачу: завершение поверх удержания запрещено
         if _running_deferred.get():
@@ -5828,6 +5891,21 @@ async def _squash_and_record(
     return squashed
 
 
+def _done_workspace(task: dict[str, Any], workspace: str | None) -> str | None:
+    # Worktree mode (#459): a PAIR task's branch is checked out in its own
+    # worktree while the main clone stays on base; targeting the main clone
+    # would silently fail checkout and let squash_branch reset the base
+    # branch. Only redirect for pair tasks (no job_id) whose worktree
+    # actually exists — headless dispatch tasks (job_id set) build their
+    # branch in the main clone and never create a worktree, so redirecting
+    # them at a nonexistent path would crash the poller's done-pipeline.
+    if worktree_per_task_enabled() and not task.get("job_id"):
+        wt = plugins.git_ops.worktree_path(task["id"], workspace)
+        if wt and os.path.isdir(wt):
+            return wt
+    return workspace
+
+
 async def _route_after_done(
     db: aiosqlite.Connection,
     task: dict[str, Any],
@@ -5843,21 +5921,14 @@ async def _route_after_done(
     провалиться наружу — тогда решает следующая ветка, — и потому отдаёт
     ``None``. Это не «ничего не произошло»: это «исход здесь не решён».
     """
+    # The protected ref already carries the exact tree and both parents.
+    # Route to the universal gate without checkout, squash, push or PR creation.
+    if await parent_preserving_merge.reserved(db, task):
+        return None
     task_id = task["id"]
     ctx = await project_git_context(db, task_id)
     workspace = ctx.get("repo")
-    # Worktree mode (#459): a PAIR task's branch is checked out in its own
-    # worktree while the main clone stays on base; targeting the main clone
-    # would silently fail checkout and let squash_branch reset the base
-    # branch. Only redirect for pair tasks (no job_id) whose worktree
-    # actually exists — headless dispatch tasks (job_id set) build their
-    # branch in the main clone and never create a worktree, so redirecting
-    # them at a nonexistent path would crash the poller's done-pipeline.
-    git_repo = workspace
-    if worktree_per_task_enabled() and not task.get("job_id"):
-        wt = plugins.git_ops.worktree_path(task_id, workspace)
-        if wt and os.path.isdir(wt):
-            git_repo = wt
+    git_repo = _done_workspace(task, workspace)
     # #361 I1: the result of this checkout was never inspected, yet a failed one
     # lets squash_branch reset the wrong branch. Every step below rewrites history
     # or pushes, so it must stop the tail (docs/workspace-safety-policy.md
@@ -6197,6 +6268,11 @@ async def transition_after_agent_done(
     """Post-done lifecycle shared by headless poller and pair mode."""
     from hub.services.merged_pr_intake import require_registered_done_approval
 
+    owns_transition = not db.in_transaction
+    from hub.services.task_subscription_review import guard_done
+
+    if has_done:
+        await guard_done(db, task)
     registered_done = has_done and await require_registered_done_approval(db, task)
     if not db.in_transaction:
         # #1687: GitHub is asked about the commit that will be pinned BEFORE
@@ -6270,7 +6346,9 @@ async def transition_after_agent_done(
         if still_open_note:
             await repo.add_task_update(db, task_id, "hub", "alert", still_open_note)
         deferred = _deferred_completions.get()
-        if deferred is not None and not task.get("job_id"):
+        if deferred is not None and (
+            not task.get("job_id") or await parent_preserving_merge.reserved(db, task)
+        ):
             # #1430: done-flow держит write-транзакцию. Всё ниже ходит в
             # сеть (поиск и открытие PR, CI, мерж), и под транзакцией это
             # держало лок базы на время вызова форжа. Завершение идёт после
@@ -6287,6 +6365,11 @@ async def transition_after_agent_done(
                 }
             )
             return DEFERRED_COMPLETION
+        # The automatic done path owns the transaction left by accept_done.
+        # Finish it before a protected return can reach the network. Keep
+        # the original task pins, rechecked by the gate and completion write.
+        if owns_transition and await parent_preserving_merge.reserved(db, task):
+            await db.commit()
         return await _complete_without_review(
             db,
             task,
@@ -6435,6 +6518,11 @@ async def dispatch_review(
     task: dict[str, Any],
 ) -> None:
     """Dispatch a code-review job for a completed task."""
+    from hub.services.task_subscription_review import protected
+
+    if await protected(db, task["id"]):
+        log.warning("task_subscription_headless_refused task=%s", task["id"])
+        return
     if _state_task_refused(task, "dispatch_review"):
         return
     task_id = task["id"]
