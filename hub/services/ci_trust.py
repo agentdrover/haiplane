@@ -1157,15 +1157,15 @@ async def _refresh_locked(
     gh_args: dict[str, Any] = {}
     clock = asyncio.get_running_loop().time
     for _round in range(MAX_CHECK_ROUNDS):
-        # Past the deadline no NEW version is reserved: with it the offline
-        # answer would supersede the refresh this one has just lost to (#3741).
-        if reserved and clock() >= until:
-            raise TimeoutError
         # EVERY round reserves a version of its own, atomically, before it asks
         # anything: a round may write only if the database still holds exactly
         # the version it reserved. Adopting the version somebody else moved to
         # would let an answer computed before their write pass as current.
         async with write_transaction(db):
+            # Asked once the write lock is held: past the deadline a NEW version
+            # would supersede the refresh that wrote while this one waited (#3741).
+            if clock() >= until:
+                raise TimeoutError
             version = await repo.bump_ci_state_version(db, task_id, head_sha)
         reserved.append(version)
         # The contract is captured HERE, before anything is asked of GitHub, and
@@ -1207,7 +1207,7 @@ async def _refresh_locked(
         )
         if standing is not None:
             return standing
-    return await _superseded(db, task_id, head_sha)
+    return await _superseded(db, task_id, head_sha, until)
 
 
 async def _write_round(
@@ -1255,9 +1255,14 @@ async def _write_round(
         return replace(standing, forge_down=runs is None, version=version)
 
 
-async def _superseded(db: Any, task_id: int, head_sha: str) -> Standing:
-    """The world kept changing under the check: unconfirmed, evidence withdrawn."""
+async def _superseded(db: Any, task_id: int, head_sha: str, until: float) -> Standing:
+    """The world kept changing under the check: unconfirmed, evidence withdrawn.
+
+    Only within the deadline: a late loser leaves the winner's record (#3741).
+    """
     async with write_transaction(db):
+        if asyncio.get_running_loop().time() >= until:
+            raise TimeoutError
         task = dict(await repo.get_task(db, task_id) or {"id": task_id})
         await invalidate(db, task, head_sha)
         await repo.set_ci_run_report_trust(

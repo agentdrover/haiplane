@@ -14,7 +14,9 @@ import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -120,11 +122,12 @@ async def test_gate_deadline_keeps_connection(db, base, monkeypatch, slow: str):
     monkeypatch.setattr(observations, "_down_until", {})
     monkeypatch.setattr(observations, "_seen", {}, raising=False)
     git = FakeStackingGitOps()
+    hung = slow == "git"
     asked: list[str] = []
 
     async def probe(branch: str, *_args: Any, **_kwargs: Any) -> bool:
         asked.append(branch)
-        if slow == "git":
+        if hung:
             await asyncio.Event().wait()
         return False
 
@@ -144,15 +147,20 @@ async def test_gate_deadline_keeps_connection(db, base, monkeypatch, slow: str):
     if slow == "database":
         assert state.slowed == 2 and len(asked) == 2, "проход оборван медленной базой"
         assert observations._down_until == {}
-        # Следующий проход на том же соединении идёт как обычно.
-        observations._refreshed_at.clear()
-        with patch.object(plugins, "git_ops", git):
-            await observations.sweep(remote)
-        await _usable(remote, state)
-        assert len(asked) == 4
     else:
         assert len(asked) == 1, "после зависшего git проект уходит в паузу"
         assert len(observations._down_until) == 1
+
+    # Следующий проход на том же соединении идёт как обычно: git ответил,
+    # пауза проекта прошла.
+    hung = False
+    asked.clear()
+    observations._refreshed_at.clear()
+    observations._down_until.clear()
+    with patch.object(plugins, "git_ops", git):
+        await observations.sweep(remote)
+    await _usable(remote, state)
+    assert len(asked) == 2 and observations._down_until == {}
 
 
 @pytest.mark.parametrize("slow", ["reserve", "write", "commit", "github"])
@@ -231,5 +239,60 @@ async def test_a_late_refresh_does_not_supersede_the_one_it_lost_to(
     await _usable(remote, state)
     assert state.slowed == 1 and standing is not None and standing.verified
     assert await repo.ci_state_version(db, task_id, SHA) == before + 2
+    assert (await _standing(db, task_id))[:2] == ("verified", "")
+    assert (await _evidence(db, task_id))[0] == [("AC-1", "pass")]
+
+
+@pytest.mark.parametrize(
+    ("late", "overtaken"),
+    [(1, ()), (3, (2,)), (6, (2, 4)), (7, (2, 4, 6))],
+    ids=["first-reserve", "retry-reserve", "last-write", "withdrawal"],
+)
+async def test_nothing_is_reserved_or_withdrawn_after_the_deadline(
+    db, base, monkeypatch, late: int, overtaken: tuple[int, ...]
+):
+    """Срок вышел в ожидании права записи: итог победившей сверки остаётся.
+
+    Нечётная транзакция сверки берёт версию, чётная пишет раунд, седьмая
+    снимает подтверждение после трёх проигранных раундов.
+    """
+    remote, state = base
+    github: FakeGitHub = install_fake_github(monkeypatch)
+    task_id = await _task(db)
+    await store_ci_run_report(db, task_id, **github.attempt(task_id, SHA, run_id="71"))
+    await db.commit()
+    now, opened, won = 0.0, 0, 0
+    begin = ci_trust.write_transaction
+
+    @asynccontextmanager
+    async def waited(connection: Any) -> AsyncIterator[None]:
+        nonlocal now, opened, won
+        if connection is remote:
+            opened += 1
+            if opened == late or opened in overtaken:
+                winner = await ci_trust._refresh_locked(
+                    db, task_id, SHA, False, False, [], float("inf")
+                )
+                assert winner is not None and winner.verified
+                won = await repo.ci_state_version(db, task_id, SHA)
+            if opened == late:
+                now = CEILING
+        async with begin(connection):
+            yield
+
+    monkeypatch.setattr(ci_trust, "write_transaction", waited)
+    clock = SimpleNamespace(
+        Lock=asyncio.Lock,
+        get_running_loop=lambda: SimpleNamespace(time=lambda: now),
+        timeout_at=lambda _until: asyncio.timeout(None),
+    )
+    monkeypatch.setattr(ci_trust, "asyncio", clock)
+    standing = await ci_trust._refresh_guarded(
+        remote, task_id, SHA, False, False, CEILING
+    )
+
+    await _usable(remote, state)
+    assert opened >= late and standing is not None and standing.verified
+    assert await repo.ci_state_version(db, task_id, SHA) == won
     assert (await _standing(db, task_id))[:2] == ("verified", "")
     assert (await _evidence(db, task_id))[0] == [("AC-1", "pass")]
