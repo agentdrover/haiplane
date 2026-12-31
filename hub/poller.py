@@ -31,6 +31,12 @@ from hub.services import (
     rework_launch,
     role_orders,
 )
+from hub.services.connection_halt import (
+    OutcomeUnresolved,
+    halt_on_unknown,
+    outcome_unknown,
+    stop_if_unresolved,
+)
 from hub.services.dispatch_log import extract_agent_summary, extract_review_from_log
 from hub.services.release_deploy_watch import sweep as release_deploy_sweep
 from hub.services.prevention_gate import hold_completion
@@ -215,24 +221,6 @@ async def _handle_missing_job(db, task: dict, *, reason: str) -> None:
     await services.maybe_destroy_vast(db, task)
 
 
-def _outcome_unknown(db: Any) -> bool:
-    """True once an operation on THIS connection lost its reply (#3739).
-
-    The flag decides, not the exception at hand: an inner handler may have
-    swallowed the error or turned it into a timeout. Local SQLite has no flag.
-    """
-    return bool(getattr(db, "outcome_unknown", False))
-
-
-class _OutcomeUnresolved(Exception):
-    """Ends the stage: its connection must not be used until reconciliation."""
-
-
-def _stop_if_unresolved(db: Any) -> None:
-    if _outcome_unknown(db):
-        raise _OutcomeUnresolved
-
-
 @contextlib.asynccontextmanager
 async def _task_isolation(db, stage: str, task_id: Any) -> AsyncIterator[None]:
     """One task's failure must not skip the rest of the sweep (#363 I5, #1069).
@@ -251,11 +239,11 @@ async def _task_isolation(db, stage: str, task_id: Any) -> AsyncIterator[None]:
     try:
         yield
     except Exception:
-        _stop_if_unresolved(db)
+        stop_if_unresolved(db)
         log.exception("Poll: %s failed for task #%s — tick continues", stage, task_id)
         if db.in_transaction:
             await db.rollback()
-    _stop_if_unresolved(db)
+    stop_if_unresolved(db)
 
 
 async def _sweep_running_dispatch(db) -> None:
@@ -1976,7 +1964,6 @@ async def _sweep_stale_worktrees(db) -> None:
                     task_id, repo=workspace
                 )
             except Exception:  # noqa: BLE001 - one task must not stop the sweep
-                _stop_if_unresolved(db)
                 log.exception("worktree retirement failed for task #%s", task_id)
                 continue
             if removed:
@@ -2216,7 +2203,6 @@ async def _deliver_pair_task(db, task: dict) -> None:
 
         await open_release_for_task(db, task_id)
     except Exception as exc:  # noqa: BLE001 - a cause, not a failure
-        _stop_if_unresolved(db)
         log.warning("release PR not prepared for #%s: %s", task_id, exc)
 
     # #1706: the merge is a fact and the ledger holds it (pipeline_merges);
@@ -2254,7 +2240,6 @@ async def _roll_up_parent_after_delivery(db, task_id: int) -> None:
         await maybe_rollup_parent(db, task_id)
         await db.commit()
     except Exception:  # noqa: BLE001 - the parent_rollup sweep closes it
-        _stop_if_unresolved(db)
         await db.rollback()
         log.exception("Poll: parent rollup after #%d failed — sweep retries", task_id)
 
@@ -2400,7 +2385,6 @@ async def _write_release_note(
         await log_activity(db, kind, summary, detail)
         return True
     except Exception:
-        _stop_if_unresolved(db)
         with contextlib.suppress(Exception):
             await db.rollback()
         log.exception("Poll: release note not written: %s", summary)
@@ -2581,15 +2565,17 @@ async def _poll_running_tasks(app: FastAPI) -> None:
     reconnect would act before anyone checked what the lost operation did.
     """
     async with _own_connection(app) as db:
+        halt_on_unknown(db)
         while True:
             await asyncio.sleep(POLL_INTERVAL)
             stage = "end of tick"
             try:
                 stage = await _poll_once(db) or stage
             except Exception:
-                if not _outcome_unknown(db):
-                    log.exception("Poll error")
-            if _outcome_unknown(db):
+                log.exception("Poll error")
+            if outcome_unknown(db):
+                if (me := asyncio.current_task()) and me.cancelling():
+                    raise asyncio.CancelledError  # shutdown lost the reply itself
                 log.critical(
                     "Poll: STOPPED in %s — outcome of a database operation unknown; "
                     "reconcile the database and orders before restarting the hub",
@@ -2610,10 +2596,12 @@ async def _poll_once(db) -> str | None:
     for sweep in SWEEPS:
         try:
             await sweep.run(db)
+        except OutcomeUnresolved:
+            return sweep.name
         except Exception:
-            if not _outcome_unknown(db):
+            if not outcome_unknown(db):
                 log.exception("Poll: sweep %s failed — tick continues", sweep.name)
-        if _outcome_unknown(db):
+        if outcome_unknown(db):
             return sweep.name
     # Тик не имеет права закончиться внутри транзакции: соединение поллера
     # живёт весь процесс, и открытая транзакция здесь — это write-лок всей
