@@ -1155,7 +1155,12 @@ async def _refresh_locked(
     until: float,
 ) -> Standing | None:
     gh_args: dict[str, Any] = {}
+    clock = asyncio.get_running_loop().time
     for _round in range(MAX_CHECK_ROUNDS):
+        # Past the deadline no NEW version is reserved: with it the offline
+        # answer would supersede the refresh this one has just lost to (#3741).
+        if reserved and clock() >= until:
+            raise TimeoutError
         # EVERY round reserves a version of its own, atomically, before it asks
         # anything: a round may write only if the database still holds exactly
         # the version it reserved. Adopting the version somebody else moved to
@@ -1191,6 +1196,8 @@ async def _refresh_locked(
                 if not r["trust_final"] or r["contract_fp"] != contract.fingerprint
             }
         else:
+            if clock() >= until:  # timeout_at would still let the call start
+                raise TimeoutError
             async with asyncio.timeout_at(until):
                 verdicts, runs = await _ask_github(
                     rows, head_sha, gh_args, backoff, contract

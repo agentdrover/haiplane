@@ -39,7 +39,7 @@ class _Base:
     """Посредник базы, одну операцию которого можно замедлить."""
 
     def __init__(self) -> None:
-        self.slow = threading.Event()  # замедлить следующую операцию
+        self.slow_on = ""  # замедлить первую операцию с этим текстом
         self.slowed = 0
         self.started = 0
         self.finished = 0
@@ -54,8 +54,9 @@ async def base(
 
     def slow_run(self: Any, message: dict[str, Any]) -> dict[str, Any]:
         state.started += 1
-        if state.slow.is_set():
-            state.slow.clear()
+        text = f"{message['method']} {message.get('sql', '')}"
+        if state.slow_on and state.slow_on in text:
+            state.slow_on = ""
             state.slowed += 1
             time.sleep(SLOW)
         result = run(self, message)
@@ -132,7 +133,7 @@ async def test_gate_deadline_keeps_connection(db, base, monkeypatch, slow: str):
 
     async def slow_detect(*args: Any, **kwargs: Any) -> Any:
         if slow == "database":
-            state.slow.set()
+            state.slow_on = "execute"
         return await detect(*args, **kwargs)
 
     monkeypatch.setattr(services, "detect_branch_stacking", slow_detect)
@@ -143,12 +144,18 @@ async def test_gate_deadline_keeps_connection(db, base, monkeypatch, slow: str):
     if slow == "database":
         assert state.slowed == 2 and len(asked) == 2, "проход оборван медленной базой"
         assert observations._down_until == {}
+        # Следующий проход на том же соединении идёт как обычно.
+        observations._refreshed_at.clear()
+        with patch.object(plugins, "git_ops", git):
+            await observations.sweep(remote)
+        await _usable(remote, state)
+        assert len(asked) == 4
     else:
         assert len(asked) == 1, "после зависшего git проект уходит в паузу"
         assert len(observations._down_until) == 1
 
 
-@pytest.mark.parametrize("slow", ["reserve", "write", "github"])
+@pytest.mark.parametrize("slow", ["reserve", "write", "commit", "github"])
 async def test_ci_trust_deadline_keeps_connection(db, base, monkeypatch, slow: str):
     """AC-2: дедлайн сверки CI не обрывает SQL, исход записан целиком."""
     remote, state = base
@@ -159,30 +166,70 @@ async def test_ci_trust_deadline_keeps_connection(db, base, monkeypatch, slow: s
     before = await repo.ci_state_version(db, task_id, SHA)
     monkeypatch.setattr(ci_trust, "REFRESH_DEADLINE_SECONDS", CEILING)
     if slow == "reserve":
-        state.slow.set()
+        state.slow_on = "INSERT INTO ci_report_state"
+    asked: list[int] = []
     ask = ci_trust._ask_github
 
-    async def asked(*args: Any) -> Any:
+    async def asking(*args: Any) -> Any:
+        asked.append(1)
         if slow == "github":
             await asyncio.Event().wait()
         answer = await ask(*args)
-        if slow == "write":
-            state.slow.set()
+        state.slow_on = {"write": "UPDATE", "commit": "commit"}.get(slow, "")
         return answer
 
-    monkeypatch.setattr(ci_trust, "_ask_github", asked)
+    monkeypatch.setattr(ci_trust, "_ask_github", asking)
 
     standing = await ci_trust._refresh_guarded(remote, task_id, SHA, False, False, None)
 
     await _usable(remote, state)
+    assert standing is not None
     assert await repo.ci_state_version(db, task_id, SHA) == before + 1
     assert (task_id, SHA) not in ci_trust._locks
-    if slow == "github":
+    assert state.slowed == (slow != "github")
+    assert len(asked) == (slow != "reserve"), "срок вышел до вопроса к GitHub"
+    if slow in ("reserve", "github"):
         assert (standing.trust, standing.reason) == ("unverified", "forge_unavailable")
         assert (await _standing(db, task_id))[:2] == ("unverified", "forge_unavailable")
         assert (await _evidence(db, task_id))[0] == []
     else:
-        assert state.slowed == 1
         assert standing.trust == "verified"
         assert (await _standing(db, task_id))[:2] == ("verified", "")
         assert (await _evidence(db, task_id))[0] == [("AC-1", "pass")]
+
+
+async def test_a_late_refresh_does_not_supersede_the_one_it_lost_to(
+    db, base, monkeypatch
+):
+    """Проигравшая версию сверка после срока новую версию не берёт."""
+    remote, state = base
+    github: FakeGitHub = install_fake_github(monkeypatch)
+    task_id = await _task(db)
+    await store_ci_run_report(db, task_id, **github.attempt(task_id, SHA, run_id="71"))
+    await db.commit()
+    before = await repo.ci_state_version(db, task_id, SHA)
+    ask = ci_trust._ask_github
+    first = True
+
+    async def overtaken(*args: Any) -> Any:
+        nonlocal first
+        answer = await ask(*args)
+        if first:
+            first = False
+            winner = await ci_trust._refresh_locked(
+                db, task_id, SHA, False, False, [], float("inf")
+            )
+            assert winner is not None and winner.verified
+            state.slow_on = "BEGIN"
+        return answer
+
+    monkeypatch.setattr(ci_trust, "_ask_github", overtaken)
+    standing = await ci_trust._refresh_guarded(
+        remote, task_id, SHA, False, False, CEILING
+    )
+
+    await _usable(remote, state)
+    assert state.slowed == 1 and standing is not None and standing.verified
+    assert await repo.ci_state_version(db, task_id, SHA) == before + 2
+    assert (await _standing(db, task_id))[:2] == ("verified", "")
+    assert (await _evidence(db, task_id))[0] == [("AC-1", "pass")]
