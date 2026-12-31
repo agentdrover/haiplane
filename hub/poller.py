@@ -2576,13 +2576,13 @@ async def _poll_running_tasks(app: FastAPI) -> None:
                 except Exception:
                     log.exception("Poll error")
                 if outcome_unknown(db):
-                    if (me := asyncio.current_task()) and me.cancelling():
-                        raise asyncio.CancelledError  # shutdown lost the reply itself
                     log.critical(
                         "Poll: STOPPED in %s — outcome of a database operation unknown; "
                         "reconcile the database and orders before restarting the hub",
                         stage,
                     )
+                    if (me := asyncio.current_task()) and me.cancelling():
+                        raise asyncio.CancelledError  # shutdown lost the reply itself
                     return
 
 

@@ -207,7 +207,12 @@ async def _until(task: asyncio.Task[None], enough: asyncio.Event) -> bool:
 
 
 def _stops(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    return [r for r in caplog.records if r.levelno == logging.CRITICAL]
+    """События об остановке; каждое обязано сказать, что случилось и что делать."""
+    stops = [r for r in caplog.records if r.levelno == logging.CRITICAL]
+    for event in stops:
+        text = event.getMessage()
+        assert "STOPPED" in text and "outcome" in text and "reconcile" in text
+    return stops
 
 
 def _errors(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -319,7 +324,9 @@ async def test_nested_unknown_shutdown(
     assert later_ran == [] and len(_stops(caplog)) == 1
     assert _errors(caplog) == _stops(caplog)
 
-    # Штатная отмена посреди операции не подавляется и rollback не шлёт.
+    # Штатная отмена посреди операции не подавляется и rollback не шлёт, но о
+    # неизвестном исходе оператор узнаёт до следующего запуска.
+    caplog.clear()
     bench.worker.held.clear()
     _sweeps(monkeypatch, bench.issue, later)
     task = _start()
@@ -331,6 +338,7 @@ async def test_nested_unknown_shutdown(
     assert bench.opened[-1].outcome_unknown and bench.closed == 3
     assert "rollback" not in bench.local + bench.worker.frames
     assert later_ran == [] and bench.issued == []
+    assert len(_stops(caplog)) == 1 and _errors(caplog) == _stops(caplog)
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["plain", "guarded"])
@@ -526,13 +534,19 @@ async def test_swallowed_loss_does_not_reach_the_next_operation(
     assert bench.local == ["execute", "execute"]
 
 
-@pytest.mark.parametrize("operation", ["execute_fetchall", "executemany", "commit"])
+@pytest.mark.parametrize(
+    "operation", ["execute", "execute_fetchall", "executemany", "commit"]
+)
 async def test_cleanup_neither_reaches_the_connection_nor_replaces_a_shutdown(
     bench: _Bench, monkeypatch: pytest.MonkeyPatch, operation: str
 ):
     """Завершение стадии, которое само трогает базу."""
     bench.worker.lose = lambda m: "hold" if m["method"] == "execute" else ""
-    arguments = {"execute_fetchall": (WRITE, ("x",)), "executemany": (WRITE, [("x",)])}
+    arguments = {
+        "execute": (WRITE, ("x",)),
+        "execute_fetchall": (WRITE, ("x",)),
+        "executemany": (WRITE, [("x",)]),
+    }
     tidied: list[int] = []
 
     async def tidying(db: Any) -> None:
