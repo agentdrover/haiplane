@@ -1,0 +1,188 @@
+"""Дедлайн фонового прохода не отменяет операции с базой (#3741).
+
+Настоящие ``RemoteConnection`` и посредник базы: отмена посреди операции делает
+её исход неизвестным, и соединение поллера больше не годится до перезапуска.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from hub import db_wire, db_worker, services
+from hub import repository as repo
+from hub.db_remote import RemoteConnection
+from hub.integrations.registry import plugins
+from hub.services import ci_integrity, ci_trust
+from hub.services import gate_observations as observations
+from hub.services.ci_report import store_ci_run_report
+from tests.ci_trust_support import FakeGitHub, install_fake_github
+from tests.test_ci_trust import SHA, _evidence, _standing, _task
+from tests.test_stack_advisory import FakeStackingGitOps
+
+CEILING = 0.2
+SLOW = 0.5  # одна операция базы заведомо дольше дедлайна
+
+
+class _Base:
+    """Посредник базы, одну операцию которого можно замедлить."""
+
+    def __init__(self) -> None:
+        self.slow = threading.Event()  # замедлить следующую операцию
+        self.slowed = 0
+        self.started = 0
+        self.finished = 0
+
+
+@pytest.fixture
+async def base(
+    db, db_dsn, monkeypatch
+) -> AsyncIterator[tuple[RemoteConnection, _Base]]:
+    state = _Base()
+    run = db_worker.Session.run
+
+    def slow_run(self: Any, message: dict[str, Any]) -> dict[str, Any]:
+        state.started += 1
+        if state.slow.is_set():
+            state.slow.clear()
+            state.slowed += 1
+            time.sleep(SLOW)
+        result = run(self, message)
+        state.finished += 1
+        return result
+
+    def open_plain(
+        identity: Any, _timeout: int, _read_only: bool
+    ) -> sqlite3.Connection:
+        return sqlite3.connect(
+            identity.path, isolation_level="IMMEDIATE", check_same_thread=False
+        )
+
+    monkeypatch.setattr(db_worker.Session, "run", slow_run)
+    monkeypatch.setattr(db_worker, "database", open_plain)
+    monkeypatch.setattr(
+        db_wire, "peer_credentials", lambda _peer: (999, os.getuid(), os.getgid())
+    )
+    folder = tempfile.mkdtemp(prefix="hp3741", dir="/tmp")  # предел длины пути сокета
+    path = str(Path(folder) / "s")
+    identity = db_worker.DatabaseIdentity.read(os.path.realpath(db_dsn))
+    with db_worker.Worker(path, identity, 200, os.getuid(), os.getgid()) as worker:
+        thread = threading.Thread(target=worker.serve_forever, daemon=True)
+        thread.start()
+        remote = await RemoteConnection.connect(
+            path, read_only=False, worker_uid=os.getuid()
+        )
+        try:
+            yield remote, state
+        finally:
+            await remote.close()
+            await asyncio.to_thread(worker.shutdown)
+            thread.join()
+            shutil.rmtree(folder)
+
+
+async def _usable(remote: RemoteConnection, state: _Base) -> None:
+    assert not remote.outcome_unknown and not remote.closed
+    assert not remote.in_transaction
+    assert state.started == state.finished, "операция с базой прервана"
+    assert (await remote.execute_fetchall("SELECT 1"))[0][0] == 1
+
+
+@pytest.mark.parametrize("slow", ["database", "git"])
+async def test_gate_deadline_keeps_connection(db, base, monkeypatch, slow: str):
+    """AC-1: под дедлайном прохода только git, соединение остаётся рабочим."""
+    remote, state = base
+    ids = [await _task(db) for _ in range(2)]
+    for task_id in ids:
+        await repo.update_task(db, task_id, status="review", branch=f"task-{task_id}/x")
+    await db.commit()
+
+    async def nothing(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(ci_integrity, "ensure_scan", nothing)
+    monkeypatch.setattr("hub.services.review_brief.base_merge_section", nothing)
+    monkeypatch.setattr(ci_trust, "forge_recently_down", lambda: False)
+    monkeypatch.setattr(observations._Deadline.run, "__defaults__", (CEILING,))
+    monkeypatch.setattr(observations, "_refreshed_at", {})
+    monkeypatch.setattr(observations, "_down_until", {})
+    monkeypatch.setattr(observations, "_seen", {}, raising=False)
+    git = FakeStackingGitOps()
+    asked: list[str] = []
+
+    async def probe(branch: str, *_args: Any, **_kwargs: Any) -> bool:
+        asked.append(branch)
+        if slow == "git":
+            await asyncio.Event().wait()
+        return False
+
+    git.branch_contains_unmerged_commits_of = probe  # type: ignore[method-assign]
+    detect = services.detect_branch_stacking
+
+    async def slow_detect(*args: Any, **kwargs: Any) -> Any:
+        if slow == "database":
+            state.slow.set()
+        return await detect(*args, **kwargs)
+
+    monkeypatch.setattr(services, "detect_branch_stacking", slow_detect)
+    with patch.object(plugins, "git_ops", git):
+        await observations.sweep(remote)
+
+    await _usable(remote, state)
+    if slow == "database":
+        assert state.slowed == 2 and len(asked) == 2, "проход оборван медленной базой"
+        assert observations._down_until == {}
+    else:
+        assert len(asked) == 1, "после зависшего git проект уходит в паузу"
+        assert len(observations._down_until) == 1
+
+
+@pytest.mark.parametrize("slow", ["reserve", "write", "github"])
+async def test_ci_trust_deadline_keeps_connection(db, base, monkeypatch, slow: str):
+    """AC-2: дедлайн сверки CI не обрывает SQL, исход записан целиком."""
+    remote, state = base
+    github: FakeGitHub = install_fake_github(monkeypatch)
+    task_id = await _task(db)
+    await store_ci_run_report(db, task_id, **github.attempt(task_id, SHA, run_id="71"))
+    await db.commit()
+    before = await repo.ci_state_version(db, task_id, SHA)
+    monkeypatch.setattr(ci_trust, "REFRESH_DEADLINE_SECONDS", CEILING)
+    if slow == "reserve":
+        state.slow.set()
+    ask = ci_trust._ask_github
+
+    async def asked(*args: Any) -> Any:
+        if slow == "github":
+            await asyncio.Event().wait()
+        answer = await ask(*args)
+        if slow == "write":
+            state.slow.set()
+        return answer
+
+    monkeypatch.setattr(ci_trust, "_ask_github", asked)
+
+    standing = await ci_trust._refresh_guarded(remote, task_id, SHA, False, False, None)
+
+    await _usable(remote, state)
+    assert await repo.ci_state_version(db, task_id, SHA) == before + 1
+    assert (task_id, SHA) not in ci_trust._locks
+    if slow == "github":
+        assert (standing.trust, standing.reason) == ("unverified", "forge_unavailable")
+        assert (await _standing(db, task_id))[:2] == ("unverified", "forge_unavailable")
+        assert (await _evidence(db, task_id))[0] == []
+    else:
+        assert state.slowed == 1
+        assert standing.trust == "verified"
+        assert (await _standing(db, task_id))[:2] == ("verified", "")
+        assert (await _evidence(db, task_id))[0] == [("AC-1", "pass")]

@@ -998,9 +998,10 @@ async def refresh(
     the state version of the commit, asks GitHub, and writes the projection and
     the evidence only if the version is still the one it captured (see
     ``_refresh_locked``). The per-commit ``asyncio.Lock`` below only saves
-    duplicate work inside one process. The whole refresh — the wait for that
-    lock and every call to GitHub — has one deadline; past it the standing is
-    recomputed offline. ``offline`` asks no question of GitHub. Never raises on
+    duplicate work inside one process. The wait for that lock and every call to
+    GitHub share one deadline; past it the standing is recomputed offline. No
+    database operation runs under it (#3741): cancelling one leaves its outcome
+    unknown and the connection unusable. ``offline`` asks no question of GitHub. Never raises on
     a GitHub failure (that is ``forge_unavailable``, not an error).
     """
     head_sha = (head_sha or "").strip()
@@ -1038,14 +1039,18 @@ async def _refresh_guarded(
 ) -> Standing | None:
     lock = _locks.setdefault((task_id, head_sha), asyncio.Lock())
     limit = REFRESH_DEADLINE_SECONDS if deadline is None else deadline
+    until = asyncio.get_running_loop().time() + limit
     reserved: list[int] = []  # the versions the rounds of THIS refresh reserved
     try:
         try:
-            async with asyncio.timeout(limit):
-                async with lock:
-                    return await _refresh_locked(
-                        db, task_id, head_sha, backoff, offline, reserved
-                    )
+            async with asyncio.timeout_at(until):
+                await lock.acquire()
+            try:
+                return await _refresh_locked(
+                    db, task_id, head_sha, backoff, offline, reserved, until
+                )
+            finally:
+                lock.release()
         except TimeoutError:
             log.warning("CI trust refresh of task %s timed out; offline", task_id)
             return await _offline_after_timeout(
@@ -1147,6 +1152,7 @@ async def _refresh_locked(
     backoff: bool,
     offline: bool,
     reserved: list[int],
+    until: float,
 ) -> Standing | None:
     gh_args: dict[str, Any] = {}
     for _round in range(MAX_CHECK_ROUNDS):
@@ -1185,9 +1191,10 @@ async def _refresh_locked(
                 if not r["trust_final"] or r["contract_fp"] != contract.fingerprint
             }
         else:
-            verdicts, runs = await _ask_github(
-                rows, head_sha, gh_args, backoff, contract
-            )
+            async with asyncio.timeout_at(until):
+                verdicts, runs = await _ask_github(
+                    rows, head_sha, gh_args, backoff, contract
+                )
         standing = await _write_round(
             db, task_id, head_sha, version, verdicts, runs, (gh_repo, contract)
         )
