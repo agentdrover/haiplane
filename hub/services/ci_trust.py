@@ -999,11 +999,9 @@ async def refresh(
     the state version of the commit, asks GitHub, and writes the projection and
     the evidence only if the version is still the one it captured (see
     ``_refresh_locked``). The per-commit ``asyncio.Lock`` below only saves
-    duplicate work inside one process. The wait for that lock and every call to
-    GitHub share one deadline; past it the standing is recomputed offline. No
-    database operation runs under it (#3741): cancelling one leaves its outcome
-    unknown and the connection unusable. ``offline`` asks no question of GitHub. Never raises on
-    a GitHub failure (that is ``forge_unavailable``, not an error).
+    duplicate work inside one process. That wait and every call to GitHub share one
+    deadline (no database call does, #3741); past it the standing is recomputed offline.
+    ``offline`` asks GitHub nothing. A GitHub failure is ``forge_unavailable``, not an error.
     """
     head_sha = (head_sha or "").strip()
     if not head_sha:
@@ -1059,16 +1057,10 @@ async def _refresh_guarded(
             finally:
                 lock.release()
         except (TimeoutError, sqlite3.OperationalError) as error:
-            if not isinstance(error, TimeoutError):
-                # A busy database that answered in time is this check's own failure.
-                # One that answered late is a timeout: the winner's record stands.
-                if asyncio.get_running_loop().time() < until:
-                    raise
-            log.warning(
-                "CI trust refresh of task %s timed out (%s); offline",
-                task_id,
-                type(error).__name__,
-            )
+            kind = type(error).__name__  # a late refusal is a timeout too
+            if kind != "TimeoutError" and asyncio.get_running_loop().time() < until:
+                raise
+            log.warning("CI trust of task %s timed out (%s); offline", task_id, kind)
             return await _offline_after_timeout(
                 db, task_id, head_sha, reserved[-1] if reserved else None
             )
@@ -1178,9 +1170,7 @@ async def _refresh_locked(
         # would let an answer computed before their write pass as current.
         _in_time(until)  # a BEGIN that fails late must not fail the winner closed
         async with write_transaction(db):
-            # Asked again once the write lock is held: past the deadline a NEW version
-            # would supersede the refresh that wrote while this one waited (#3741).
-            _in_time(until)
+            _in_time(until)  # a NEW version would supersede who wrote meanwhile
             version = await repo.bump_ci_state_version(db, task_id, head_sha)
         reserved.append(version)
         # The contract is captured HERE, before anything is asked of GitHub, and
@@ -1212,10 +1202,9 @@ async def _refresh_locked(
             }
         else:
             _in_time(until)  # timeout_at would still let the call start
+            asking = _ask_github(rows, head_sha, gh_args, backoff, contract)
             async with asyncio.timeout_at(until):
-                verdicts, runs = await _ask_github(
-                    rows, head_sha, gh_args, backoff, contract
-                )
+                verdicts, runs = await asking
             _in_time(until)  # an answer that beat a late timer is still late
         standing = await _write_round(
             db, task_id, head_sha, version, verdicts, runs, (gh_repo, contract)
@@ -1271,11 +1260,8 @@ async def _write_round(
 
 
 async def _superseded(db: Any, task_id: int, head_sha: str, until: float) -> Standing:
-    """The world kept changing under the check: unconfirmed, evidence withdrawn.
-
-    Only within the deadline: a late loser leaves the winner's record (#3741).
-    """
-    _in_time(until)
+    """The world kept changing under the check: unconfirmed, evidence withdrawn."""
+    _in_time(until)  # a late loser leaves the winner's record (#3741)
     async with write_transaction(db):
         _in_time(until)
         task = dict(await repo.get_task(db, task_id) or {"id": task_id})
