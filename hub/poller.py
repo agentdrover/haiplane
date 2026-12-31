@@ -31,6 +31,7 @@ from hub.services import (
     rework_launch,
     role_orders,
 )
+from hub.services.dispatch_log import extract_agent_summary, extract_review_from_log
 from hub.services.release_deploy_watch import sweep as release_deploy_sweep
 from hub.services.prevention_gate import hold_completion
 from hub.db import connect as db_connect
@@ -214,6 +215,24 @@ async def _handle_missing_job(db, task: dict, *, reason: str) -> None:
     await services.maybe_destroy_vast(db, task)
 
 
+def _outcome_unknown(db: Any) -> bool:
+    """True once an operation on THIS connection lost its reply (#3739).
+
+    The flag decides, not the exception at hand: an inner handler may have
+    swallowed the error or turned it into a timeout. Local SQLite has no flag.
+    """
+    return bool(getattr(db, "outcome_unknown", False))
+
+
+class _OutcomeUnresolved(Exception):
+    """Ends the stage: its connection must not be used until reconciliation."""
+
+
+def _stop_if_unresolved(db: Any) -> None:
+    if _outcome_unknown(db):
+        raise _OutcomeUnresolved
+
+
 @contextlib.asynccontextmanager
 async def _task_isolation(db, stage: str, task_id: Any) -> AsyncIterator[None]:
     """One task's failure must not skip the rest of the sweep (#363 I5, #1069).
@@ -225,13 +244,18 @@ async def _task_isolation(db, stage: str, task_id: Any) -> AsyncIterator[None]:
     exception is swallowed. Sweeps commit their own work (the tick-end rule in
     ``_poll_once``); kept, the next sweep's commit would persist it (a
     generation bump with the status unchanged).
+
+    The one failure it does not isolate is an unknown outcome on ``db``: the
+    next task would use the same connection, so the stage ends here (#3739).
     """
     try:
         yield
     except Exception:
+        _stop_if_unresolved(db)
         log.exception("Poll: %s failed for task #%s — tick continues", stage, task_id)
         if db.in_transaction:
             await db.rollback()
+    _stop_if_unresolved(db)
 
 
 async def _sweep_running_dispatch(db) -> None:
@@ -307,7 +331,7 @@ async def _sweep_running_dispatch(db) -> None:
                 # has_done stays False on purpose: the task goes to
                 # pending_report, the status that exists for exactly this — a
                 # human decides whether the work is done.
-                summary = _extract_agent_summary(
+                summary = extract_agent_summary(
                     plugins.dispatch.job_log_full(task["job_id"])
                 )
                 if summary:
@@ -351,7 +375,7 @@ async def _finish_arbiter(db, task: dict, job: dict, job_status: str) -> None:
     """Server-owned arbiter termination (#422): any terminal state → Decision Gate."""
     summary = (job.get("result_text") or "").strip()
     if not summary:
-        summary = _extract_agent_summary(
+        summary = extract_agent_summary(
             plugins.dispatch.job_log_full(task["review_job_id"])
         )
     reason = "arbiter_job_failed" if job_status == "failed" else "arbitration_finished"
@@ -787,7 +811,7 @@ async def _request_review_fixes(db, task: dict, updates_list: list[dict]) -> Non
     if not review_text:
         full_log = plugins.dispatch.job_log_full(task["review_job_id"])
         if full_log:
-            review_text = _extract_review_from_log(full_log)
+            review_text = extract_review_from_log(full_log)
     if not review_text:
         review_text = (
             "Ревьюер запросил изменения, но конкретные замечания "
@@ -1952,6 +1976,7 @@ async def _sweep_stale_worktrees(db) -> None:
                     task_id, repo=workspace
                 )
             except Exception:  # noqa: BLE001 - one task must not stop the sweep
+                _stop_if_unresolved(db)
                 log.exception("worktree retirement failed for task #%s", task_id)
                 continue
             if removed:
@@ -2191,6 +2216,7 @@ async def _deliver_pair_task(db, task: dict) -> None:
 
         await open_release_for_task(db, task_id)
     except Exception as exc:  # noqa: BLE001 - a cause, not a failure
+        _stop_if_unresolved(db)
         log.warning("release PR not prepared for #%s: %s", task_id, exc)
 
     # #1706: the merge is a fact and the ledger holds it (pipeline_merges);
@@ -2228,6 +2254,7 @@ async def _roll_up_parent_after_delivery(db, task_id: int) -> None:
         await maybe_rollup_parent(db, task_id)
         await db.commit()
     except Exception:  # noqa: BLE001 - the parent_rollup sweep closes it
+        _stop_if_unresolved(db)
         await db.rollback()
         log.exception("Poll: parent rollup after #%d failed — sweep retries", task_id)
 
@@ -2373,6 +2400,7 @@ async def _write_release_note(
         await log_activity(db, kind, summary, detail)
         return True
     except Exception:
+        _stop_if_unresolved(db)
         with contextlib.suppress(Exception):
             await db.rollback()
         log.exception("Poll: release note not written: %s", summary)
@@ -2548,27 +2576,45 @@ async def _poll_running_tasks(app: FastAPI) -> None:
     anything outside the sweeps, proving the loop itself never dies.
     ``CancelledError`` derives from ``BaseException`` and is caught by neither,
     so shutdown still stops the loop at once.
+
+    One state does end it: an unknown outcome on its connection (#3739). A
+    reconnect would act before anyone checked what the lost operation did.
     """
     async with _own_connection(app) as db:
         while True:
             await asyncio.sleep(POLL_INTERVAL)
+            stage = "end of tick"
             try:
-                await _poll_once(db)
+                stage = await _poll_once(db) or stage
             except Exception:
-                log.exception("Poll error")
+                if not _outcome_unknown(db):
+                    log.exception("Poll error")
+            if _outcome_unknown(db):
+                log.critical(
+                    "Poll: STOPPED in %s — outcome of a database operation unknown; "
+                    "reconcile the database and orders before restarting the hub",
+                    stage,
+                )
+                return
 
 
-async def _poll_once(db) -> None:
+async def _poll_once(db) -> str | None:
     """Один проход конвейера: весь ``SWEEPS`` по порядку, каждый — сам за себя.
 
     Упавший проход называется в журнале по имени и не отменяет следующие
     (#1069). Порядок несущий — см. докстроку ``SWEEPS``.
+
+    Возвращает имя прохода, после которого исход операции на ``db`` неизвестен:
+    следующие проходы на этом соединении не начинаются (#3739).
     """
     for sweep in SWEEPS:
         try:
             await sweep.run(db)
         except Exception:
-            log.exception("Poll: sweep %s failed — tick continues", sweep.name)
+            if not _outcome_unknown(db):
+                log.exception("Poll: sweep %s failed — tick continues", sweep.name)
+        if _outcome_unknown(db):
+            return sweep.name
     # Тик не имеет права закончиться внутри транзакции: соединение поллера
     # живёт весь процесс, и открытая транзакция здесь — это write-лок всей
     # базы на всё время сна (#1065 сделал это наблюдаемым: своё соединение,
@@ -2581,53 +2627,7 @@ async def _poll_once(db) -> None:
             "some sweep wrote without committing"
         )
         await db.rollback()
-
-
-def _extract_agent_summary(full_log: str | None) -> str:
-    """Extract a short summary from a dispatch log when the agent didn't call oc-hub update."""
-    if not full_log:
-        return ""
-    import json
-
-    texts: list[str] = []
-    for line in full_log.split("\n"):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if '"text"' in stripped:
-            try:
-                value = stripped.split(":", 1)[1].strip().strip(",")
-                parsed = json.loads(value)
-                if isinstance(parsed, str) and len(parsed) > 30:
-                    texts.append(parsed)
-            except (json.JSONDecodeError, IndexError):
-                pass
-    if texts:
-        return texts[-1][:1500]
-    return ""
-
-
-def _extract_review_from_log(full_log: str) -> str:
-    """Extract reviewer's text from a dispatch log, skipping JSON metadata."""
-    import json
-
-    lines = full_log.split("\n")
-    texts: list[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith('"text"'):
-            try:
-                value = stripped.split(":", 1)[1].strip().strip(",")
-                parsed = json.loads(value)
-                if isinstance(parsed, str) and len(parsed) > 20:
-                    texts.append(parsed)
-            except (json.JSONDecodeError, IndexError):
-                pass
-    if texts:
-        return texts[-1][:2000]
-    return ""
+    return None
 
 
 SESSION_CLEANUP_INTERVAL = 3600  # 1 hour
