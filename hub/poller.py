@@ -238,7 +238,7 @@ async def _task_isolation(db, stage: str, task_id: Any) -> AsyncIterator[None]:
     """
     try:
         yield
-    except Exception:
+    except (Exception, OutcomeUnresolved):  # another connection's loss is ordinary
         stop_if_unresolved(db)
         log.exception("Poll: %s failed for task #%s — tick continues", stage, task_id)
         if db.in_transaction:
@@ -2596,9 +2596,7 @@ async def _poll_once(db) -> str | None:
     for sweep in SWEEPS:
         try:
             await sweep.run(db)
-        except OutcomeUnresolved:
-            return sweep.name
-        except Exception:
+        except (Exception, OutcomeUnresolved):
             if not outcome_unknown(db):
                 log.exception("Poll: sweep %s failed — tick continues", sweep.name)
         if outcome_unknown(db):

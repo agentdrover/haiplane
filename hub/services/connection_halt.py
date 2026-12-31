@@ -8,6 +8,8 @@ it passes those handlers and ends the stage where the reply was lost.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from typing import Any
 
 
@@ -32,19 +34,32 @@ def stop_if_unresolved(db: Any) -> None:
 def halt_on_unknown(db: Any) -> None:
     """Make every operation of this one connection end the stage after a loss.
 
-    ``rollback`` is skipped then: there is no transaction to undo, and raising
-    from a cleanup block would replace the cancellation being cleaned up after.
+    Each public operation is checked at its entrance, so after a loss the
+    connection is not touched at all, not even to build a request. A deadline or
+    a shutdown that cuts an operation short is a loss too: raised in place of the
+    cancellation, ``OutcomeUnresolved`` is not turned into a ``TimeoutError`` the
+    stage would handle, and the loop itself tells a shutdown apart.
+
+    ``rollback`` is skipped then instead: there is no transaction to undo, and
+    cleanup code must be able to finish.
     """
     request = getattr(db, "request", None)
     if request is None:  # local SQLite: a reply cannot be lost
         return
     rollback = db.rollback
 
+    def checked(operation: Callable[..., Any]) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            stop_if_unresolved(db)
+            return operation(*args, **kwargs)
+
+        return call
+
     async def guarded_request(method: str, **parameters: Any) -> dict[str, Any]:
         stop_if_unresolved(db)
         try:
             return await request(method, **parameters)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             if outcome_unknown(db):
                 raise OutcomeUnresolved from None
             raise
@@ -53,5 +68,7 @@ def halt_on_unknown(db: Any) -> None:
         if not outcome_unknown(db):
             await rollback()
 
+    for name in ("execute", "executemany", "execute_fetchall", "commit"):
+        setattr(db, name, checked(getattr(db, name)))
     db.request = guarded_request
     db.rollback = guarded_rollback

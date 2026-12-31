@@ -21,8 +21,9 @@ import pytest
 
 from hub import db_wire, poller
 from hub.db import write_transaction
-from hub.db_remote import DatabaseOperationOutcomeUnknown, RemoteConnection
+from hub.db_remote import RemoteConnection
 from hub.poller import Sweep, _poll_running_tasks, _task_isolation
+from hub.services.connection_halt import halt_on_unknown
 
 SQL_CANARY = "canary_sql_3739"
 PARAM_CANARY = "canary-param-3739"
@@ -92,7 +93,7 @@ class _Bench:
     def __init__(self, worker: _Worker) -> None:
         self.worker = worker
         self.opened: list[RemoteConnection] = []
-        self.local: list[str] = []  # дошло до соединения, включая rollback
+        self.local: list[str] = []  # вошло в методы соединения, до его проверок
         self.closed = 0
         self.issued: list[str] = []
 
@@ -100,24 +101,28 @@ class _Bench:
         db = await RemoteConnection.connect(
             self.worker.path, read_only=False, worker_uid=os.getuid()
         )
-        request = db.request
+        request, close = db.request, db.close
+        public = ("execute", "executemany", "commit", "rollback")
 
-        async def counted(method: str, **parameters: Any) -> dict[str, Any]:
-            self.local.append(method)
+        def counted(name: str, call: Callable[..., Any]) -> Callable[..., Any]:
+            def entered(*args: Any, **kwargs: Any) -> Any:
+                self.local.append(name)
+                return call(*args, **kwargs)
+
+            return entered
+
+        async def counted_request(method: str, **parameters: Any) -> dict[str, Any]:
+            if method not in public:  # эти уже посчитаны на входе
+                self.local.append(method)
             return await request(method, **parameters)
-
-        rollback, close = db.rollback, db.close
-
-        async def counted_rollback() -> None:
-            self.local.append("rollback")
-            await rollback()
 
         async def counted_close() -> None:
             self.closed += 1
             await close()
 
-        db.request = counted  # type: ignore[method-assign]
-        db.rollback = counted_rollback  # type: ignore[method-assign]
+        for name in public:
+            setattr(db, name, counted(name, getattr(db, name)))
+        db.request = counted_request  # type: ignore[method-assign]
         db.close = counted_close  # type: ignore[method-assign]
         self.opened.append(db)
         return db
@@ -270,8 +275,10 @@ async def test_nested_unknown_shutdown(
     async def swallowing(db: Any) -> None:
         for task_id in (1, 2):
             async with _task_isolation(db, "swallowing", task_id):
-                with contextlib.suppress(DatabaseOperationOutcomeUnknown):
+                try:
                     await bench.issue(db)
+                except Exception:  # так ловят штатные стадии
+                    logging.getLogger("hub").warning("stage went on")
 
     async def later(_db: Any) -> None:
         later_ran.append(1)
@@ -321,10 +328,12 @@ async def test_nested_unknown_shutdown(
     assert later_ran == [] and bench.issued == []
 
 
+@pytest.mark.parametrize("guarded", [False, True], ids=["plain", "guarded"])
 async def test_healthy_sweep_isolation(
     bench: _Bench,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    guarded: bool,
 ):
     """AC-3: обычные отказы изолированы, соседний цикл не задет, защита несущая."""
     refusals = iter(["refuse"])
@@ -354,12 +363,18 @@ async def test_healthy_sweep_isolation(
     assert not healthy.outcome_unknown
     assert _stops(caplog) == []
 
-    # Чужое соединение с неизвестным исходом этому циклу не помеха.
+    # Чужое соединение с неизвестным исходом этому циклу не помеха, даже
+    # защищённое: его остановка чужая.
     foreign = await bench.connect()
+    if guarded:
+        halt_on_unknown(foreign)
     foreign.outcome_unknown = True
     tick, enough, count = _drive(TICKS)
 
-    async def touches_foreign(_db: Any) -> None:
+    async def touches_foreign(db: Any) -> None:
+        async with _task_isolation(db, "foreign", 1):
+            await foreign.commit()
+        passed.append(-count[0])
         await foreign.commit()
 
     passed.clear()
@@ -367,7 +382,7 @@ async def test_healthy_sweep_isolation(
     task = _start()
     assert not await _until(task, enough), "чужой признак остановил цикл"
     await _finish(task)
-    assert passed == [1, 2, 3, 4]
+    assert passed == [-1, 1, -2, 2, -3, 3, -4, 4]
     assert _stops(caplog) == []
 
     # Два цикла сразу: потеря у одного не останавливает другой.
@@ -414,18 +429,21 @@ async def test_real_stage_ends_at_the_lost_operation(
     """Штатные стадии ловят Exception внутри себя, но потерю не переживают.
 
     Подтверждение теряется на первой, второй и так далее операции стадии, пока
-    она не пройдёт до конца раньше потери (у длинных стадий — первые сорок).
+    стадия не окажется короче (у длинных стадий — первые сорок).
     """
     lost = 0
     for position in range(1, 41):
         bench.local.clear()
         caplog.clear()
-        fatal: list[str] = []
+        monkeypatch.setattr(poller, "_last_delivery_scan", 0.0)
+        fatal: list[int] = []
 
         def lose(message: dict[str, Any], at: int = position) -> str:
-            if len(bench.local) != at or message["method"] in ("fetch", "rollback"):
+            if len(bench.local) != at:
+                return ""
+            if message["method"] not in db_wire.WRITE_CAPABLE_REQUESTS:
                 return ""  # чтение и откат потерей записи не считаются
-            fatal.append(message["method"])
+            fatal.append(len(_errors(caplog)))
             return "after"
 
         bench.worker.lose = lose
@@ -442,14 +460,17 @@ async def test_real_stage_ends_at_the_lost_operation(
         stopped = await _until(task, ran)
         await _finish(task)
         if not fatal:
-            assert not stopped and lost, "стадия ни разу не обратилась к базе"
-            return
+            assert not stopped
+            if len(bench.local) >= position:
+                continue  # на этой позиции чтение или откат: проверить следующую
+            break
         lost += 1
         assert stopped, f"стадия пережила потерю операции {position}"
         assert len(bench.local) == position, "операции после потери подтверждения"
-        (event,) = _stops(caplog)
-        assert event is _errors(caplog)[-1] and sweep.name in event.getMessage()
-        assert "outcome unknown" not in caplog.text, "отказ соединения в журнале"
+        (event,) = _errors(caplog)[fatal[0] :]  # после потери — одно событие
+        assert event in _stops(caplog) and sweep.name in event.getMessage()
+        assert event.exc_info is None
+    assert lost, "стадия ни разу не обратилась к базе"
 
 
 async def test_swallowed_loss_does_not_reach_the_next_operation(
@@ -459,7 +480,8 @@ async def test_swallowed_loss_does_not_reach_the_next_operation(
     bench.worker.lose = lambda m: "after" if m["method"] == "execute" else ""
 
     async def release(db: Any) -> None:
-        await poller._write_release_note(db, "alert", "s", "d")
+        event = {"project_id": 1, "payload": {}}
+        await poller._write_release_note(db, "alert", "s", "d", event=event)
         bench.issued.append("next release step")
 
     _sweeps(monkeypatch, release)
@@ -490,10 +512,13 @@ async def test_swallowed_loss_does_not_reach_the_next_operation(
     bench.worker.held.clear()
     bench.local.clear()
 
+    tidied: list[int] = []
+
     async def tidying(db: Any) -> None:
         try:
             await db.execute(WRITE, (PARAM_CANARY,))
         finally:
+            tidied.append(1)
             await db.commit()
 
     _sweeps(monkeypatch, tidying)
@@ -503,7 +528,7 @@ async def test_swallowed_loss_does_not_reach_the_next_operation(
         task.cancel()
         await asyncio.wait({task})
     assert task.cancelled(), "завершение стадии подменило отмену"
-    assert bench.local == ["execute"], "завершение обратилось к соединению"
+    assert tidied and bench.local == ["execute"], "завершение обратилось к соединению"
 
 
 @pytest.mark.parametrize("caught", ["in-task", "in-stage", "nowhere"])
@@ -513,14 +538,18 @@ async def test_deadline_loss_without_another_operation(
     caplog: pytest.LogCaptureFixture,
     caught: str,
 ):
-    """Потеря видна только по признаку: дедлайн отдал TimeoutError, базу не трогали."""
+    """Дедлайн посреди операции — потеря, а не тайм-аут: обработчик не начинается."""
     bench.worker.lose = lambda m: "hold" if m["method"] == "execute" else ""
     began: list[int] = []
     later_ran: list[int] = []
 
     async def late(db: Any) -> None:
-        async with asyncio.timeout(0.05):
-            await bench.issue(db)
+        try:
+            async with asyncio.timeout(0.05):
+                await bench.issue(db)
+        except TimeoutError:  # так ci_trust уходит в автономный ответ
+            logging.getLogger("hub").warning("timed out; offline")
+            await db.execute_fetchall(WRITE, (PARAM_CANARY,))
 
     async def stage(db: Any) -> None:
         if caught == "nowhere":
