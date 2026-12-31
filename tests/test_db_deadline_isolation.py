@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import sqlite3
@@ -49,7 +50,7 @@ class _Base:
 
 @pytest.fixture
 async def base(
-    db, db_dsn, monkeypatch
+    db, db_dsn, monkeypatch, request
 ) -> AsyncIterator[tuple[RemoteConnection, _Base]]:
     state = _Base()
     run = db_worker.Session.run
@@ -78,21 +79,23 @@ async def base(
         db_wire, "peer_credentials", lambda _peer: (999, os.getuid(), os.getgid())
     )
     folder = tempfile.mkdtemp(prefix="hp3741", dir="/tmp")  # предел длины пути сокета
+    request.addfinalizer(lambda: shutil.rmtree(folder))
     path = str(Path(folder) / "s")
     identity = db_worker.DatabaseIdentity.read(os.path.realpath(db_dsn))
     with db_worker.Worker(path, identity, 200, os.getuid(), os.getgid()) as worker:
         thread = threading.Thread(target=worker.serve_forever, daemon=True)
         thread.start()
-        remote = await RemoteConnection.connect(
-            path, read_only=False, worker_uid=os.getuid()
-        )
+        remote = None
         try:
+            remote = await RemoteConnection.connect(
+                path, read_only=False, worker_uid=os.getuid()
+            )
             yield remote, state
         finally:
-            await remote.close()
+            if remote is not None:
+                await remote.close()
             await asyncio.to_thread(worker.shutdown)
             thread.join()
-            shutil.rmtree(folder)
 
 
 async def _usable(remote: RemoteConnection, state: _Base) -> None:
@@ -296,3 +299,74 @@ async def test_nothing_is_reserved_or_withdrawn_after_the_deadline(
     assert await repo.ci_state_version(db, task_id, SHA) == won
     assert (await _standing(db, task_id))[:2] == ("verified", "")
     assert (await _evidence(db, task_id))[0] == [("AC-1", "pass")]
+
+
+async def test_a_late_lock_does_not_even_ask_for_the_write_lock(db, base, monkeypatch):
+    """Замок достался после срока: занятая база не снимает чужое подтверждение."""
+    remote, state = base
+    github: FakeGitHub = install_fake_github(monkeypatch)
+    task_id = await _task(db)
+    await store_ci_run_report(db, task_id, **github.attempt(task_id, SHA, run_id="71"))
+    await db.commit()
+    assert (await ci_trust.refresh(db, task_id, SHA)).verified
+    version = await repo.ci_state_version(db, task_id, SHA)
+    begin = ci_trust.write_transaction
+    begun: list[int] = []
+
+    @asynccontextmanager
+    async def busy(connection: Any) -> AsyncIterator[None]:
+        begun.append(1)
+        if len(begun) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        async with begin(connection):
+            yield
+
+    monkeypatch.setattr(ci_trust, "write_transaction", busy)
+    monkeypatch.setattr(ci_trust, "REFRESH_DEADLINE_SECONDS", -1)
+    acquire = asyncio.Lock.acquire
+
+    async def late(lock: asyncio.Lock) -> bool:
+        with contextlib.suppress(asyncio.CancelledError):
+            return await acquire(lock)
+        raise AssertionError("замок свободен, ждать нечего")
+
+    monkeypatch.setattr(asyncio.Lock, "acquire", late)
+    await ci_trust.refresh_quietly(remote, task_id, SHA)
+
+    await _usable(remote, state)
+    assert begun == []
+    assert await repo.ci_state_version(db, task_id, SHA) == version
+    assert (await _standing(db, task_id))[:2] == ("verified", "")
+    assert (await _evidence(db, task_id))[0] == [("AC-1", "pass")]
+
+
+async def test_an_answer_that_beats_the_timer_is_still_late(db, base, monkeypatch):
+    """Ответ сети готов вместе со сроком: петля занята, таймер ещё не сработал."""
+    remote, state = base
+    github: FakeGitHub = install_fake_github(monkeypatch)
+    task_id = await _task(db)
+    await store_ci_run_report(db, task_id, **github.attempt(task_id, SHA, run_id="71"))
+    await db.commit()
+    ask = ci_trust._ask_github
+
+    async def slow(*args: Any) -> Any:
+        answer = await ask(*args)
+        time.sleep(CEILING * 2)  # без await: отмена по таймеру не успевает
+        return answer
+
+    monkeypatch.setattr(ci_trust, "_ask_github", slow)
+    standing = await ci_trust._refresh_guarded(
+        remote, task_id, SHA, False, False, CEILING
+    )
+    await _usable(remote, state)
+    assert standing is not None
+    assert (standing.trust, standing.reason) == ("unverified", "forge_unavailable")
+    assert (await _evidence(db, task_id))[0] == []
+
+    async def late_git() -> str:
+        time.sleep(CEILING)
+        return "clear"
+
+    with pytest.raises(TimeoutError):
+        await observations._Deadline(60).run(late_git, CEILING / 2)
+    assert await observations._Deadline(60).run(late_git, CEILING * 50) == "clear"

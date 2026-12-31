@@ -129,8 +129,12 @@ class _Deadline:
         allowed = min(ceiling, self.left())
         if allowed <= 0:
             raise _OutOfTime
+        until = time.monotonic() + allowed
         async with asyncio.timeout(allowed):
-            return await make()
+            answer = await make()
+        if time.monotonic() >= until:  # петля была занята, таймер не успел
+            raise TimeoutError
+        return answer
 
 
 _down_until: dict[str, float] = {}

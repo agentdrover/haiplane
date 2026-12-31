@@ -1029,6 +1029,12 @@ async def refresh(
     return standing
 
 
+def _in_time(until: float) -> None:
+    """Asked by hand around the database, which no timer may cancel (#3741)."""
+    if asyncio.get_running_loop().time() >= until:
+        raise TimeoutError
+
+
 async def _refresh_guarded(
     db: Any,
     task_id: int,
@@ -1155,17 +1161,16 @@ async def _refresh_locked(
     until: float,
 ) -> Standing | None:
     gh_args: dict[str, Any] = {}
-    clock = asyncio.get_running_loop().time
     for _round in range(MAX_CHECK_ROUNDS):
         # EVERY round reserves a version of its own, atomically, before it asks
         # anything: a round may write only if the database still holds exactly
         # the version it reserved. Adopting the version somebody else moved to
         # would let an answer computed before their write pass as current.
+        _in_time(until)  # a BEGIN that fails late must not fail the winner closed
         async with write_transaction(db):
-            # Asked once the write lock is held: past the deadline a NEW version
+            # Asked again once the write lock is held: past the deadline a NEW version
             # would supersede the refresh that wrote while this one waited (#3741).
-            if clock() >= until:
-                raise TimeoutError
+            _in_time(until)
             version = await repo.bump_ci_state_version(db, task_id, head_sha)
         reserved.append(version)
         # The contract is captured HERE, before anything is asked of GitHub, and
@@ -1196,12 +1201,12 @@ async def _refresh_locked(
                 if not r["trust_final"] or r["contract_fp"] != contract.fingerprint
             }
         else:
-            if clock() >= until:  # timeout_at would still let the call start
-                raise TimeoutError
+            _in_time(until)  # timeout_at would still let the call start
             async with asyncio.timeout_at(until):
                 verdicts, runs = await _ask_github(
                     rows, head_sha, gh_args, backoff, contract
                 )
+            _in_time(until)  # an answer that beat a late timer is still late
         standing = await _write_round(
             db, task_id, head_sha, version, verdicts, runs, (gh_repo, contract)
         )
@@ -1260,9 +1265,9 @@ async def _superseded(db: Any, task_id: int, head_sha: str, until: float) -> Sta
 
     Only within the deadline: a late loser leaves the winner's record (#3741).
     """
+    _in_time(until)
     async with write_transaction(db):
-        if asyncio.get_running_loop().time() >= until:
-            raise TimeoutError
+        _in_time(until)
         task = dict(await repo.get_task(db, task_id) or {"id": task_id})
         await invalidate(db, task, head_sha)
         await repo.set_ci_run_report_trust(
