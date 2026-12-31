@@ -35,6 +35,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -998,10 +999,9 @@ async def refresh(
     the state version of the commit, asks GitHub, and writes the projection and
     the evidence only if the version is still the one it captured (see
     ``_refresh_locked``). The per-commit ``asyncio.Lock`` below only saves
-    duplicate work inside one process. The whole refresh — the wait for that
-    lock and every call to GitHub — has one deadline; past it the standing is
-    recomputed offline. ``offline`` asks no question of GitHub. Never raises on
-    a GitHub failure (that is ``forge_unavailable``, not an error).
+    duplicate work inside one process. That wait and every call to GitHub share one
+    deadline (no database call does, #3741); past it the standing is recomputed offline.
+    ``offline`` asks GitHub nothing. A GitHub failure is ``forge_unavailable``, not an error.
     """
     head_sha = (head_sha or "").strip()
     if not head_sha:
@@ -1028,6 +1028,12 @@ async def refresh(
     return standing
 
 
+def _in_time(until: float) -> None:
+    """Asked by hand around the database, which no timer may cancel (#3741)."""
+    if asyncio.get_running_loop().time() >= until:
+        raise TimeoutError
+
+
 async def _refresh_guarded(
     db: Any,
     task_id: int,
@@ -1038,16 +1044,23 @@ async def _refresh_guarded(
 ) -> Standing | None:
     lock = _locks.setdefault((task_id, head_sha), asyncio.Lock())
     limit = REFRESH_DEADLINE_SECONDS if deadline is None else deadline
+    until = asyncio.get_running_loop().time() + limit
     reserved: list[int] = []  # the versions the rounds of THIS refresh reserved
     try:
         try:
-            async with asyncio.timeout(limit):
-                async with lock:
-                    return await _refresh_locked(
-                        db, task_id, head_sha, backoff, offline, reserved
-                    )
-        except TimeoutError:
-            log.warning("CI trust refresh of task %s timed out; offline", task_id)
+            async with asyncio.timeout_at(until):
+                await lock.acquire()
+            try:
+                return await _refresh_locked(
+                    db, task_id, head_sha, backoff, offline, reserved, until
+                )
+            finally:
+                lock.release()
+        except (TimeoutError, sqlite3.OperationalError) as error:
+            kind = type(error).__name__  # a late refusal is a timeout too
+            if kind != "TimeoutError" and asyncio.get_running_loop().time() < until:
+                raise
+            log.warning("CI trust of task %s timed out (%s); offline", task_id, kind)
             return await _offline_after_timeout(
                 db, task_id, head_sha, reserved[-1] if reserved else None
             )
@@ -1147,6 +1160,7 @@ async def _refresh_locked(
     backoff: bool,
     offline: bool,
     reserved: list[int],
+    until: float,
 ) -> Standing | None:
     gh_args: dict[str, Any] = {}
     for _round in range(MAX_CHECK_ROUNDS):
@@ -1154,7 +1168,9 @@ async def _refresh_locked(
         # anything: a round may write only if the database still holds exactly
         # the version it reserved. Adopting the version somebody else moved to
         # would let an answer computed before their write pass as current.
+        _in_time(until)  # a BEGIN that fails late must not fail the winner closed
         async with write_transaction(db):
+            _in_time(until)  # a NEW version would supersede who wrote meanwhile
             version = await repo.bump_ci_state_version(db, task_id, head_sha)
         reserved.append(version)
         # The contract is captured HERE, before anything is asked of GitHub, and
@@ -1185,15 +1201,17 @@ async def _refresh_locked(
                 if not r["trust_final"] or r["contract_fp"] != contract.fingerprint
             }
         else:
-            verdicts, runs = await _ask_github(
-                rows, head_sha, gh_args, backoff, contract
-            )
+            _in_time(until)  # timeout_at would still let the call start
+            asking = _ask_github(rows, head_sha, gh_args, backoff, contract)
+            async with asyncio.timeout_at(until):
+                verdicts, runs = await asking
+            _in_time(until)  # an answer that beat a late timer is still late
         standing = await _write_round(
             db, task_id, head_sha, version, verdicts, runs, (gh_repo, contract)
         )
         if standing is not None:
             return standing
-    return await _superseded(db, task_id, head_sha)
+    return await _superseded(db, task_id, head_sha, until)
 
 
 async def _write_round(
@@ -1241,9 +1259,11 @@ async def _write_round(
         return replace(standing, forge_down=runs is None, version=version)
 
 
-async def _superseded(db: Any, task_id: int, head_sha: str) -> Standing:
+async def _superseded(db: Any, task_id: int, head_sha: str, until: float) -> Standing:
     """The world kept changing under the check: unconfirmed, evidence withdrawn."""
+    _in_time(until)  # a late loser leaves the winner's record (#3741)
     async with write_transaction(db):
+        _in_time(until)
         task = dict(await repo.get_task(db, task_id) or {"id": task_id})
         await invalidate(db, task, head_sha)
         await repo.set_ci_run_report_trust(

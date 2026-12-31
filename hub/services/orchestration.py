@@ -2806,11 +2806,73 @@ class _UnansweredRows:
         )
 
 
+async def _judge_stacking_candidates(
+    walker: Callable[..., Any],
+    task_id: int,
+    branch: str,
+    candidates: list[tuple[dict[str, Any], str]],
+    base: str,
+    repo_path: str | None,
+    stranded: set[int],
+    terminal: set[int],
+) -> StackAssessment:
+    """The git half of the assessment: no database here, so it may be cancelled."""
+    unanswered = _UnansweredRows()
+    # #1186 round 2: a match that says "the OTHER branch stands on ME" is
+    # benign — but only for that pair. The walk answers with the first match
+    # it finds, and while every match meant a refusal that was safe: order
+    # could not change the outcome. The moment one shape started meaning
+    # "merge", first-match became a way to merge without looking at the rest.
+    # Three tasks D <- X <- C, X delivering: if C's row comes first (rows are
+    # ordered by id, and id does not track git topology) X reads "I am the
+    # base", merges, and carries D's unmerged commits under its own number —
+    # the incident this whole condition exists to prevent, re-entered through
+    # its own fix. So a benign match is REMEMBERED and the walk continues; it
+    # stands only if nothing dangerous is found anywhere.
+    benign: StackAssessment | None = None
+    async for other, other_branch, result in _walk_stacking_candidates(
+        walker, task_id, branch, candidates, base, repo_path
+    ):
+        if result is None:
+            # The probe raised. Not an answer either — and not a verdict about
+            # the rows it never reached, which is why the walk goes on.
+            unanswered.raised(other_branch)
+            continue
+        if result.outcome is StackProbeOutcome.stacked:
+            other_id = other["id"]
+            other_status = other.get("status") or ""
+            relation = await _stack_ancestry(task_id, branch, other_branch, repo_path)
+            found = StackAssessment(
+                outcome=STACK_STACKED,
+                reason=result.reason,
+                base_task_id=other_id,
+                base_task_branch=other_branch,
+                base_task_status=other_status,
+                relation=relation,
+                base_can_deliver_itself=other_id not in stranded | terminal,
+                base_delivery_state=other.get("delivery_state") or "",
+                message=_stacking_message(
+                    relation, branch, other_branch, other_id, other_status, base
+                ),
+            )
+            if relation == git_ops_mod.STACK_ANCESTRY_HEAD_IS_ANCESTOR:
+                benign = benign or found
+                continue
+            return found
+        if result.outcome is not StackProbeOutcome.clear:
+            unanswered.file(other, other_branch, result, stranded, terminal)
+    answer = unanswered.best(benign)
+    if answer is not None:
+        return answer
+    return StackAssessment(outcome=STACK_CLEAR, reason="no_unmerged_branch_shares")
+
+
 async def assess_branch_stacking(
     db: aiosqlite.Connection,
     task_id: int,
     branch: str,
     statuses: list[str] | None = None,
+    net: Callable[..., Any] | None = None,
 ) -> StackAssessment:
     """Is ``branch`` stacked on another task's unmerged branch — or unknown (#1186)?
 
@@ -2835,6 +2897,9 @@ async def assess_branch_stacking(
     #1183's number. The order is deliberate — a single ``unknown`` anywhere in
     the walk outranks the ``clear`` verdicts around it, because one branch we
     could not look at is exactly the one that might be underneath us.
+
+    ``net`` (#3741) runs the git half under the caller's deadline; the database
+    is read before it and is never cancelled.
     """
     branch = (branch or "").strip()
     if not branch:
@@ -2884,19 +2949,6 @@ async def assess_branch_stacking(
             db, exclude_task_id=task_id, statuses=statuses or STACK_ADVISORY_STATUSES
         )
     )
-    unanswered = _UnansweredRows()
-    # #1186 round 2: a match that says "the OTHER branch stands on ME" is
-    # benign — but only for that pair. The walk answers with the first match
-    # it finds, and while every match meant a refusal that was safe: order
-    # could not change the outcome. The moment one shape started meaning
-    # "merge", first-match became a way to merge without looking at the rest.
-    # Three tasks D <- X <- C, X delivering: if C's row comes first (rows are
-    # ordered by id, and id does not track git topology) X reads "I am the
-    # base", merges, and carries D's unmerged commits under its own number —
-    # the incident this whole condition exists to prevent, re-entered through
-    # its own fix. So a benign match is REMEMBERED and the walk continues; it
-    # stands only if nothing dangerous is found anywhere.
-    benign: StackAssessment | None = None
     # The rows worth asking git about, settled BEFORE any git call (#1205): a row
     # with no branch or our own, and a row of another project. Another project is
     # another REPOSITORY, so its branch names mean nothing here: probing one would
@@ -2915,47 +2967,19 @@ async def assess_branch_stacking(
             continue
         candidates.append((other, other_branch))
 
-    async for other, other_branch, result in _walk_stacking_candidates(
-        walker, task_id, branch, candidates, base, repo_path
-    ):
-        if result is None:
-            # The probe raised. Not an answer either — and not a verdict about
-            # the rows it never reached, which is why the walk goes on.
-            unanswered.raised(other_branch)
-            continue
-        if result.outcome is StackProbeOutcome.stacked:
-            other_id = other["id"]
-            other_status = other.get("status") or ""
-            relation = await _stack_ancestry(task_id, branch, other_branch, repo_path)
-            found = StackAssessment(
-                outcome=STACK_STACKED,
-                reason=result.reason,
-                base_task_id=other_id,
-                base_task_branch=other_branch,
-                base_task_status=other_status,
-                relation=relation,
-                base_can_deliver_itself=other_id not in stranded | terminal,
-                base_delivery_state=other.get("delivery_state") or "",
-                message=_stacking_message(
-                    relation, branch, other_branch, other_id, other_status, base
-                ),
-            )
-            if relation == git_ops_mod.STACK_ANCESTRY_HEAD_IS_ANCESTOR:
-                benign = benign or found
-                continue
-            return found
-        if result.outcome is not StackProbeOutcome.clear:
-            unanswered.file(other, other_branch, result, stranded, terminal)
-    answer = unanswered.best(benign)
-    if answer is not None:
-        return answer
-    return StackAssessment(outcome=STACK_CLEAR, reason="no_unmerged_branch_shares")
+    async def judge() -> StackAssessment:
+        return await _judge_stacking_candidates(
+            walker, task_id, branch, candidates, base, repo_path, stranded, terminal
+        )
+
+    return await (judge() if net is None else net(judge))
 
 
 async def detect_branch_stacking(
     db: aiosqlite.Connection,
     task_id: int,
     branch: str,
+    net: Callable[..., Any] | None = None,
 ) -> dict[str, Any] | None:
     """Advisory branch-stacking detection at submission time (#438).
 
@@ -2968,7 +2992,7 @@ async def detect_branch_stacking(
     Advisory by design: a stack can be a deliberate decision, so this never
     blocks and never raises.
     """
-    assessment = await assess_branch_stacking(db, task_id, branch)
+    assessment = await assess_branch_stacking(db, task_id, branch, net=net)
     advisory = assessment.as_advisory()
     # #1913: за этот ответ заплачено сетью — показ скажет его с возрастом.
     # Запоминается и «спросили, ответа не было» — с причиной: иначе показ
