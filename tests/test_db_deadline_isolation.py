@@ -348,9 +348,11 @@ async def test_an_answer_that_beats_the_timer_is_still_late(db, base, monkeypatc
     await store_ci_run_report(db, task_id, **github.attempt(task_id, SHA, run_id="71"))
     await db.commit()
     ask = ci_trust._ask_github
+    answered: list[int] = []
 
     async def slow(*args: Any) -> Any:
         answer = await ask(*args)
+        answered.append(1)
         time.sleep(CEILING * 2)  # без await: отмена по таймеру не успевает
         return answer
 
@@ -359,7 +361,7 @@ async def test_an_answer_that_beats_the_timer_is_still_late(db, base, monkeypatc
         remote, task_id, SHA, False, False, CEILING
     )
     await _usable(remote, state)
-    assert standing is not None
+    assert standing is not None and answered == [1]
     assert (standing.trust, standing.reason) == ("unverified", "forge_unavailable")
     assert (await _evidence(db, task_id))[0] == []
 
@@ -370,3 +372,54 @@ async def test_an_answer_that_beats_the_timer_is_still_late(db, base, monkeypatc
     with pytest.raises(TimeoutError):
         await observations._Deadline(60).run(late_git, CEILING / 2)
     assert await observations._Deadline(60).run(late_git, CEILING * 50) == "clear"
+
+
+@pytest.mark.parametrize("late", [True, False], ids=["after", "before"])
+@pytest.mark.parametrize("position", [1, 2], ids=["reserve", "write"])
+async def test_a_busy_database_withdraws_evidence_only_within_the_deadline(
+    db, base, monkeypatch, position: int, late: bool
+):
+    """BEGIN начат в срок и отказал: поздно — чужая запись цела, вовремя — отказ."""
+    remote, state = base
+    github: FakeGitHub = install_fake_github(monkeypatch)
+    task_id = await _task(db)
+    await store_ci_run_report(db, task_id, **github.attempt(task_id, SHA, run_id="71"))
+    await db.commit()
+    begin = ci_trust.write_transaction
+    begun: list[int] = []
+    loop = asyncio.get_running_loop()
+    skew: list[float] = [0.0]
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + skew[0])
+
+    @asynccontextmanager
+    async def busy(connection: Any) -> AsyncIterator[None]:
+        if connection is remote:
+            begun.append(1)
+            if len(begun) == position:
+                assert (await ci_trust.refresh(db, task_id, SHA)).verified  # победитель
+                skew[0] = ci_trust.REFRESH_DEADLINE_SECONDS * 2 if late else 0.0
+                raise sqlite3.OperationalError("database is locked")
+        async with begin(connection):
+            yield
+
+    monkeypatch.setattr(ci_trust, "write_transaction", busy)
+    monkeypatch.setattr(ci_trust, "_locks", _NoLocks())
+    await ci_trust.refresh_quietly(remote, task_id, SHA)
+
+    await _usable(remote, state)
+    assert len(begun) >= position
+    trust, reason = (await _standing(db, task_id))[:2]
+    if late:
+        assert (trust, reason) == ("verified", "")
+        assert (await _evidence(db, task_id))[0] == [("AC-1", "pass")]
+    else:
+        assert (trust, reason) == ("unverified", "check_failed")
+        assert (await _evidence(db, task_id))[0] == []
+
+
+class _NoLocks(dict[Any, asyncio.Lock]):
+    """Победитель — другой процесс: замок этого процесса его не держит."""
+
+    def setdefault(self, _key: Any, default: Any = None) -> Any:
+        return default

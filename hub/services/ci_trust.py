@@ -35,6 +35,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -1057,8 +1058,17 @@ async def _refresh_guarded(
                 )
             finally:
                 lock.release()
-        except TimeoutError:
-            log.warning("CI trust refresh of task %s timed out; offline", task_id)
+        except (TimeoutError, sqlite3.OperationalError) as error:
+            if not isinstance(error, TimeoutError):
+                # A busy database that answered in time is this check's own failure.
+                # One that answered late is a timeout: the winner's record stands.
+                if asyncio.get_running_loop().time() < until:
+                    raise
+            log.warning(
+                "CI trust refresh of task %s timed out (%s); offline",
+                task_id,
+                type(error).__name__,
+            )
             return await _offline_after_timeout(
                 db, task_id, head_sha, reserved[-1] if reserved else None
             )
