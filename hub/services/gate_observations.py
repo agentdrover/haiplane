@@ -129,8 +129,12 @@ class _Deadline:
         allowed = min(ceiling, self.left())
         if allowed <= 0:
             raise _OutOfTime
+        until = time.monotonic() + allowed
         async with asyncio.timeout(allowed):
-            return await make()
+            answer = await make()
+        if time.monotonic() >= until:  # петля была занята, таймер не успел
+            raise TimeoutError
+        return answer
 
 
 _down_until: dict[str, float] = {}
@@ -192,11 +196,8 @@ async def sweep(db: Any) -> None:
                     continue
             await ci_integrity.ensure_scan(db, task_id, net=deadline.run)
             await base_merge_section(db, view, net=deadline.run)
-            # Стыковка — много вызовов с чтениями базы внутри: она идёт целиком
-            # через дедлайн (запись в ней — только в памяти процесса).
-            await deadline.run(
-                lambda: services.detect_branch_stacking(db, task_id, branch)
-            )
+            # Под дедлайн стыковка ставит только обход веток в git (#3741).
+            await services.detect_branch_stacking(db, task_id, branch, net=deadline.run)
         except _OutOfTime:
             return  # пометка остаётся: задачи за ней не голодают, эта вернётся через 5 мин
         except TimeoutError:

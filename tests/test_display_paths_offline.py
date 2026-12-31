@@ -583,14 +583,7 @@ async def test_the_deadline_wraps_only_the_network_not_the_database(
     """Таймаут ставится на сетевые вызовы; чтения базы (контекст проекта) снаружи него."""
     from hub.services import gate_observations
 
-    from hub import services
-
     await _world(client, db, monkeypatch)
-    # Стыковка по решению (#1913) идёт целиком под дедлайном, с чтением базы
-    # внутри, — здесь проверяются остальные шаги, поэтому она заглушена.
-    monkeypatch.setattr(
-        services, "detect_branch_stacking", AsyncMock(return_value=None)
-    )
     gate_observations._refreshed_at.clear()
     inside: list[str] = []
     original = gate_observations._Deadline.run
@@ -669,11 +662,10 @@ async def test_a_timeout_is_not_recorded_as_an_observation(
 async def test_stacking_in_the_sweep_runs_under_the_deadline(
     client, db: aiosqlite.Connection, monkeypatch
 ):
-    """Стыковка в проходе идёт через дедлайн: зависшая — откат по проекту, не зависание тика."""
+    """Обход веток в git идёт через дедлайн: зависший — откат по проекту, не зависание тика."""
     import asyncio
 
-    from hub import services
-    from hub.services import gate_observations
+    from hub.services import gate_observations, orchestration
 
     await _world(client, db, monkeypatch)
 
@@ -683,7 +675,7 @@ async def test_stacking_in_the_sweep_runs_under_the_deadline(
         entered.append("stacking")
         await asyncio.sleep(5)
 
-    monkeypatch.setattr(services, "detect_branch_stacking", slow)
+    monkeypatch.setattr(orchestration, "_judge_stacking_candidates", slow)
     monkeypatch.setattr(gate_observations, "CALL_CEILING_SECONDS", 0.05)
     monkeypatch.setattr(
         gate_observations._Deadline.run,
