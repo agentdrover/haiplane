@@ -31,6 +31,14 @@ from hub.services import (
     rework_launch,
     role_orders,
 )
+from hub.services.connection_halt import (
+    OutcomeUnresolved,
+    halt_on_unknown,
+    outcome_unknown,
+    pass_cancellation,
+    stop_if_unresolved,
+)
+from hub.services.dispatch_log import extract_agent_summary, extract_review_from_log
 from hub.services.release_deploy_watch import sweep as release_deploy_sweep
 from hub.services.prevention_gate import hold_completion
 from hub.db import connect as db_connect
@@ -225,13 +233,19 @@ async def _task_isolation(db, stage: str, task_id: Any) -> AsyncIterator[None]:
     exception is swallowed. Sweeps commit their own work (the tick-end rule in
     ``_poll_once``); kept, the next sweep's commit would persist it (a
     generation bump with the status unchanged).
+
+    The one failure it does not isolate is an unknown outcome on ``db``: the
+    next task would use the same connection, so the stage ends here (#3739).
     """
     try:
         yield
-    except Exception:
+    except (Exception, OutcomeUnresolved) as error:
+        stop_if_unresolved(db)  # another connection's loss is an ordinary failure
+        pass_cancellation(error)
         log.exception("Poll: %s failed for task #%s — tick continues", stage, task_id)
         if db.in_transaction:
             await db.rollback()
+    stop_if_unresolved(db)
 
 
 async def _sweep_running_dispatch(db) -> None:
@@ -307,7 +321,7 @@ async def _sweep_running_dispatch(db) -> None:
                 # has_done stays False on purpose: the task goes to
                 # pending_report, the status that exists for exactly this — a
                 # human decides whether the work is done.
-                summary = _extract_agent_summary(
+                summary = extract_agent_summary(
                     plugins.dispatch.job_log_full(task["job_id"])
                 )
                 if summary:
@@ -351,7 +365,7 @@ async def _finish_arbiter(db, task: dict, job: dict, job_status: str) -> None:
     """Server-owned arbiter termination (#422): any terminal state → Decision Gate."""
     summary = (job.get("result_text") or "").strip()
     if not summary:
-        summary = _extract_agent_summary(
+        summary = extract_agent_summary(
             plugins.dispatch.job_log_full(task["review_job_id"])
         )
     reason = "arbiter_job_failed" if job_status == "failed" else "arbitration_finished"
@@ -787,7 +801,7 @@ async def _request_review_fixes(db, task: dict, updates_list: list[dict]) -> Non
     if not review_text:
         full_log = plugins.dispatch.job_log_full(task["review_job_id"])
         if full_log:
-            review_text = _extract_review_from_log(full_log)
+            review_text = extract_review_from_log(full_log)
     if not review_text:
         review_text = (
             "Ревьюер запросил изменения, но конкретные замечания "
@@ -2548,27 +2562,48 @@ async def _poll_running_tasks(app: FastAPI) -> None:
     anything outside the sweeps, proving the loop itself never dies.
     ``CancelledError`` derives from ``BaseException`` and is caught by neither,
     so shutdown still stops the loop at once.
+
+    One state does end it: an unknown outcome on its connection (#3739). A
+    reconnect would act before anyone checked what the lost operation did.
     """
     async with _own_connection(app) as db:
-        while True:
-            await asyncio.sleep(POLL_INTERVAL)
-            try:
-                await _poll_once(db)
-            except Exception:
-                log.exception("Poll error")
+        with halt_on_unknown(db):
+            while True:
+                await asyncio.sleep(POLL_INTERVAL)
+                stage = "end of tick"
+                try:
+                    stage = await _poll_once(db) or stage
+                except Exception:
+                    log.exception("Poll error")
+                if outcome_unknown(db):
+                    log.critical(
+                        "Poll: STOPPED in %s — outcome of a database operation unknown; "
+                        "reconcile the database and orders before restarting the hub",
+                        stage,
+                    )
+                    if (me := asyncio.current_task()) and me.cancelling():
+                        raise asyncio.CancelledError  # shutdown lost the reply itself
+                    return
 
 
-async def _poll_once(db) -> None:
+async def _poll_once(db) -> str | None:
     """Один проход конвейера: весь ``SWEEPS`` по порядку, каждый — сам за себя.
 
     Упавший проход называется в журнале по имени и не отменяет следующие
     (#1069). Порядок несущий — см. докстроку ``SWEEPS``.
+
+    Возвращает имя прохода, после которого исход операции на ``db`` неизвестен:
+    следующие проходы на этом соединении не начинаются (#3739).
     """
     for sweep in SWEEPS:
         try:
             await sweep.run(db)
-        except Exception:
-            log.exception("Poll: sweep %s failed — tick continues", sweep.name)
+        except (Exception, OutcomeUnresolved) as error:
+            if not outcome_unknown(db):
+                pass_cancellation(error)
+                log.exception("Poll: sweep %s failed — tick continues", sweep.name)
+        if outcome_unknown(db):
+            return sweep.name
     # Тик не имеет права закончиться внутри транзакции: соединение поллера
     # живёт весь процесс, и открытая транзакция здесь — это write-лок всей
     # базы на всё время сна (#1065 сделал это наблюдаемым: своё соединение,
@@ -2581,53 +2616,7 @@ async def _poll_once(db) -> None:
             "some sweep wrote without committing"
         )
         await db.rollback()
-
-
-def _extract_agent_summary(full_log: str | None) -> str:
-    """Extract a short summary from a dispatch log when the agent didn't call oc-hub update."""
-    if not full_log:
-        return ""
-    import json
-
-    texts: list[str] = []
-    for line in full_log.split("\n"):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if '"text"' in stripped:
-            try:
-                value = stripped.split(":", 1)[1].strip().strip(",")
-                parsed = json.loads(value)
-                if isinstance(parsed, str) and len(parsed) > 30:
-                    texts.append(parsed)
-            except (json.JSONDecodeError, IndexError):
-                pass
-    if texts:
-        return texts[-1][:1500]
-    return ""
-
-
-def _extract_review_from_log(full_log: str) -> str:
-    """Extract reviewer's text from a dispatch log, skipping JSON metadata."""
-    import json
-
-    lines = full_log.split("\n")
-    texts: list[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith('"text"'):
-            try:
-                value = stripped.split(":", 1)[1].strip().strip(",")
-                parsed = json.loads(value)
-                if isinstance(parsed, str) and len(parsed) > 20:
-                    texts.append(parsed)
-            except (json.JSONDecodeError, IndexError):
-                pass
-    if texts:
-        return texts[-1][:2000]
-    return ""
+    return None
 
 
 SESSION_CLEANUP_INTERVAL = 3600  # 1 hour
