@@ -15,6 +15,10 @@
   с любого из них, а грязный отчёт между ними — сомнение в переносе;
 * то же для каждого добавленного узла, транзитивно.
 
+Счёт провайдера узла — его собственный; у копии переноса — счёт корня; у
+непривязанного отчёта вспомогательного прохода — счёт оплаченного заказа, в
+окне которого он записан (#3755, ``report_binding.covering_bill``).
+
 Что угодно неопределённое — не «чисто», а ``UnreadableReport``: источник не
 найден, чужой, не из более раннего поколения (так же отсекаются самоссылка и
 цикл), ссылка не число, раздел нечитаем, узлов больше ``MAX_NODES``. Каждый
@@ -35,6 +39,7 @@ import aiosqlite
 from hub import repository as repo
 from hub.db import fetchall
 from hub.models import MachineReviewView
+from hub.services import report_binding
 
 #: Защита показа: справка строится на каждый рендер, граф не должен расти без меры.
 MAX_NODES = 200
@@ -216,6 +221,21 @@ def _view_of(rows: dict[int, dict[str, Any]], row: dict[str, Any]) -> MachineRev
         raise UnreadableReport(report_id, "отчёт не разобрался") from exc
 
 
+async def _take_order_bill(db: aiosqlite.Connection, row: dict[str, Any]) -> None:
+    """Отчёт вспомогательного прохода читается со счётом своего заказа (#3755).
+
+    Своего счёта у него нет: провайдер считает агента целиком, и число пишется
+    заказу и привязанному к нему отчёту. Копия переноса сюда не попадает — её
+    счёт берётся у корня (``_root_tokens``), а корень проходит здесь сам.
+    """
+    tokens = row.get("provider_tokens")
+    if link_of(row) is not None or (isinstance(tokens, int) and tokens > 0):
+        return
+    bill = await report_binding.covering_bill(db, row)
+    if bill:
+        row["provider_tokens"] = bill
+
+
 async def provenance_graph(
     db: aiosqlite.Connection, task: dict[str, Any]
 ) -> list[Node]:
@@ -227,6 +247,8 @@ async def provenance_graph(
         walk.add(dict(row), ROLE_CURRENT)
     while walk.todo:
         await walk.expand(walk.todo.pop())
+    for row in walk.rows.values():
+        await _take_order_bill(db, row)
     return [
         Node(
             _view_of(walk.rows, walk.rows[i]),

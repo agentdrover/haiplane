@@ -28,6 +28,7 @@ from hub.services import decision_brief, report_provenance
 from hub.services.accept_proof import prove_accept
 from hub.services.finding_identity import unresolved_uids
 from scripts import review_eval as ev
+from tests import test_accept_proof as proof_cases
 from tests.test_decision_brief_whitelist import _task, observe_tip
 
 ACCEPT = "Принять"
@@ -1128,3 +1129,50 @@ async def test_the_event_names_the_generation_the_verdict_was_written_on(
         json.loads(events[-1][0])["submission_generation"]
         == (task["review_verdict_generation"])
     )
+
+
+@pytest.mark.parametrize(
+    "stranger", ["reviewer", "generation", "task", "unknown", "other_order"]
+)
+async def test_bill_does_not_cross_reviewer_or_generation(
+    client, db: aiosqlite.Connection, monkeypatch, stranger: str
+):
+    """AC-3 #3755: счёт заказа покрывает только отчёты ЕГО ревьюера, сдачи и поколения."""
+    task_id, ids = await _task(client, db, monkeypatch, f"bill-{stranger}", 2)
+    auxiliary, final = ids
+    generation = int((await repo.get_task(db, task_id))["submission_generation"])
+    if stranger == "reviewer":
+        await proof_cases._order(db, task_id, bound=final)
+    elif stranger == "generation":
+        await proof_cases._order(db, task_id, bound=final, generation=generation + 1)
+    elif stranger == "task":
+        other, _ = await _task(client, db, monkeypatch, "bill-other-task", 1)
+        order = await proof_cases._order(db, other, bound=None, generation=generation)
+        await db.execute(
+            "UPDATE machine_reviews SET dispatch_id=? WHERE id=?", (order, final)
+        )
+    elif stranger == "unknown":
+        # Заказ не знает своего ревьюера, отчёт не знает своего: связи нет.
+        await proof_cases._order(db, task_id, bound=final, principal=None)
+    else:
+        await proof_cases._order(db, task_id, bound=final)
+    await proof_cases._unbilled(db, auxiliary)
+    if stranger == "other_order":
+        # #1025: отчёт отвечает СВОЕМУ заказу, а тот не оплачен; счёт соседнего
+        # заказа того же ревьюера на него не переносится.
+        await proof_cases._order(db, task_id, bound=auxiliary, tokens=None)
+    if stranger == "reviewer":
+        await db.execute(
+            "UPDATE machine_reviews SET principal_id=7 WHERE id=?", (auxiliary,)
+        )
+    elif stranger == "unknown":
+        await db.execute(
+            "UPDATE machine_reviews SET principal_id=NULL WHERE id=?", (auxiliary,)
+        )
+    await db.commit()
+
+    assert await proof_cases._bill_risk(db, task_id)
+    task = dict(await repo.get_task(db, task_id) or {})
+    proof, blockers, _ = await prove_accept(db, task)
+    assert proof is None
+    assert any(proof_cases.NO_BILL in blocker.risk for blocker in blockers)

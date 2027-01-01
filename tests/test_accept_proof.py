@@ -411,3 +411,128 @@ async def test_completed_without_delivery_data_does_not_claim_a_merge(
     got = await _build(db, await _completed(db))
     assert got["recommend"]["action"] == "Проверить"
     assert "влит" not in (got["happened"] + " ".join(got["recommend"]["why"])).lower()
+
+
+async def _order(
+    db: aiosqlite.Connection,
+    task_id: int,
+    *,
+    bound: int | None,
+    tokens: int | None = 600_000,
+    principal: int | None = 9,
+    generation: int | None = None,
+    placed: str = "-1 hour",
+) -> int:
+    """Заказ ревью по текущей сдаче; ``bound`` — отчёт, привязанный к нему (#1946)."""
+    task = dict(await repo.get_task(db, task_id) or {})
+    order = await repo.create_review_dispatch(
+        db,
+        task_id=task_id,
+        submission_generation=(
+            int(task["submission_generation"]) if generation is None else generation
+        ),
+        agent_id="bc-paid",
+        run_id="run-paid",
+        model="grok-4.7",
+        reviewer_principal_id=principal,
+    )
+    await db.execute(
+        "UPDATE review_dispatches SET status='done', provider_tokens=?, "
+        "created_at=datetime('now', ?) WHERE id=?",
+        (tokens, placed, order),
+    )
+    if bound is not None:
+        await db.execute(
+            "UPDATE machine_reviews SET dispatch_id=? WHERE id=?", (order, bound)
+        )
+    await db.commit()
+    return order
+
+
+async def _unbilled(db: aiosqlite.Connection, report_id: int) -> None:
+    await db.execute(
+        "UPDATE machine_reviews SET provider_tokens=NULL, dispatch_id=NULL WHERE id=?",
+        (report_id,),
+    )
+    await db.commit()
+
+
+NO_BILL = "Провайдер не подтвердил работу ревьюера"
+
+
+async def _bill_risk(db: aiosqlite.Connection, task_id: int) -> bool:
+    task = dict(await repo.get_task(db, task_id) or {})
+    brief = await decision_brief.build(db, task)
+    return NO_BILL in json.dumps(brief, ensure_ascii=False, default=str)
+
+
+async def test_paid_order_covers_its_auxiliary_reports(
+    client, db: aiosqlite.Connection, monkeypatch
+):
+    """AC-1 #3755: вспомогательные отчёты оплаченного заказа не дают риска «нет счёта».
+
+    Так легла сдача #3752 на A11: один ревьюер, один заказ, три отчёта; к заказу
+    привязан последний, счёт заказа записан ему, а отчёт вспомогательного
+    прохода остался без счёта и дал высокий риск.
+    """
+    task_id, ids = await _task(client, db, monkeypatch, "ap-paid-order", 3)
+    first, second, final = ids
+    await _order(db, task_id, bound=final)
+    await _unbilled(db, first)
+    await _unbilled(db, second)
+
+    assert not await _bill_risk(db, task_id)
+    assert await _action(db, task_id) == ACCEPT
+
+
+@pytest.mark.parametrize(
+    "case", ["no_order", "unpaid_order", "order_without_its_report", "report_earlier"]
+)
+async def test_report_without_paid_order_still_blocks(
+    client, db: aiosqlite.Connection, monkeypatch, case: str
+):
+    """AC-2 #3755: без доказанной связи с оплаченным заказом риск остаётся высоким."""
+    task_id, ids = await _task(client, db, monkeypatch, f"ap-bill-{case}", 2)
+    auxiliary, final = ids
+    if case == "unpaid_order":
+        await _order(db, task_id, bound=final, tokens=None)
+    elif case == "order_without_its_report":
+        await _order(db, task_id, bound=None)
+    elif case == "report_earlier":
+        # Отчёт записан до заказа: работой по этому заказу он быть не может.
+        await _order(db, task_id, bound=final, placed="+1 hour")
+    await _unbilled(db, auxiliary)
+
+    assert await _bill_risk(db, task_id)
+    assert await _action(db, task_id) != ACCEPT
+
+
+async def test_a_report_after_the_orders_own_report_is_not_covered(
+    client, db: aiosqlite.Connection, monkeypatch
+):
+    """Окно заказа закрывает его привязанный отчёт: поздний отчёт — уже не его проход."""
+    task_id, ids = await _task(client, db, monkeypatch, "ap-bill-late", 2)
+    final, late = ids
+    await _order(db, task_id, bound=final)
+    await _unbilled(db, late)
+
+    assert await _bill_risk(db, task_id)
+    assert await _action(db, task_id) != ACCEPT
+
+
+async def test_a_carried_auxiliary_report_keeps_the_bill_of_its_order(
+    client, db: aiosqlite.Connection, monkeypatch
+):
+    """Перенос на пересдачу берёт счёт у корня, а корень — у заказа своего поколения."""
+    task_id, ids = await _task(client, db, monkeypatch, "ap-paid-carried", 2)
+    auxiliary, final = ids
+    task = dict(await repo.get_task(db, task_id) or {})
+    before = int(task["submission_generation"]) - 1
+    await _carry(db, task_id, auxiliary)
+    await _carry(db, task_id, final)
+    await _order(db, task_id, bound=final, generation=before)
+    await _unbilled(db, auxiliary)
+    await _approved(db, task_id, before)
+
+    assert not await _bill_risk(db, task_id)
+    assert await _action(db, task_id) == ACCEPT
