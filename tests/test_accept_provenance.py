@@ -1131,43 +1131,61 @@ async def test_the_event_names_the_generation_the_verdict_was_written_on(
     )
 
 
-@pytest.mark.parametrize(
-    "stranger", ["reviewer", "generation", "task", "unknown", "other_order"]
-)
+#: AC-3 #3755: чем заказ чужой отчёту — правки строк поверх «заказ оплачен, его
+#: отчёт привязан». Каждый случай нарушает РОВНО ОДНО условие ``covering_bill``.
+_STRANGERS = {
+    # отчёт другого ревьюера
+    "reviewer": ["UPDATE machine_reviews SET principal_id=7 WHERE id=:aux"],
+    # заказ не знает своего ревьюера, отчёт не знает своего: связи нет
+    "unknown": [
+        "UPDATE review_dispatches SET reviewer_principal_id=NULL WHERE id=:order",
+        "UPDATE machine_reviews SET principal_id=NULL WHERE id=:aux",
+    ],
+    # заказ со своим отчётом — другого поколения
+    "generation": [
+        "UPDATE review_dispatches SET submission_generation=:next WHERE id=:order",
+        "UPDATE machine_reviews SET submission_generation=:next WHERE id=:final",
+    ],
+    # заказ со своим отчётом — другой задачи
+    "task": [
+        "UPDATE review_dispatches SET task_id=:other WHERE id=:order",
+        "UPDATE machine_reviews SET task_id=:other WHERE id=:final",
+    ],
+    # привязка заказа не сходится с самим заказом: поколение, задача, ревьюер
+    "bound_other_generation": [
+        "UPDATE machine_reviews SET submission_generation=:next WHERE id=:final"
+    ],
+    "bound_other_task": ["UPDATE machine_reviews SET task_id=:other WHERE id=:final"],
+    "bound_by_other": ["UPDATE machine_reviews SET principal_id=7 WHERE id=:final"],
+    # #1025: отчёт отвечает СВОЕМУ заказу, а тот не оплачен; счёт соседнего
+    # заказа того же ревьюера на него не переносится
+    "other_order": [],
+}
+
+
+@pytest.mark.parametrize("stranger", sorted(_STRANGERS))
 async def test_bill_does_not_cross_reviewer_or_generation(
     client, db: aiosqlite.Connection, monkeypatch, stranger: str
 ):
     """AC-3 #3755: счёт заказа покрывает только отчёты ЕГО ревьюера, сдачи и поколения."""
     task_id, ids = await _task(client, db, monkeypatch, f"bill-{stranger}", 2)
     auxiliary, final = ids
+    other, _ = await _task(client, db, monkeypatch, f"bill-{stranger}-other", 1)
     generation = int((await repo.get_task(db, task_id))["submission_generation"])
-    if stranger == "reviewer":
-        await proof_cases._order(db, task_id, bound=final)
-    elif stranger == "generation":
-        await proof_cases._order(db, task_id, bound=final, generation=generation + 1)
-    elif stranger == "task":
-        other, _ = await _task(client, db, monkeypatch, "bill-other-task", 1)
-        order = await proof_cases._order(db, other, bound=None, generation=generation)
-        await db.execute(
-            "UPDATE machine_reviews SET dispatch_id=? WHERE id=?", (order, final)
-        )
-    elif stranger == "unknown":
-        # Заказ не знает своего ревьюера, отчёт не знает своего: связи нет.
-        await proof_cases._order(db, task_id, bound=final, principal=None)
-    else:
-        await proof_cases._order(db, task_id, bound=final)
+    order = await proof_cases._order(db, task_id, bound=final)
     await proof_cases._unbilled(db, auxiliary)
     if stranger == "other_order":
-        # #1025: отчёт отвечает СВОЕМУ заказу, а тот не оплачен; счёт соседнего
-        # заказа того же ревьюера на него не переносится.
         await proof_cases._order(db, task_id, bound=auxiliary, tokens=None)
-    if stranger == "reviewer":
+    for change in _STRANGERS[stranger]:
         await db.execute(
-            "UPDATE machine_reviews SET principal_id=7 WHERE id=?", (auxiliary,)
-        )
-    elif stranger == "unknown":
-        await db.execute(
-            "UPDATE machine_reviews SET principal_id=NULL WHERE id=?", (auxiliary,)
+            change,
+            {
+                "aux": auxiliary,
+                "final": final,
+                "order": order,
+                "other": other,
+                "next": generation + 1,
+            },
         )
     await db.commit()
 
