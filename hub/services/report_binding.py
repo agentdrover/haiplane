@@ -311,3 +311,47 @@ async def reports_of_attempt(
         and r.get("dispatch_id") is None
         and (principals is None or r.get("principal_id") in principals)
     ]
+
+
+async def covering_bill(db: aiosqlite.Connection, report: dict[str, Any]) -> int | None:
+    """Счёт оплаченного заказа, в рамках которого сделан НЕПРИВЯЗАННЫЙ отчёт (#3755).
+
+    Облачный ревьюер одного заказа сдаёт несколько отчётов: вспомогательные
+    проходы идут без привязки, итоговый — привязан (#1946). Счёт провайдера
+    снимается с агента целиком и пишется заказу и его привязанному отчёту
+    (#1025), поэтому вспомогательный отчёт оставался «без подтверждения
+    провайдера», хотя оплачен тем же счётом.
+
+    Связь доказывается данными, не текстом отчёта. Заказ покрывает отчёт, когда:
+
+    * отчёт ни к какому заказу не привязан и его принципал известен;
+    * заказ той же задачи и поколения, его принципал — принципал отчёта;
+    * у заказа есть счёт провайдера;
+    * отчёт записан в окне заказа: не раньше строки заказа и не позже отчёта,
+      привязанного к этому заказу тем же принципалом.
+
+    Иначе ``None``: отчёт отвечает за свой счёт сам.
+    """
+    principal = report.get("principal_id")
+    if report.get("dispatch_id") is not None or not isinstance(principal, int):
+        return None
+    rows = await fetchall(
+        db,
+        "SELECT d.provider_tokens FROM review_dispatches d "
+        "JOIN machine_reviews own ON own.dispatch_id = d.id "
+        "WHERE d.task_id = ? AND d.submission_generation = ? "
+        "AND d.reviewer_principal_id = ? AND d.provider_tokens > 0 "
+        "AND datetime(d.created_at) <= datetime(?) "
+        "AND own.task_id = d.task_id "
+        "AND own.submission_generation = d.submission_generation "
+        "AND own.principal_id = d.reviewer_principal_id AND own.id > ? "
+        "ORDER BY d.id LIMIT 1",
+        (
+            report.get("task_id"),
+            report.get("submission_generation"),
+            principal,
+            report.get("created_at"),
+            report.get("id"),
+        ),
+    )
+    return int(rows[0]["provider_tokens"]) if rows else None
