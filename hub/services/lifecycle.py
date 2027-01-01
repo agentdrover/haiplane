@@ -116,6 +116,7 @@ from hub.services import (
     rework_launch,
     spec_archive,
     submission_contract,
+    tip_failures,
     verdict_guard,
     verdict_text,
 )
@@ -2597,16 +2598,14 @@ def observed_branch_tip(task_id: int, branch: str) -> tuple[str, str]:
         return "", "task has no branch"
     seen = _observed_tips.get((int(task_id), branch))
     if seen is None:
-        return (
-            "",
-            "не сверено: вершину ветки хаб с запуска не наблюдал, а показ в сеть не ходит",
-        )
+        return "", tip_failures.never_seen(task_id, branch)
     sha, at = seen
     age = int((datetime.now(UTC) - at).total_seconds() // 60)
     if age > OBSERVED_TIP_MAX_AGE_MINUTES:
         return "", (
             f"не сверено: последнее наблюдение вершины {age} мин назад — старше "
             f"{OBSERVED_TIP_MAX_AGE_MINUTES} мин, а показ в сеть не ходит"
+            + tip_failures.after_stale(task_id, branch, at)
         )
     return sha, ""
 
