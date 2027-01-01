@@ -15,7 +15,7 @@ import pytest
 from hub import repository as repo
 from hub.integrations.registry import plugins
 from hub.services import decision_brief
-from hub.services.accept_proof import AcceptProof, prove_accept
+from hub.services.accept_proof import AcceptProof
 from tests.test_decision_brief_whitelist import ACCEPT, _action, _task, observe_tip
 
 
@@ -540,7 +540,7 @@ async def test_a_carried_auxiliary_report_keeps_the_bill_of_its_order(
 
 #: AC-3 #3755: чем заказ чужой отчёту — правки строк поверх «заказ оплачен, его
 #: отчёт привязан». Каждый случай нарушает РОВНО ОДНО условие ``covering_bill``.
-_STRANGERS = {
+STRANGERS = {
     # отчёт другого ревьюера
     "reviewer": ["UPDATE machine_reviews SET principal_id=7 WHERE id=:aux"],
     # заказ не знает своего ревьюера, отчёт не знает своего: связи нет
@@ -570,11 +570,10 @@ _STRANGERS = {
 }
 
 
-@pytest.mark.parametrize("stranger", sorted(_STRANGERS))
-async def test_bill_does_not_cross_reviewer_or_generation(
+async def stranger_to_the_bill(
     client, db: aiosqlite.Connection, monkeypatch, stranger: str
-):
-    """AC-3 #3755: счёт заказа покрывает только отчёты ЕГО ревьюера, сдачи и поколения."""
+) -> int:
+    """Сдача из двух отчётов, где оплаченный заказ отчёту без счёта чужой (AC-3)."""
     task_id, ids = await _task(client, db, monkeypatch, f"bill-{stranger}", 2)
     auxiliary, final = ids
     other, _ = await _task(client, db, monkeypatch, f"bill-{stranger}-other", 1)
@@ -583,7 +582,7 @@ async def test_bill_does_not_cross_reviewer_or_generation(
     await _unbilled(db, auxiliary)
     if stranger == "other_order":
         await _order(db, task_id, bound=auxiliary, tokens=None)
-    for change in _STRANGERS[stranger]:
+    for change in STRANGERS[stranger]:
         await db.execute(
             change,
             {
@@ -595,9 +594,4 @@ async def test_bill_does_not_cross_reviewer_or_generation(
             },
         )
     await db.commit()
-
-    assert await _bill_risk(db, task_id)
-    task = dict(await repo.get_task(db, task_id) or {})
-    proof, blockers, _ = await prove_accept(db, task)
-    assert proof is None
-    assert any(NO_BILL in blocker.risk for blocker in blockers)
+    return task_id
