@@ -4447,17 +4447,15 @@ async def _claim_the_order(
     db: aiosqlite.Connection,
     task_id: int,
     generation: int,
-    profile: str,
+    profile: str | None,
     replaces_dispatch_id: int | None,
     force_model: str,
-) -> bool:
+) -> bool | int:
     """Один облачный заказ профиля на сдачу (#1399).
 
-    Прод: по два оплаченных ревьюера на одну сдачу (#1301, #1378). Второй триггер — повторный
-    hub_submit_for_review того же коммита из review: #1265 оставляет
-    поколение прежним и снова зовёт диспетчер (lifecycle.py,
-    _same_sha_noop_response), а страж новизны (_this_code_was_already_read)
-    смотрит только на ОТЧЁТЫ — пока ревьюер работает, отчёта нет.
+    Параллельные входы на одном sha могут оба не увидеть отчёта (#1265).
+    Первичный облачный путь запрашивает идентификатор вставки для очистки.
+    Остальным читателям достаточно прежнего bool.
 
     Бронь не берут два задуманных вторых вызова: переспрос после отказа
     (``replaces_dispatch_id``, #1242) и вторая ось каскада (``force_model``,
@@ -4466,10 +4464,10 @@ async def _claim_the_order(
     """
     if replaces_dispatch_id is not None or force_model:
         return True
-    if await repo.claim_review_order(db, task_id, generation, profile):
-        return True
+    if claim := await repo.claim_review_order(db, task_id, generation, profile):
+        return claim
     log.info(
-        "review dispatch for task #%s gen %s (%s) skipped: already ordered",
+        "review dispatch for task #%s gen %s (%s) skipped: claim_or_order_exists",
         task_id,
         generation,
         profile or "primary",
@@ -4513,10 +4511,10 @@ async def _prepare_claimed_order(
     раньше отказа брони, оставлял уже оплаченного ревьюера с мёртвым кодом.
     Ключ брони — ``force_profile``: у первичного заказа профиль ещё не выбран.
 
-    Любой отказ после брони её снимает, в том числе исключение подготовки:
-    иначе сдача стояла бы без ревью весь срок брони.
+    При сбое подготовки снимаем только свою бронь. Пока нет подтверждения
+    очистки, пропуск нового заказа не доказывает, что первый был отправлен.
     """
-    from hub.services import epic_plan_gates
+    from hub.services import epic_plan_gates, review_preparation_failure as preparation
 
     task_id = int(task["id"])
     managed = await epic_plan_gates.managed(db, task_id)
@@ -4527,22 +4525,22 @@ async def _prepare_claimed_order(
     )
     if model is None:
         return None
-    if not await _claim_the_order(
-        db, task_id, generation, force_profile, replaces_dispatch_id, force_model
-    ):
+    claim_key = (task_id, generation, force_profile, replaces_dispatch_id, force_model)
+    primary = (
+        not (managed or force_profile or force_model) and replaces_dispatch_id is None
+    )
+    key = (task_id, generation, None, None, "") if primary else claim_key
+    claim_id = await _claim_the_order(db, *key)
+    if not claim_id:
         return None
+    receipt = None
     try:
+        if primary:
+            receipt = await preparation.read_claim(db, task_id, generation, claim_id)
         if await _forced_deep_over_cap(
             db, task, generation, force_profile, force_model
         ):
-            await _release_the_order(
-                db,
-                task_id,
-                generation,
-                force_profile,
-                replaces_dispatch_id,
-                force_model,
-            )
+            await _release_the_order(db, *claim_key)
             await db.commit()
             return None
         order = await prepare_review_order(
@@ -4554,7 +4552,7 @@ async def _prepare_claimed_order(
             principal_id=principal_id,
             force_model=model,
             cloud=True,
-            defer_access_code=managed,
+            defer_access_code=managed or (primary and principal_id is not None),
         )
         # Последнее слово перед тратой: подготовка заказа ходит в сеть, и за это окно
         # сдача могла смениться — ЛЮБОЙ облачный заказ, не только переспрос (фильтр
@@ -4564,17 +4562,22 @@ async def _prepare_claimed_order(
             replaces_dispatch_id is not None
             and await repo.machine_reviews_of_generation(db, task_id, generation)
         )
-    except BaseException:
-        await _release_the_order(
-            db, task_id, generation, force_profile, replaces_dispatch_id, force_model
-        )
+        if live and receipt is not None:
+            return await preparation.finish_primary(
+                db, task_id, generation, receipt, principal_id, order
+            )
+    except BaseException as error:
+        if primary:
+            await preparation.report_failure(db, task_id, generation, receipt, error)
+        await _release_the_order(db, *claim_key)
         await db.commit()
         raise
     if not live:
-        await _release_the_order(
-            db, task_id, generation, force_profile, replaces_dispatch_id, force_model
-        )
-        await db.commit()
+        if receipt is not None:
+            await preparation.release_stale(db, task_id, generation, receipt)
+        else:
+            await _release_the_order(db, *claim_key)
+            await db.commit()
         return None
     return order
 

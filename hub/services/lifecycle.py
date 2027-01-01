@@ -3750,7 +3750,8 @@ async def _same_sha_noop_response(state: SubmitContext) -> TaskView:
     # AC-1 / #1150/#1152: решение о заказе ревью не тронуто этой задачей —
     # тот же вызов, что делает обычная сдача, только на НЕИЗМЕНИВШЕМСЯ
     # поколении. best-effort по контракту: неудача не рвёт этот ответ.
-    await _dispatch_cross_model_review(db, task_id)
+    if snapshot := await _dispatch_cross_model_review(db, task_id):
+        return snapshot
 
     submitted_at = (submission["submitted_at"] or "") if submission is not None else ""
     who_agent = (state.task.get("assigned_agent") or "").strip() or "—"
@@ -4002,19 +4003,17 @@ async def _write_submission_notices(
         )
 
 
-async def _dispatch_cross_model_review(db: aiosqlite.Connection, task_id: int) -> None:
-    """Кросс-модельного ревьюера зовёт хаб, а не исполнитель (#757).
-
-    Best-effort по контракту: неудача диспетча пишет в лог и НЕ ломает сдачу.
-    Отдельной функцией — чтобы это обещание было видно в имени и подписи, а не
-    только в комментарии посреди перехода.
-    """
+async def _dispatch_cross_model_review(
+    db: aiosqlite.Connection, task_id: int
+) -> TaskView | None:
+    """Best-effort dispatch. A lost commit can make the connection unusable."""
     try:
-        from hub.services.review_dispatch import maybe_dispatch_review
+        from hub.services.review_preparation_failure import dispatch_for_submit
 
-        await maybe_dispatch_review(db, task_id)
+        return await dispatch_for_submit(db, task_id)
     except Exception:  # noqa: BLE001 - dispatch must never break a submit
         log.exception("cross-model review dispatch failed for task #%s", task_id)
+    return None
 
 
 async def _warn_on_branch_stacking(
@@ -4228,7 +4227,8 @@ async def _apply_submission(state: SubmitContext) -> TaskView:
         await _open_pr_for_accepted_submission(state, generation)
     stacking = await _warn_on_branch_stacking(db, task_id, task.get("branch") or "")
 
-    await _dispatch_cross_model_review(db, task_id)
+    if snapshot := await _dispatch_cross_model_review(db, task_id):
+        return snapshot
 
     row = _existing_task(await repo.get_task(db, task_id), task_id)
     updates = await repo.get_task_updates(db, task_id)
