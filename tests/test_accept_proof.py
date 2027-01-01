@@ -15,7 +15,7 @@ import pytest
 from hub import repository as repo
 from hub.integrations.registry import plugins
 from hub.services import decision_brief
-from hub.services.accept_proof import AcceptProof
+from hub.services.accept_proof import AcceptProof, prove_accept
 from tests.test_decision_brief_whitelist import ACCEPT, _action, _task, observe_tip
 
 
@@ -536,3 +536,68 @@ async def test_a_carried_auxiliary_report_keeps_the_bill_of_its_order(
 
     assert not await _bill_risk(db, task_id)
     assert await _action(db, task_id) == ACCEPT
+
+
+#: AC-3 #3755: чем заказ чужой отчёту — правки строк поверх «заказ оплачен, его
+#: отчёт привязан». Каждый случай нарушает РОВНО ОДНО условие ``covering_bill``.
+_STRANGERS = {
+    # отчёт другого ревьюера
+    "reviewer": ["UPDATE machine_reviews SET principal_id=7 WHERE id=:aux"],
+    # заказ не знает своего ревьюера, отчёт не знает своего: связи нет
+    "unknown": [
+        "UPDATE review_dispatches SET reviewer_principal_id=NULL WHERE id=:order",
+        "UPDATE machine_reviews SET principal_id=NULL WHERE id=:aux",
+    ],
+    # заказ со своим отчётом — другого поколения
+    "generation": [
+        "UPDATE review_dispatches SET submission_generation=:next WHERE id=:order",
+        "UPDATE machine_reviews SET submission_generation=:next WHERE id=:final",
+    ],
+    # заказ со своим отчётом — другой задачи
+    "task": [
+        "UPDATE review_dispatches SET task_id=:other WHERE id=:order",
+        "UPDATE machine_reviews SET task_id=:other WHERE id=:final",
+    ],
+    # привязка заказа не сходится с самим заказом: поколение, задача, ревьюер
+    "bound_other_generation": [
+        "UPDATE machine_reviews SET submission_generation=:next WHERE id=:final"
+    ],
+    "bound_other_task": ["UPDATE machine_reviews SET task_id=:other WHERE id=:final"],
+    "bound_by_other": ["UPDATE machine_reviews SET principal_id=7 WHERE id=:final"],
+    # #1025: отчёт отвечает СВОЕМУ заказу, а тот не оплачен; счёт соседнего
+    # заказа того же ревьюера на него не переносится
+    "other_order": [],
+}
+
+
+@pytest.mark.parametrize("stranger", sorted(_STRANGERS))
+async def test_bill_does_not_cross_reviewer_or_generation(
+    client, db: aiosqlite.Connection, monkeypatch, stranger: str
+):
+    """AC-3 #3755: счёт заказа покрывает только отчёты ЕГО ревьюера, сдачи и поколения."""
+    task_id, ids = await _task(client, db, monkeypatch, f"bill-{stranger}", 2)
+    auxiliary, final = ids
+    other, _ = await _task(client, db, monkeypatch, f"bill-{stranger}-other", 1)
+    generation = int((await repo.get_task(db, task_id))["submission_generation"])
+    order = await _order(db, task_id, bound=final)
+    await _unbilled(db, auxiliary)
+    if stranger == "other_order":
+        await _order(db, task_id, bound=auxiliary, tokens=None)
+    for change in _STRANGERS[stranger]:
+        await db.execute(
+            change,
+            {
+                "aux": auxiliary,
+                "final": final,
+                "order": order,
+                "other": other,
+                "next": generation + 1,
+            },
+        )
+    await db.commit()
+
+    assert await _bill_risk(db, task_id)
+    task = dict(await repo.get_task(db, task_id) or {})
+    proof, blockers, _ = await prove_accept(db, task)
+    assert proof is None
+    assert any(NO_BILL in blocker.risk for blocker in blockers)
