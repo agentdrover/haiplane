@@ -247,8 +247,8 @@ async def provenance_graph(
         walk.add(dict(row), ROLE_CURRENT)
     while walk.todo:
         await walk.expand(walk.todo.pop())
-    for row in walk.rows.values():
-        await _take_order_bill(db, row)
+    for seen in walk.rows.values():
+        await _take_order_bill(db, seen)
     return [
         Node(
             _view_of(walk.rows, walk.rows[i]),
